@@ -6,7 +6,22 @@ const PROPOSAL_RULE: Str = "proposal"
 /// How long a proposal stays pending, in minutes.
 const PROPOSAL_MIN: u16 = 1_440
 
-/// Records the proposal of `candidate` by `requester` in `session` as an approval of kind `policy`, once the candidate passes validity, its signature excepted: the approval's facts are the rules it adds, removes and changes. An approval pending for the same candidate is reused. A proposal counts toward its family's ask limits.
+/// The key of the keyed task weighing a proposal against the recent asks, plus the proposal's number.
+const PROPOSING: u64 = 0x2_0000_0000
+
+/// How many days back a proposal's facts weigh the asks.
+const WEIGHED_DAYS: i64 = 30
+
+/// The approval records one scan of `/sys/approvals` gives.
+const APPROVALS_SCANNED: u32 = 256
+
+/// A proposal whose facts a keyed task weighs: its approval, written once they are, and the requests it answers then.
+pub closed struct Proposing derives Render, Encode {
+    pub approval: Approval
+    pub requests: mem::List[u64]
+} Proposing
+
+/// Records the proposal of `candidate` by `requester` in `session` as an approval of kind `policy`, once the candidate passes validity, its signature excepted, and a keyed task weighed it: the approval's facts are the rules it adds, removes and changes, then those `weighed` gives. An approval pending or being weighed for the same candidate is reused. A proposal counts toward its family's ask limits.
 pub fn Overseer.propose(
     mut self,
     take candidate: Policy,
@@ -29,6 +44,17 @@ pub fn Overseer.propose(
         None => {
         }
     }
+    match self.proposing.position(fn(each: Proposing) => each.approval.plan == hash) {
+        Some(at) => {
+            let Some(request) = mut cx.postpone() else {
+                fail ApprovalFailure.AskLimit
+            }
+            mut self.proposing[at].requests.push(request)
+            fail ApprovalFailure.AskLimit
+        }
+        None => {
+        }
+    }
     let family = family_of(requester.text.as_str(), alloc)
     if self.pending_of(family.as_str(), alloc) >= u64.widen(self.policy.asks_pending) or self.asks_of(family.as_str(), now) >= u64.widen(self.policy.asks_per_hour) {
         fail ApprovalFailure.AskLimit
@@ -43,17 +69,158 @@ pub fn Overseer.propose(
     var requirements = mem::List[Requirement].empty(alloc)
     mut requirements.push(Requirement(rule: text::String.of(PROPOSAL_RULE, alloc), approvers: take approvers, quorum: 1, expiry_min: PROPOSAL_MIN, channel: Channel.Any))
     let expires = ident::WallTime(utc_ns: now.utc_ns.saturating_add(i64.widen(PROPOSAL_MIN) * NS_PER_MIN), uncertainty_ns: now.uncertainty_ns)
-    let approval = ident::ApprovalId(number: number)
     mut self.asks.push(FamilyAsk(family: take family, utc_ns: now.utc_ns))
-    mut self.told.push(Told.Asked(PolicyAsked(approval: approval, plan: hash, requester: ident::Principal(text: requester.text))))
-    mut self.approvals.push(Approval(number: number, kind: ApprovalKind.Policy, requester: take requester, session: session, plan: hash, read_set: self.policy.hash(alloc), created: now, expires: expires, requirements: take requirements, subjects: mem::List.empty(alloc), facts: changes_of(self.policy, candidate, alloc), intent: None, state: ApprovalState.Pending, decisions: mem::List.empty(alloc), held: false))
-    mut self.write(self.approvals.len() - 1, alloc)
-    let outcome: Result[ident::ApprovalId, ApprovalFailure] = Ok(approval)
-    mut self.reply_after(request, outcome, alloc)
-    mut cx.after(ms: millis_until(expires, now: now), send: Oversight.expire(number: number))
-    mut self.flush(mut env, mut cx)
+    var requests = mem::List[u64].empty(alloc)
+    mut requests.push(request)
+    mut self.proposing.push(Proposing(approval: Approval(number: number, kind: ApprovalKind.Policy, requester: take requester, session: session, plan: hash, read_set: self.policy.hash(alloc), created: now, expires: expires, requirements: take requirements, subjects: mem::List.empty(alloc), facts: changes_of(self.policy, candidate, alloc), intent: None, state: ApprovalState.Pending, decisions: mem::List.empty(alloc), held: false), requests: take requests))
+    let approvals = env.approvals
+    mut cx.spawn(key: PROPOSING + number, run: fn[take candidate](out: sys::Outbox[Oversight]) fails task::Cancelled uses wait limits stack 65_536 {
+        let facts = try await weighed(approvals, candidate, now, alloc)
+        discard attempt await out.proposed(number, take facts)
+    })
     fail ApprovalFailure.AskLimit
 } Overseer.propose
+
+/// Writes the approval of the proposal numbered `number` with `facts` after those it holds, then answers the requests waiting for it.
+fn Overseer.proposed(mut self, take number: u64, take facts: mem::List[text::String], mut env: Env, mut cx: sys::Cx[Oversight]) {
+    let alloc = env.alloc
+    mut cx.cancel(key: PROPOSING + number)
+    let Some(at) = self.proposing.position(fn(each: Proposing) => each.approval.number == number) else {
+        return
+    }
+    let Proposing(approval: weighing, requests: requests) = mut self.proposing.remove(at)
+    var approval = weighing
+    for fact in take facts {
+        mut approval.facts.push(take fact)
+    }
+    let id = ident::ApprovalId(number: number)
+    let expires = approval.expires
+    mut self.told.push(Told.Asked(PolicyAsked(approval: id, plan: approval.plan, requester: ident::Principal(text: approval.requester.text))))
+    mut self.approvals.push(take approval)
+    mut self.write(self.approvals.len() - 1, alloc)
+    for request in requests {
+        let outcome: Result[ident::ApprovalId, ApprovalFailure] = Ok(id)
+        mut self.reply_after(request, outcome, alloc)
+    }
+    let now = env.wall.now(env.clock)
+    mut cx.after(ms: millis_until(expires, now: now), send: Oversight.expire(number: number))
+    mut self.flush(mut env, mut cx)
+} Overseer.proposed
+
+/// The facts weighing `candidate` at `now` against the asks `approvals` records of the last `WEIGHED_DAYS` days: `decides a<n> as <decision>` for each ask it decides otherwise, `rule <name> matches no recorded subject` for each of its rules matching none of their subjects, and `rule <name> overridden by rule <other>` for one whose decision a stronger rule takes wherever it matches.
+fn weighed(approvals: store::service::View, candidate: Policy, now: ident::WallTime, alloc: mem::Alloc) -> mem::List[text::String] fails task::Cancelled uses wait {
+    let asked = try await recent_asks(approvals, since: now.utc_ns.saturating_sub(WEIGHED_DAYS * NS_PER_DAY), alloc)
+    var facts = mem::List[text::String].empty(alloc)
+    for approval in asked {
+        let verdict = candidate.decide(approval.subjects, now, alloc)
+        if verdict.decision == Decision.Ask {
+            continue
+        }
+        var fact = text::String.of("decides ", alloc)
+        mut fact.append(ident::ApprovalId(number: approval.number).to_text().as_str())
+        mut fact.append(" as ")
+        mut fact.write(Dyn[Render].view(verdict.decision), budget: 24)
+        mut facts.push(take fact)
+    }
+    for rule in candidate.rules {
+        var matched = false
+        var deciding = false
+        var stronger: Option[text::String] = None
+        for approval in asked {
+            for subject in approval.subjects {
+                if not rule.matches(subject, policy: candidate, now, alloc) {
+                    continue
+                }
+                matched = true
+                let verdict = candidate.decide_one(subject, now, alloc)
+                if verdict.rules.position(fn(name: text::String) => name.as_str() == rule.name.as_str()).is_some() {
+                    deciding = true
+                } else if stronger.is_none() and verdict.rules.len() > 0 {
+                    stronger = Some(text::String.of(verdict.rules[0].as_str(), alloc))
+                }
+            }
+        }
+        var fact = text::String.of("rule ", alloc)
+        mut fact.append(rule.name.as_str())
+        if not matched {
+            mut fact.append(" matches no recorded subject")
+            mut facts.push(take fact)
+            continue
+        }
+        if deciding {
+            continue
+        }
+        match stronger {
+            Some(name) => {
+                mut fact.append(" overridden by rule ")
+                mut fact.append(name.as_str())
+                mut facts.push(take fact)
+            }
+            None => {
+            }
+        }
+    }
+    return facts
+} weighed
+
+/// The approvals of kind `plan` that `approvals` records, created since `since`.
+fn recent_asks(approvals: store::service::View, since: i64, alloc: mem::Alloc) -> mem::List[Approval] fails task::Cancelled uses wait {
+    var found = mem::List[Approval].empty(alloc)
+    var from = text::String.empty(alloc)
+    loop {
+        let nodes = match first attempt await approvals.scan(ident::Path(text: text::String.of("/", alloc)), from: text::String.of(from.as_str(), alloc), to: text::String.empty(alloc), limit: APPROVALS_SCANNED, alloc) {
+            Ok(scanned) => scanned
+            Err(store::service::ViewError.Cancelled(cancelled)) => fail cancelled
+            Err(_) => return found
+        }
+        var read: u32 = 0
+        for node in take nodes {
+            let name = last_name(node.path.text.as_str(), alloc)
+            if name.as_str() == from.as_str() {
+                continue
+            }
+            read += 1
+            from = text::String.of(name.as_str(), alloc)
+            let Some(value) = node.value else {
+                continue
+            }
+            match approval_of(value.view(), alloc) {
+                Some(approval) => {
+                    if approval.kind == ApprovalKind.Plan and approval.created.utc_ns >= since {
+                        mut found.push(take approval)
+                    }
+                }
+                None => {
+                }
+            }
+        }
+        if read == 0 {
+            return found
+        }
+    }
+} recent_asks
+
+/// The name after the last `/` of `path`.
+fn last_name(path: Str, alloc: mem::Alloc) -> text::String {
+    let bytes = path.as_bytes()
+    var start: usize = 0
+    for at in 0..<bytes.len() {
+        if bytes[at] == b'/' {
+            start = at + 1
+        }
+    }
+    return match path.slice_bytes(start, end: path.byte_len()) {
+        Some(name) => text::String.of(name, alloc)
+        None => text::String.empty(alloc)
+    }
+} last_name
+
+validator fn approval_of(raw: Untrusted[Slice[u8]], alloc: mem::Alloc) -> Option[Approval] {
+    return match attempt mem::wire::Codec[Approval].decode(raw, alloc) {
+        Ok(approval) => Some(take approval)
+        Err(_) => None
+    }
+} approval_of
 
 /// Ends `allowed` each pending proposal of the policy of hash `hash`, now accepted.
 fn Overseer.accept_proposals(mut self, hash: ident::HashValue, mut env: Env, mut cx: sys::Cx[Oversight]) {

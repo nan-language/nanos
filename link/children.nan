@@ -1,0 +1,162 @@
+//! The removal of child principals: at its expiry, at its delegator's removal and at the revocation of its delegator's key, a child is removed with its own children and their grants.
+
+/// The key of the keyed task removing the children whose time came, and telling the next expiry.
+const PRUNING: u64 = 11
+
+/// The principal records `/sys/principals` holds a scan at once.
+const PRINCIPALS_SCANNED: u32 = 256
+
+/// A principal record and its name.
+struct NamedRecord {
+    name: text::String
+    record: os::PrincipalRecord
+} NamedRecord
+
+/// Has a keyed task remove the children whose time came by now and tell the next expiry among the others.
+fn Linker.sweep_children(mut self, mut env: Env, mut cx: sys::Cx[LinkSession]) {
+    let tree = env.tree
+    let events = env.events
+    let alloc = env.alloc
+    let now_utc = now_utc_ns(env.wall, clock: env.clock)
+    mut cx.spawn(key: PRUNING, run: fn(out: sys::Outbox[LinkSession]) fails task::Cancelled uses wait limits stack 65_536 {
+        let next = try await removed_children(tree, events, now_utc, alloc)
+        discard attempt await out.children_at(utc_ns: next)
+    })
+} Linker.sweep_children
+
+fn Linker.children_at(mut self, take utc_ns: Option[i64], mut env: Env, mut cx: sys::Cx[LinkSession]) {
+    let Some(at) = utc_ns else {
+        return
+    }
+    let now = now_utc_ns(env.wall, clock: env.clock)
+    let wait_ns = at.saturating_sub(now)
+    let wait_ms = match wait_ns > 0 {
+        true => u64.saturate(wait_ns.div_trunc(1_000_000)) + 1
+        false => 0
+    }
+    mut cx.after(ms: wait_ms, send: LinkSession.children_due())
+} Linker.children_at
+
+fn Linker.children_due(mut self, mut env: Env, mut cx: sys::Cx[LinkSession]) {
+    mut self.sweep_children(mut env, mut cx)
+} Linker.children_due
+
+/// Removes in one commit, as the link, the children whose expiry passed by `now_utc`, or whose delegator has no record or no key, with their own children and the grants they all hold, adding the audit entry `revoke` of each; gives the earliest expiry among the children left.
+fn removed_children(tree: store::service::View, events: journal::Source, now_utc: i64, alloc: mem::Alloc) -> Option[i64] fails task::Cancelled uses wait {
+    let records = try await principal_records(tree, alloc)
+    var removed = mem::List[text::String].empty(alloc)
+    var growing = true
+    while growing {
+        growing = false
+        for each in records {
+            let Some(parent) = each.record.parent else {
+                continue
+            }
+            if removed.position(fn(name: text::String) => name.as_str() == each.name.as_str()).is_some() {
+                continue
+            }
+            let expired = match each.record.expires_utc_ns {
+                Some(at) => at <= now_utc
+                None => false
+            }
+            let delegator = records.position(fn(other: NamedRecord) => other.name.as_str() == parent.text.as_str())
+            let orphaned = match delegator {
+                Some(at) => records[at].record.key.is_none() or removed.position(fn(name: text::String) => name.as_str() == parent.text.as_str()).is_some()
+                None => true
+            }
+            if expired or orphaned {
+                mut removed.push(text::String.of(each.name.as_str(), alloc))
+                growing = true
+            }
+        }
+    }
+    var next: Option[i64] = None
+    for each in records {
+        if each.record.parent.is_none() or removed.position(fn(name: text::String) => name.as_str() == each.name.as_str()).is_some() {
+            continue
+        }
+        match each.record.expires_utc_ns {
+            Some(at) => {
+                let earlier = match next {
+                    Some(known) => at < known
+                    None => true
+                }
+                if earlier {
+                    next = Some(at)
+                }
+            }
+            None => {
+            }
+        }
+    }
+    if removed.len() == 0 {
+        return next
+    }
+    let held = match try await grants_of(tree, alloc) {
+        Ok(found) => found
+        Err(_) => return next
+    }
+    var writes = mem::List[store::Write].empty(alloc)
+    for name in removed {
+        var path = text::String.of("/sys/principals/", alloc)
+        mut path.append(name.as_str())
+        mut writes.push(store::Write.Delete(path: ident::Path(text: take path)))
+        var effect = mem::Bytes.empty(alloc)
+        for each in held {
+            if each.grant.holder.text.as_str() != name.as_str() {
+                continue
+            }
+            mem::wire::Codec[os::Grant].encode(each.grant, out: mut effect)
+            mut writes.push(store::Write.Delete(path: ident::Path(text: grant_path(each.number, alloc))))
+        }
+        discard try await events.audit(journal::Audited(principal: ident::Principal(text: text::Fixed[64].of("system")), session: None, taint: mem::List.empty(alloc), operation: text::String.of("revoke", alloc), plan: None, rule: None, approval: None, effect: ident::HashValue.of_content(effect.view()), result: journal::AuditResult.Ok), alloc)
+    }
+    let transaction = store::Transaction(base: None, reads: mem::List.empty(alloc), expects: mem::List.empty(alloc), writes: take writes, key: None, plan: None, intent: Some(text::String.of("child expiry", alloc)))
+    match attempt await tree.commit(take transaction, typed: true, alloc) {
+        Err(store::service::ViewError.Cancelled(cancelled)) => fail cancelled
+        else => {
+        }
+    }
+    return next
+} removed_children
+
+/// The records of `/sys/principals` with their names.
+fn principal_records(tree: store::service::View, alloc: mem::Alloc) -> mem::List[NamedRecord] fails task::Cancelled uses wait {
+    var found = mem::List[NamedRecord].empty(alloc)
+    var from = text::String.empty(alloc)
+    loop {
+        let nodes = match first attempt await tree.scan(ident::Path(text: text::String.of("/sys/principals", alloc)), from: text::String.of(from.as_str(), alloc), to: text::String.empty(alloc), limit: PRINCIPALS_SCANNED, alloc) {
+            Ok(scanned) => scanned
+            Err(store::service::ViewError.Cancelled(cancelled)) => fail cancelled
+            Err(_) => return found
+        }
+        var read: u32 = 0
+        for node in take nodes {
+            let path = node.path.text.as_str()
+            let name = part_of(path, start: last_slash(path).value_or(0) + 1, end: path.byte_len(), alloc)
+            if name.as_str() == from.as_str() {
+                continue
+            }
+            read += 1
+            from = text::String.of(name.as_str(), alloc)
+            let Some(value) = node.value else {
+                continue
+            }
+            match principal_record_of(value.view(), alloc) {
+                Some(record) => mut found.push(NamedRecord(name: take name, record: take record))
+                None => {
+                }
+            }
+        }
+        if read == 0 {
+            return found
+        }
+    }
+} principal_records
+
+validator fn principal_record_of(raw: Untrusted[Slice[u8]], alloc: mem::Alloc) -> Option[os::PrincipalRecord] {
+    return match attempt mem::wire::Codec[os::PrincipalRecord].decode(raw, alloc) {
+        Ok(record) => Some(take record)
+        Err(_) => None
+    }
+} principal_record_of
