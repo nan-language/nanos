@@ -1,0 +1,338 @@
+//! Extraction: `extract <path> as <type>` turns a node's content into a value of a type the link holds, untainted while its family extracts at most `Policy.extraction_bits` an hour from each of the node's origins.
+
+/// How long an extraction's bits count toward its family's ledger, and an untainted result toward the rule of two, in nanoseconds.
+const LEDGER_NS: i64 = 3_600_000_000_000
+
+/// An entry of the ledger: the bits a family extracted from the origin label `label` and when, or with no label an untainted result it received.
+pub closed struct Extracted derives Render, Encode {
+    pub family: text::String
+    pub label: Option[ident::OriginLabel]
+    pub bits: u64
+    pub utc_ns: i64
+} Extracted
+
+/// What the keyed task of an extraction read: the node's path, the type, the value's encoding, the node's origin set, the value's capacity in bits, and the policy's bound.
+pub closed struct Extraction derives Encode {
+    pub path: text::String
+    pub type: text::String
+    pub bytes: mem::Bytes
+    pub labels: mem::List[ident::OriginLabel]
+    pub capacity: u64
+    pub bound: u16
+} Extraction
+
+/// The payload of `taint.extracted`.
+pub closed struct TaintExtracted derives Render, Encode {
+    pub session: ident::SessionId
+    pub labels: mem::List[ident::OriginLabel]
+    pub capacity: u64
+    pub untainted: bool
+} TaintExtracted
+
+/// `extract <path> as <type>`: a keyed task reads the node through the link's View and decodes it as `<type>`, a record of that type or a blob of its construction text; an extractor `with` a model or a bundle is refused.
+fn Linker.extract(mut self, take request: Request, number: u64, mut env: Env, mut cx: sys::Cx[LinkSession]) {
+    let alloc = env.alloc
+    let Some(at) = self.running.position(fn(each: Running) => each.number == number) else {
+        return
+    }
+    if (request.operands.len() != 3 and request.operands.len() != 5) or request.operands[1].as_str() != "as" or (request.operands.len() == 5 and request.operands[3].as_str() != "with") {
+        let block = self.running[at].failed(Failure.of("request.invalid-operand", subject: first_operand(request, alloc).as_str(), alloc).expecting("<path> as <type> [with <extractor>]", found: request.operand_text(alloc).as_str(), alloc), alloc)
+        mut self.respond(at, take block, mut env, mut cx)
+        return
+    }
+    if request.operands.len() == 5 {
+        let block = self.running[at].failed(Failure.of("taint.extractor-invalid", subject: request.operands[4].as_str(), alloc), alloc)
+        mut self.respond(at, take block, mut env, mut cx)
+        return
+    }
+    let path = text::String.of(request.operands[0].as_str(), alloc)
+    let type = text::String.of(request.operands[2].as_str(), alloc)
+    let tree = env.tree
+    let failed = self.running[at].block(Verdict.Failed, alloc)
+    mut cx.spawn(key: self.key_of(number), run: fn[take path, take type, take failed](out: sys::Outbox[LinkSession]) fails task::Cancelled uses wait limits stack 65_536 {
+        match try await extraction_of(tree, path: path.as_str(), type: type.as_str(), alloc) {
+            Ok(extraction) => {
+                discard attempt await out.extracted(number, take extraction)
+            }
+            Err(failure) => {
+                discard attempt await out.responded(number, block: take failed.failing(take failure, alloc))
+            }
+        }
+    })
+    mut cx.after(ms: u64.widen(self.config.pending_ms), send: LinkSession.due(number: number))
+} Linker.extract
+
+/// What an extraction of the node at `path` as `type` reads through `tree`: `schema.unknown` for a type the link does not hold, `taint.extract-failed` for a node holding no value of `type`.
+fn extraction_of(tree: store::service::View, path: Str, type: Str, alloc: mem::Alloc) -> Result[Extraction, Failure] fails task::Cancelled uses wait {
+    let node = match try await node_at(tree, path, alloc) {
+        Ok(Some(found)) => found
+        Ok(None) => return Err(Failure.of("store.not-found", subject: path, alloc))
+        Err(failure) => return Err(take failure)
+    }
+    let Some(capacity) = capacity_of(type, alloc) else {
+        return Err(Failure.of("schema.unknown", subject: type, alloc).expecting("a type the link holds whose values are bounded", found: type, alloc))
+    }
+    let decoded = match node.kind {
+        store::NodeKind.Record => match node.value {
+            Some(value) => recoded(type, raw: value.view(), alloc)
+            None => None
+        }
+        store::NodeKind.Blob => match first attempt await tree.read_blob(ident::Path(text: text::String.of(path, alloc)), alloc) {
+            Ok(bytes) => match text_of(Untrusted.of(bytes.view()), alloc) {
+                Some(text) => match decode_value(type, text: text.as_str(), json: false, alloc) {
+                    Decoded.Bytes(bytes: encoded, schema: _) => Some(take encoded)
+                    else => None
+                }
+                None => None
+            }
+            Err(store::service::ViewError.Cancelled(cancelled)) => fail cancelled
+            Err(_) => None
+        }
+        else => None
+    }
+    let Some(bytes) = decoded else {
+        return Err(Failure.of("taint.extract-failed", subject: path, alloc).expecting(type, found: "no value of the type", alloc))
+    }
+    let bound = match try await Records[policy::SignedPolicy].at(tree, path: "/sys/policy", alloc) {
+        Some(signed) => signed.policy.extraction_bits
+        None => 64
+    }
+    var labels = mem::List[ident::OriginLabel].empty(alloc)
+    for label in node.origins {
+        mut labels.push(ident::OriginLabel(text: label.text))
+    }
+    return Ok(Extraction(path: text::String.of(path, alloc), type: text::String.of(type, alloc), bytes: take bytes, labels: take labels, capacity: capacity, bound: bound))
+} extraction_of
+
+/// The text the bytes `raw` write in UTF-8, `None` for other bytes.
+validator fn text_of(raw: Untrusted[Slice[u8]], alloc: mem::Alloc) -> Option[text::String] {
+    return match attempt text::String.try_from_utf8(raw.inspect(), alloc) {
+        Ok(text) => Some(take text)
+        Err(_) => None
+    }
+} text_of
+
+/// Answers the extraction numbered `number` with the value `extraction` holds: untainted when the bits its family extracted from each of its labels in the last hour, with its capacity, stay within its bound, which then charges them; otherwise in an envelope with its labels. Emits `taint.extracted`.
+fn Linker.extracted(mut self, take number: u64, take extraction: Extraction, mut env: Env, mut cx: sys::Cx[LinkSession]) {
+    let alloc = env.alloc
+    let Some(at) = self.running.position(fn(each: Running) => each.number == number) else {
+        return
+    }
+    let session = self.running[at].session
+    let principal = self.principal_of_session(session)
+    let family = policy::family_of(principal.text.as_str(), alloc)
+    let now = now_utc_ns(env.wall, clock: env.clock)
+    mut self.ledger.retain(fn(each: Extracted) => each.utc_ns > now - LEDGER_NS)
+    var untainted = true
+    for label in extraction.labels {
+        var spent: u64 = 0
+        for each in self.ledger {
+            if each.family.as_str() == family.as_str() and each.label == Some(label) {
+                spent = spent.saturating_add(each.bits)
+            }
+        }
+        if spent.saturating_add(extraction.capacity) > u64.widen(extraction.bound) {
+            untainted = false
+        }
+    }
+    if untainted {
+        for label in extraction.labels {
+            mut self.ledger.push(Extracted(family: text::String.of(family.as_str(), alloc), label: Some(ident::OriginLabel(text: label.text)), bits: extraction.capacity, utc_ns: now))
+        }
+        mut self.ledger.push(Extracted(family: take family, label: None, bits: 0, utc_ns: now))
+    }
+    var block = self.running[at].block(Verdict.Ok, alloc)
+    var record = Record.of("extracted", alloc)
+    mut record.words(extraction.path.as_str())
+    mut record.field("type", value: Dyn[Render].view(extraction.type.as_str()))
+    mut record.field("tainted", value: Dyn[Render].view(not untainted))
+    let rendered = render_value(extraction.type.as_str(), raw: Untrusted.of(extraction.bytes.view()), alloc)
+    match untainted {
+        true => mut record.rendered("value", rendered: rendered.as_str(), alloc)
+        false => mut record.envelope("value", labels: extraction.labels, content: rendered.as_str(), alloc)
+    }
+    mut block.records.push(take record)
+    var labels = mem::List[ident::OriginLabel].empty(alloc)
+    for label in extraction.labels {
+        mut labels.push(ident::OriginLabel(text: label.text))
+    }
+    mut self.notify(Notice.Extracted(TaintExtracted(session: ident::SessionId(boot: self.boot(), number: session), labels: take labels, capacity: extraction.capacity, untainted: untainted)), mut env, mut cx)
+    mut self.respond(at, take block, mut env, mut cx)
+} Linker.extracted
+
+/// Whether the family of `principal` received an untainted extraction result in the last hour by the UTC time `now_utc`.
+fn Linker.extracted_recently(self, principal: Str, now_utc: i64, alloc: mem::Alloc) -> bool {
+    let family = policy::family_of(principal, alloc)
+    return self.ledger.position(fn(each: Extracted) => each.label.is_none() and each.family.as_str() == family.as_str() and each.utc_ns > now_utc - LEDGER_NS).is_some()
+} Linker.extracted_recently
+
+/// Re-encodes a value of the type a dispatch reaches from its encoding.
+struct Recoding {
+    raw: Untrusted[mem::Bytes]
+    bytes: Option[mem::Bytes]
+    alloc: mem::Alloc
+} Recoding
+
+impl Recoding: TypeWork
+
+fn Recoding.work[T: Encode and Render](mut self, typed: Typed[T]) {
+    let Ok(value) = attempt mem::wire::Codec[T].decode(self.raw.view(), alloc: self.alloc) else {
+        return
+    }
+    var bytes = mem::Bytes.empty(self.alloc)
+    mem::wire::Codec[T].encode(value, out: mut bytes)
+    self.bytes = Some(take bytes)
+} Recoding.work
+
+/// The encoding of the value of the type of canonical path `type` that the record `raw` holds, `None` for a type the link does not hold or bytes no value of it.
+fn recoded(type: Str, raw: Untrusted[Slice[u8]], alloc: mem::Alloc) -> Option[mem::Bytes] {
+    var recoding = Recoding(raw: raw.copy_prefix(raw.byte_len(), alloc), bytes: None, alloc: alloc)
+    discard on_type(type, work: mut recoding)
+    return recoding.bytes
+} recoded
+
+/// Finds the capacity of a value of the type a dispatch reaches.
+struct Measuring {
+    capacity: Option[u64]
+    alloc: mem::Alloc
+} Measuring
+
+impl Measuring: TypeWork
+
+fn Measuring.work[T: Encode and Render](mut self, typed: Typed[T]) {
+    self.capacity = schema_capacity(mem::wire::Codec[T].schema(self.alloc), alloc: self.alloc)
+} Measuring.work
+
+/// The capacity in bits of a value of the type of canonical path `type`, `None` for a type the link does not hold or one whose values are unbounded.
+fn capacity_of(type: Str, alloc: mem::Alloc) -> Option[u64] {
+    var measuring = Measuring(capacity: None, alloc: alloc)
+    discard on_type(type, work: mut measuring)
+    return measuring.capacity
+} capacity_of
+
+/// What the capacity of a schema node is known to be.
+enum Measure derives Copy, Eq {
+    Unknown
+    Bounded(bits: u64)
+    Unbounded
+} Measure
+
+/// The capacity in bits of a value of `schema`, its root node's, `None` when it is unbounded: each pass over the nodes measures those whose children are measured, until a pass measures none; a node a cycle reaches stays unmeasured, so unbounded.
+fn schema_capacity(schema: mem::wire::Schema, alloc: mem::Alloc) -> Option[u64] {
+    var measures = mem::List[Measure].empty(alloc)
+    for _ in schema.nodes {
+        mut measures.push(Measure.Unknown)
+    }
+    var progress = true
+    while progress {
+        progress = false
+        for at in 0..<schema.nodes.len() {
+            if measures[at] != Measure.Unknown {
+                continue
+            }
+            let measured = measure(schema.nodes[at], measures)
+            if measured != Measure.Unknown {
+                measures[at] = measured
+                progress = true
+            }
+        }
+    }
+    return match measures.get(0) {
+        Some(Measure.Bounded(bits: bits)) => Some(bits)
+        else => None
+    }
+} schema_capacity
+
+/// The measure of `node` from those of the other nodes, `measures`: its width for a scalar, 1 for `bool`, 21 for `char`, 8 a byte for bounded text, its length times its element's for a sequence of fixed length, the sum of its fields' for a record, ⌈log₂ Σ 2^c⌉ over its variants' payload capacities c for a variant, bounded by the largest c plus ⌈log₂⌉ of their count once the sum leaves 64 bits; unbounded for text, bytes, maps, other sequences and back references.
+fn measure(node: mem::wire::SchemaNode, measures: mem::List[Measure]) -> Measure {
+    return match node {
+        mem::wire::SchemaNode.Bool => Measure.Bounded(bits: 1)
+        mem::wire::SchemaNode.Char => Measure.Bounded(bits: 21)
+        mem::wire::SchemaNode.Unsigned(width: width) or mem::wire::SchemaNode.Signed(width: width) or mem::wire::SchemaNode.Float(width: width) => Measure.Bounded(bits: u64.widen(width))
+        mem::wire::SchemaNode.BoundedText(capacity: bytes) => Measure.Bounded(bits: bytes.saturating_mul(8))
+        mem::wire::SchemaNode.Sequence(element: element, length: Some(length), capacity: _, unique: _) => match measures.get(element) {
+            Some(Measure.Bounded(bits: each)) => Measure.Bounded(bits: each.saturating_mul(length))
+            Some(Measure.Unknown) => Measure.Unknown
+            else => Measure.Unbounded
+        }
+        mem::wire::SchemaNode.Record(open: _, fields: fields) => fields_measure(fields, measures)
+        mem::wire::SchemaNode.Variant(open: _, variants: variants) => variants_measure(variants, measures)
+        else => Measure.Unbounded
+    }
+} measure
+
+/// The sum of the measures of `fields`.
+fn fields_measure(fields: mem::List[mem::wire::SchemaField], measures: mem::List[Measure]) -> Measure {
+    var total: u64 = 0
+    for field in fields {
+        match measures.get(field.value) {
+            Some(Measure.Bounded(bits: each)) => {
+                total = total.saturating_add(each)
+            }
+            Some(Measure.Unknown) => return Measure.Unknown
+            else => return Measure.Unbounded
+        }
+    }
+    return Measure.Bounded(bits: total)
+} fields_measure
+
+/// ⌈log₂ Σ 2^c⌉ over the payload measures c of `variants`, a variant without payload's being 0.
+fn variants_measure(variants: mem::List[mem::wire::SchemaVariant], measures: mem::List[Measure]) -> Measure {
+    var largest: u64 = 0
+    var sum: u64 = 0
+    var exact = true
+    for variant in variants {
+        var each: u64 = 0
+        match variant.payload {
+            Some(payload) => match measures.get(payload) {
+                Some(Measure.Bounded(bits: found)) => {
+                    each = found
+                }
+                Some(Measure.Unknown) => return Measure.Unknown
+                else => return Measure.Unbounded
+            }
+            None => {
+            }
+        }
+        if each > largest {
+            largest = each
+        }
+        if each >= 63 {
+            exact = false
+            continue
+        }
+        match sum.checked_add(1u64 << u32.truncate(each)) {
+            Some(next) => {
+                sum = next
+            }
+            None => {
+                exact = false
+            }
+        }
+    }
+    if exact {
+        return Measure.Bounded(bits: ceil_log2(sum))
+    }
+    return Measure.Bounded(bits: largest.saturating_add(ceil_log2(u64.widen(variants.len()))))
+} variants_measure
+
+/// The least k with 2^k at least `value`.
+fn ceil_log2(value: u64) -> u64 {
+    var bits: u64 = 0
+    while bits < 64 and (1u64 << u32.truncate(bits)) < value {
+        bits += 1
+    }
+    return bits
+} ceil_log2
+
+test capacities_follow_the_schema_tree for capacity_of {
+    let alloc = testing::world().alloc
+    let auth = capacity_of("link::AuthConfig", alloc)
+    let console = capacity_of("console::ConsoleConfig", alloc)
+    let machine = capacity_of("policy::PolicyConfig", alloc)
+    let grant = capacity_of("os::Grant", alloc)
+    let unknown = capacity_of("app::Feeds", alloc)
+    expect auth == Some(32) and console == Some(1) and machine == Some(128)
+    expect grant.is_none() and unknown.is_none()
+    expect ceil_log2(1) == 0 and ceil_log2(3) == 2 and ceil_log2(4) == 2
+} capacities_follow_the_schema_tree

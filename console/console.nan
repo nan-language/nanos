@@ -1,68 +1,378 @@
-//! The `console` instance: the human's console at the machine, sharing the console UART with the link, which hands it every line starting `console `; it answers on the UART's reserved lane with blocks of the id `console`.
+//! The `console` instance: the human's trusted path at the machine. On a shared console it answers the lines the link hands it after `console `; on a dedicated one it reads every line on the UART's reserved lane, and prints unasked the claim and the approvals pending. It answers on the reserved lane with blocks of the id `console`, takes decisions with PIN, has `keys` keep PINs, claims and recovers the machine, and runs the emergency controls.
 
-/// The keys of the keyed tasks writing to the reserved lane and answering a line.
+/// The keys of the keyed tasks: writing to the reserved lane, answering a line, reading the reserved lane of a dedicated console, subscribing to `/sys/approvals`, showing the approvals pending, printing the claim, and serving a request, plus its number.
 const WRITING: u64 = 1
 
 const ANSWERING: u64 = 2
 
+const READING: u64 = 3
+
+const SUBSCRIBING: u64 = 4
+
+const SHOWING: u64 = 5
+
+const PRINTING: u64 = 6
+
+const SERVING: u64 = 0x1_0000_0000
+
+/// How long a prompt waits for its answer, and a PIN nonce for its session's call, in seconds.
+const PROMPT_S: u32 = 120
+
+/// How long a claim code stays valid, in milliseconds.
+const CODE_MS: u64 = 600_000
+
+/// The most bytes one read of the reserved lane asks for.
+const READ_BYTES: u32 = 4_096
+
+/// The pause after a read of the reserved lane fails, before the next.
+const READ_RETRY_MS: u64 = 100
+
+/// How long `console` remembers the hash of a signed request, so its replay is stale.
+const REQUEST_MEMORY_NS: u64 = 600_000_000_000
+
 /// What `console` serves.
 pub protocol Console {
-    /// A line typed at the console after `console `.
+    /// A line typed at a shared console after `console `.
     pub fn line(text: text::String) limits traceless
-    /// The block answering the line being answered.
-    fn answered(block: mem::Bytes) limits traceless
+    /// Reads twice at the console the PIN of `principal`, whose session gives back the nonce `nonce` that `pin` printed, and has `keys` keep it.
+    pub fn pin(principal: ident::Principal, nonce: Array[u8, 16]) fails ConsoleFailure limits restorable
+    /// Runs the freeze `action` for `principal`, acting in its session `session` when it has one, after checking the request `signed` that a connection without session sent: the commit and the grants it removed.
+    pub fn freeze(action: policy::Action, principal: ident::Principal, signed: Option[policy::SignedRequest], session: Option[ident::SessionId]) -> Froze fails ConsoleFailure limits restorable
+    /// Claims the unclaimed machine for the owner key `key` sent over `transport` with the claim code `code`, after presence outside `dev` mode, encrypting the store when `encrypt`.
+    pub fn claim(code: Array[u8, 16], key: Array[u8, 32], transport: text::String, encrypt: bool) fails ConsoleFailure limits irreversible(actuate)
+    pub fn changed(subscription: u64, commit: ident::CommitId, paths: mem::List[ident::Path], more: u64) limits traceless
+    pub fn appended(subscription: u64, path: ident::Path, seq: u64) limits traceless
+    pub fn lost(subscription: u64, commits: u64) limits traceless
+    /// A line the reserved lane of a dedicated console received.
+    fn typed(text: text::String) limits traceless
+    /// The block answering the line being answered, and the prompt it leaves waiting for the next line.
+    fn answered(block: mem::Bytes, dialog: Option[Dialog]) limits traceless
     /// The reserved lane took what it was given.
     fn written() limits traceless
+    /// The prompt numbered `prompt`, or the claim code drawn with it, may have waited its time.
+    fn prompt_due(prompt: u64) limits traceless
+    /// The keyed task serving the request `request` gives its reply, and the block to print.
+    fn served(request: u64, reply: sys::Encoded, block: Option[mem::Bytes]) limits traceless
+    /// The keyed task showing approvals printed `block`, every pending approval up to `shown` shown.
+    fn showed(block: Option[mem::Bytes], shown: u64) limits traceless
 } Console
 
-/// The Env of `console`: the reserved lane of the console UART, its View of `/live`, and its cell.
+/// Why an operation of `console` failed: the failure's code.
+pub closed enum ConsoleFailure derives Eq, Render, Encode {
+    Failed(code: text::Fixed[32])
+} ConsoleFailure
+
+/// The failure's code.
+pub fn ConsoleFailure.code(self) -> text::Fixed[32] {
+    return match self {
+        ConsoleFailure.Failed(code: code) => code
+    }
+} ConsoleFailure.code
+
+/// The failure of code `code`.
+fn refused(code: Str) -> ConsoleFailure {
+    if code.byte_len() > 32 {
+        return ConsoleFailure.Failed(code: text::Fixed[32].of("request.invalid-operand"))
+    }
+    return ConsoleFailure.Failed(code: text::Fixed[32].of(code))
+} refused
+
+/// What a freeze did: its commit and the grants it removed.
+pub closed struct Froze derives Copy, Eq, Render, Encode {
+    pub commit: ident::CommitId
+    pub grants: u32
+} Froze
+
+/// The configuration record of `console`, `/sys/config/console`: whether the console is dedicated.
+pub closed struct ConsoleConfig derives Copy, Eq, Render, Encode {
+    pub dedicated: bool
+} ConsoleConfig
+
+/// The configuration by default: dedicated on a machine with `nic`, and on an unclaimed one outside `dev` mode.
+pub fn ConsoleConfig.default_of(nic: bool, claimed: bool, dev: bool) -> ConsoleConfig = ConsoleConfig(dedicated: nic or (not claimed and not dev))
+
+/// What the claim prints of the boot: the generation, the hashes of the manifest, the kernel image and the loader the handoff record names, and whether the machine is claimed.
+pub closed struct Booted derives Copy, Encode {
+    pub generation: u64
+    pub manifest: Option[ident::HashValue]
+    pub kernel: Option[ident::HashValue]
+    pub loader: Option[ident::HashValue]
+    pub claimed: bool
+} Booted
+
+/// The Env of `console`: the reserved lane of the console UART, its Views of `/live` and `/sys`, its ports to `policy`, `keys` and `boot`, the port its subscription's notices arrive at, its source of events, the kernel's entropy, the clocks, whether it is dedicated, whether the machine boots in `dev` mode, what the claim prints of the boot, and its cell.
 pub open struct Env derives Send {
     uart: os::Port[devices::Console]
     live: store::service::View
+    system: store::service::View
+    oversight: os::Port[policy::Oversight]
+    keys: os::Port[keys::Keys]
+    boot: os::Port[generations::Generations]
+    own: os::PortHandle
+    events: journal::Source
+    random: sys::Random
+    clock: sys::Clock
+    wall: ident::Wall
+    dedicated: bool
+    dev: bool
+    booted: Booted
     alloc: mem::Alloc
 } Env
 
-/// The state of `console`: the blocks waiting for the reserved lane and whether one is being written, and the lines waiting for their answer and whether one is being answered.
+/// A prompt waiting for the next line: a claim's presence, the principal deciding an approval and then its PIN, a PIN to set and then again, the owner's PIN for `rollback` or `recovery`, or a recovery's code and then its new owner key.
+pub closed enum Dialog derives Encode {
+    Presence(prompt: u64, request: u64, key: Array[u8, 32], transport: text::String, encrypt: bool)
+    Deciding(approval: ident::ApprovalId, allow: bool, constraint: policy::Constraint, principal: Option[ident::Principal])
+    Pinning(principal: ident::Principal, entered: Option[text::String])
+    Owner(action: policy::Action)
+    Recovering(code: Option[Array[u8, 16]])
+} Dialog
+
+/// A nonce `pin` printed, and when it expires in monotonic nanoseconds.
+pub closed struct PinNonce derives Copy, Encode {
+    pub nonce: Array[u8, 16]
+    pub expires_ns: u64
+} PinNonce
+
+/// The hash of a signed request accepted, and when it is forgotten in monotonic nanoseconds.
+pub closed struct Seen derives Copy, Encode {
+    pub hash: ident::HashValue
+    pub until_ns: u64
+} Seen
+
+/// The state of `console`: the blocks waiting for the reserved lane and whether one is being written, the lines waiting for their answer and whether one is being answered, the prompt waiting and the number of the next, the PIN nonce printed, the claim code while the machine is unclaimed with the prompt number it was drawn with and the wrong codes in a row, the signed requests seen, and the pending approvals shown.
 pub closed struct Desk derives Encode {
     pub output: mem::List[mem::Bytes]
     pub writing: bool
     pub lines: mem::List[text::String]
     pub answering: bool
+    pub dialog: Option[Dialog]
+    pub next_prompt: u64
+    pub nonce: Option[PinNonce]
+    pub code: Option[Array[u8, 16]]
+    pub code_prompt: u64
+    pub wrong: u32
+    pub seen: mem::List[Seen]
+    pub shown: u64
 } Desk
 
 impl Desk: sys::Component[Env, Console]
 
-pub fn Env.of(uart: os::Port[devices::Console], live: store::service::View, alloc: mem::Alloc) -> Env = Env(uart: uart, live: live, alloc: alloc)
+impl Desk: sys::Resume[Env, Console]
 
-pub fn Desk.start(mut env: Env) -> Desk = Desk(output: mem::List.empty(env.alloc), writing: false, lines: mem::List.empty(env.alloc), answering: false)
+pub fn Env.of(
+    uart: os::Port[devices::Console],
+    live: store::service::View,
+    system: store::service::View,
+    oversight: os::Port[policy::Oversight],
+    keys: os::Port[keys::Keys],
+    boot: os::Port[generations::Generations],
+    own: os::PortHandle,
+    events: journal::Source,
+    random: sys::Random,
+    clock: sys::Clock,
+    wall: ident::Wall,
+    dedicated: bool,
+    dev: bool,
+    booted: Booted,
+    alloc: mem::Alloc,
+    ) -> Env {
+    return Env(uart: uart, live: live, system: system, oversight: oversight, keys: keys, boot: boot, own: own, events: events, random: random, clock: clock, wall: wall, dedicated: dedicated, dev: dev, booted: booted, alloc: alloc)
+} Env.of
 
-/// Answers each console line in turn from a keyed task: `status` prints `/live/status` and `/live/security`; any other line fails with `request.unknown-verb`.
+pub fn Desk.start(mut env: Env) -> Desk {
+    let alloc = env.alloc
+    return Desk(output: mem::List.empty(alloc), writing: false, lines: mem::List.empty(alloc), answering: false, dialog: None, next_prompt: 1, nonce: None, code: None, code_prompt: 0, wrong: 0, seen: mem::List.empty(alloc), shown: 0)
+} Desk.start
+
+/// Draws a claim code on an unclaimed machine; on a dedicated console, reads the reserved lane from a keyed task and subscribes to `/sys/approvals` from another.
+pub fn Desk.resume(mut self, reason: sys::ResumeReason, mut env: Env, mut cx: sys::Cx[Console]) {
+    let alloc = env.alloc
+    if not env.booted.claimed {
+        mut self.draw_code(mut env, mut cx)
+    }
+    if not env.dedicated {
+        return
+    }
+    let uart = env.uart
+    let clock = env.clock
+    mut cx.spawn(key: READING, run: fn(out: sys::Outbox[Console]) fails task::Cancelled uses wait limits stack 32_768 {
+        try await read_lane(uart, clock, out, alloc)
+    })
+    let system = env.system
+    let own = env.own
+    mut cx.spawn(key: SUBSCRIBING, run: fn(out: sys::Outbox[Console]) fails task::Cancelled uses wait limits stack 16_384 {
+        match attempt await system.subscribe(ident::Path(text: text::String.of("/approvals", alloc)), since: ident::CommitId(number: 0), port: own, alloc) {
+            Err(store::service::ViewError.Cancelled(cancelled)) => fail cancelled
+            else => {
+            }
+        }
+    })
+} Desk.resume
+
+/// Draws a new claim code from the kernel's entropy, valid for `CODE_MS`, which a dedicated console prints.
+fn Desk.draw_code(mut self, mut env: Env, mut cx: sys::Cx[Console]) {
+    var code = Array[u8, 16].filled(0)
+    discard attempt env.random.fill(mut code.view_mut())
+    self.code = Some(code)
+    self.wrong = 0
+    self.code_prompt = self.next_prompt
+    self.next_prompt += 1
+    mut cx.after(ms: CODE_MS, send: Console.prompt_due(prompt: self.code_prompt))
+    if env.dedicated {
+        mut self.print_claim(mut env, mut cx)
+    }
+} Desk.draw_code
+
+/// Prints from a keyed task the claim with the code drawn, or fails `claim` with `policy.already-claimed` on a claimed machine.
+fn Desk.print_claim(mut self, mut env: Env, mut cx: sys::Cx[Console]) {
+    let alloc = env.alloc
+    let Some(code) = self.code else {
+        mut self.print(failed_block(verb: "claim", code: "policy.already-claimed", subject: "-", alloc), mut env, mut cx)
+        return
+    }
+    let reach = Reach.of(env)
+    let booted = env.booted
+    mut cx.spawn(key: PRINTING, run: fn(out: sys::Outbox[Console]) fails task::Cancelled uses wait limits stack 32_768 {
+        let block = try await reach.claim_printed(code, booted)
+        discard attempt await out.served(request: 0, reply: sys::Encoded.empty(alloc), block: Some(take block))
+    })
+} Desk.print_claim
+
 pub fn Desk.line(mut self, take text: text::String, mut env: Env, mut cx: sys::Cx[Console]) {
-    mut self.lines.push(take text)
-    mut self.answer(mut env, mut cx)
+    mut self.take_line(take text, mut env, mut cx)
 } Desk.line
 
-fn Desk.answered(mut self, take block: mem::Bytes, mut env: Env, mut cx: sys::Cx[Console]) {
-    self.answering = false
-    mut self.output.push(take block)
-    mut self.write(mut env, mut cx)
-    mut self.answer(mut env, mut cx)
-} Desk.answered
+fn Desk.typed(mut self, take text: text::String, mut env: Env, mut cx: sys::Cx[Console]) {
+    mut self.take_line(take text, mut env, mut cx)
+} Desk.typed
 
-/// Has a keyed task answer the next line waiting, once none is being answered.
+/// Takes a line: `yes` answers a claim's presence, `claim` prints the claim and `claim <key>` claims the machine at once; any other line waits for its answer in turn.
+fn Desk.take_line(mut self, take text: text::String, mut env: Env, mut cx: sys::Cx[Console]) {
+    if text.as_str() == "yes" and self.presence() != 0 {
+        let Some(Dialog.Presence(prompt: _, request: request, key: key, transport: transport, encrypt: encrypt)) = mut self.dialog.extract() else {
+            return
+        }
+        mut self.claimed(request, key, take transport, encrypt, mut env, mut cx)
+        return
+    }
+    if text.as_str() == "claim" {
+        mut self.print_claim(mut env, mut cx)
+        return
+    }
+    if text.as_str().starts_with("claim ") {
+        mut self.typed_claim(text.as_str(), mut env, mut cx)
+        return
+    }
+    mut self.lines.push(take text)
+    mut self.answer(mut env, mut cx)
+} Desk.take_line
+
+/// `claim <key>` typed at the console, its own presence.
+fn Desk.typed_claim(mut self, text: Str, mut env: Env, mut cx: sys::Cx[Console]) {
+    let alloc = env.alloc
+    if self.code.is_none() {
+        mut self.print(failed_block(verb: "claim", code: "policy.already-claimed", subject: "-", alloc), mut env, mut cx)
+        return
+    }
+    let Some(written) = text.slice_bytes(6, end: text.byte_len()) else {
+        return
+    }
+    let Some(key) = ident::parse_key(written) else {
+        mut self.print(failed_block(verb: "claim", code: "request.invalid-operand", subject: written, alloc), mut env, mut cx)
+        return
+    }
+    mut self.claimed(request: 0, key, transport: text::String.of("console", alloc), encrypt: false, mut env, mut cx)
+} Desk.typed_claim
+
+/// Has a keyed task answer the next line waiting, once none is being answered, as the reply to the prompt waiting other than a claim's presence.
 fn Desk.answer(mut self, mut env: Env, mut cx: sys::Cx[Console]) {
     if self.answering or self.lines.len() == 0 {
         return
     }
     let text = mut self.lines.remove(0)
+    var dialog: Option[Dialog] = None
+    if self.presence() == 0 {
+        dialog = mut self.dialog.extract()
+    }
     self.answering = true
-    let live = env.live
-    let alloc = env.alloc
-    mut cx.spawn(key: ANSWERING, run: fn[take text](out: sys::Outbox[Console]) fails task::Cancelled uses wait limits stack 65_536 {
-        let block = try await answer(text.as_str(), live, alloc)
-        discard attempt await out.answered(block: take block)
+    let nonce = mut self.pin_nonce(text.as_str(), mut env)
+    let reach = Reach.of(env)
+    mut cx.spawn(key: ANSWERING, run: fn[take text, take dialog](out: sys::Outbox[Console]) fails task::Cancelled uses wait limits stack 65_536 {
+        let Answered(block: block, dialog: next) = try await reach.answer(text.as_str(), take dialog, nonce)
+        discard attempt await out.answered(block: take block, dialog: take next)
     })
 } Desk.answer
+
+/// For the line `pin`, a new nonce, kept for the session's call within `PROMPT_S`.
+fn Desk.pin_nonce(mut self, text: Str, mut env: Env) -> Option[Array[u8, 16]] {
+    if text != "pin" {
+        return None
+    }
+    var nonce = Array[u8, 16].filled(0)
+    discard attempt env.random.fill(mut nonce.view_mut())
+    self.nonce = Some(PinNonce(nonce: nonce, expires_ns: now_ns(env.clock).saturating_add(u64.widen(PROMPT_S) * 1_000_000_000)))
+    return Some(nonce)
+} Desk.pin_nonce
+
+fn Desk.answered(mut self, take block: mem::Bytes, take dialog: Option[Dialog], mut env: Env, mut cx: sys::Cx[Console]) {
+    self.answering = false
+    match dialog {
+        Some(next) => {
+            self.dialog = Some(take next)
+        }
+        None => {
+        }
+    }
+    mut self.print(take block, mut env, mut cx)
+    mut self.answer(mut env, mut cx)
+} Desk.answered
+
+/// Prints `prompt` with its time, `PROMPT_S`, and arms its end: its number.
+fn Desk.prompted(mut self, prompt: Str, mut env: Env, mut cx: sys::Cx[Console]) -> u64 {
+    let alloc = env.alloc
+    let number = self.next_prompt
+    self.next_prompt += 1
+    var record = text::String.of("prompt ", alloc)
+    mut record.append(prompt)
+    mut record.append(", answer: yes, within_s: ")
+    mut record.write(Dyn[Render].view(PROMPT_S), budget: 12)
+    mut self.print(block_of(word: "ok", verb: "claim", records: single(record.as_str(), alloc), alloc), mut env, mut cx)
+    mut cx.after(ms: u64.widen(PROMPT_S) * 1_000, send: Console.prompt_due(prompt: number))
+    return number
+} Desk.prompted
+
+/// Ends the prompt numbered `prompt` unanswered, a claim failing with `policy.claim-declined`, or draws a new claim code when the one drawn with that number expired.
+fn Desk.prompt_due(mut self, take prompt: u64, mut env: Env, mut cx: sys::Cx[Console]) {
+    if prompt == self.code_prompt {
+        if self.code.is_some() {
+            mut self.draw_code(mut env, mut cx)
+        }
+        return
+    }
+    if prompt == 0 or self.presence() != prompt {
+        return
+    }
+    let Some(Dialog.Presence(prompt: _, request: request, key: _, transport: _, encrypt: _)) = mut self.dialog.extract() else {
+        return
+    }
+    mut self.refuse(request, code: "policy.claim-declined", mut env, mut cx)
+    mut self.draw_code(mut env, mut cx)
+} Desk.prompt_due
+
+/// The number of the claim's presence prompt waiting, 0 when none waits.
+fn Desk.presence(self) -> u64 {
+    return match self.dialog {
+        Some(Dialog.Presence(prompt: prompt, request: _, key: _, transport: _, encrypt: _)) => prompt
+        else => 0
+    }
+} Desk.presence
+
+/// Queues `block` for the reserved lane.
+fn Desk.print(mut self, take block: mem::Bytes, mut env: Env, mut cx: sys::Cx[Console]) {
+    mut self.output.push(take block)
+    mut self.write(mut env, mut cx)
+} Desk.print
 
 fn Desk.written(mut self, mut env: Env, mut cx: sys::Cx[Console]) {
     self.writing = false
@@ -90,22 +400,262 @@ fn Desk.write(mut self, mut env: Env, mut cx: sys::Cx[Console]) {
     })
 } Desk.write
 
-/// The block answering the console line `text`, of the id `console`.
-fn answer(text: Str, live: store::service::View, alloc: mem::Alloc) -> mem::Bytes fails task::Cancelled uses wait {
-    var records = mem::List[text::String].empty(alloc)
-    var word = "failed"
-    if text == "status" {
-        word = "ok"
-        mut records.push(try await record_line(live, name: "status", type: "os::LiveStatus", alloc))
-        mut records.push(try await record_line(live, name: "security", type: "os::LiveSecurity", alloc))
-    } else {
-        var error = text::String.of("error request.unknown-verb ", alloc)
-        mut error.append(text)
-        mut records.push(take error)
+/// The hash a freeze's audit entry names: the signed request's when it has one, else that of kind `request` of the control's words.
+fn effect_of(action: policy::Action, signed: Option[policy::SignedRequest], alloc: mem::Alloc) -> ident::HashValue {
+    return match signed {
+        Some(request) => request.request.hash(alloc)
+        None => ident::HashValue.of_object(ident::Kind.Request, bytes: action.words().as_bytes())
     }
+} effect_of
+
+/// Fails the postponed request `request` with `code`.
+fn Desk.refuse(mut self, request: u64, code: Str, mut env: Env, mut cx: sys::Cx[Console]) {
+    if request == 0 {
+        return
+    }
+    let outcome: Result[Unit, ConsoleFailure] = Err(refused(code))
+    var bytes = mem::Bytes.empty(env.alloc)
+    mem::wire::Codec[Result[Unit, ConsoleFailure]].encode(outcome, out: mut bytes)
+    discard attempt mut cx.reply(request, reply: sys::Encoded(bytes: take bytes, handles: mem::List.empty(env.alloc)))
+} Desk.refuse
+
+/// Answers the request `request` with `reply`, a request 0 being none, and prints `block`.
+fn Desk.served(mut self, take request: u64, take reply: sys::Encoded, take block: Option[mem::Bytes], mut env: Env, mut cx: sys::Cx[Console]) {
+    if request != 0 {
+        mut cx.cancel(key: SERVING + request)
+        discard attempt mut cx.reply(request, reply)
+    }
+    match block {
+        Some(printed) => mut self.print(take printed, mut env, mut cx)
+        None => {
+        }
+    }
+} Desk.served
+
+pub fn Desk.pin(mut self, take principal: ident::Principal, take nonce: Array[u8, 16], mut env: Env, mut cx: sys::Cx[Console]) fails ConsoleFailure {
+    let alloc = env.alloc
+    if not env.dedicated and not env.dev {
+        fail refused("policy.console-shared")
+    }
+    let fresh = match self.nonce {
+        Some(printed) => printed.nonce == nonce and printed.expires_ns > now_ns(env.clock)
+        None => false
+    }
+    if not fresh {
+        fail refused("policy.request-stale")
+    }
+    self.nonce = None
+    if env.dedicated {
+        var prompt = text::String.of("prompt pin of ", alloc)
+        mut prompt.append(principal.text.as_str())
+        mut self.print(block_of(word: "ok", verb: "pin", records: single(prompt.as_str(), alloc), alloc), mut env, mut cx)
+    }
+    self.dialog = Some(Dialog.Pinning(principal: take principal, entered: None))
+} Desk.pin
+
+pub fn Desk.freeze(
+    mut self,
+    take action: policy::Action,
+    take principal: ident::Principal,
+    take signed: Option[policy::SignedRequest],
+    take session: Option[ident::SessionId],
+    mut env: Env,
+    mut cx: sys::Cx[Console],
+    ) -> Froze fails ConsoleFailure {
+    let alloc = env.alloc
+    if action == policy::Action.Rollback or action == policy::Action.Recovery {
+        fail refused("request.invalid-operand")
+    }
+    if not action.invokable_by(principal.text.as_str()) {
+        fail refused("policy.not-human")
+    }
+    let effect = effect_of(action, signed, alloc)
+    if signed.is_some() {
+        let now = now_ns(env.clock)
+        mut self.seen.retain(fn(each: Seen) => each.until_ns > now)
+        if self.seen.position(fn(each: Seen) => each.hash == effect).is_some() {
+            fail refused("policy.request-stale")
+        }
+        mut self.seen.push(Seen(hash: effect, until_ns: now.saturating_add(REQUEST_MEMORY_NS)))
+    }
+    let Some(request) = mut cx.postpone() else {
+        fail refused("policy.request-stale")
+    }
+    let reach = Reach.of(env)
+    let dedicated = env.dedicated
+    mut cx.spawn(key: SERVING + request, run: fn[take principal, take signed](out: sys::Outbox[Console]) fails task::Cancelled uses wait limits stack 65_536 {
+        let outcome = try await reach.invoked(action, take principal, take signed, session, effect)
+        var block: Option[mem::Bytes] = None
+        match outcome {
+            Ok(froze) => {
+                if dedicated {
+                    block = Some(frozen_block(action, froze, alloc))
+                }
+            }
+            Err(_) => {
+            }
+        }
+        var bytes = mem::Bytes.empty(alloc)
+        let reply: Result[Froze, ConsoleFailure] = match outcome {
+            Ok(froze) => Ok(froze)
+            Err(code) => Err(ConsoleFailure.Failed(code: code))
+        }
+        mem::wire::Codec[Result[Froze, ConsoleFailure]].encode(reply, out: mut bytes)
+        discard attempt await out.served(request, reply: sys::Encoded(bytes: take bytes, handles: mem::List.empty(alloc)), take block)
+    })
+    fail refused("policy.request-stale")
+} Desk.freeze
+
+pub fn Desk.claim(
+    mut self,
+    take code: Array[u8, 16],
+    take key: Array[u8, 32],
+    take transport: text::String,
+    take encrypt: bool,
+    mut env: Env,
+    mut cx: sys::Cx[Console],
+    ) fails ConsoleFailure {
+    let alloc = env.alloc
+    let Some(printed) = self.code else {
+        fail refused("policy.already-claimed")
+    }
+    if code != printed {
+        self.wrong += 1
+        if self.wrong >= 3 {
+            mut self.draw_code(mut env, mut cx)
+        }
+        fail refused("policy.claim-code")
+    }
+    let Some(request) = mut cx.postpone() else {
+        fail refused("policy.claim-declined")
+    }
+    if env.dev {
+        mut self.claimed(request, key, take transport, encrypt, mut env, mut cx)
+        fail refused("policy.claim-declined")
+    }
+    var prompt = text::String.of("claim key: ", alloc)
+    mut prompt.append(ident::HashValue.of_content(key.view()).short_form().as_str())
+    mut prompt.append(", transport: ")
+    mut prompt.append(transport.as_str())
+    let number = mut self.prompted(prompt.as_str(), mut env, mut cx)
+    self.dialog = Some(Dialog.Presence(prompt: number, request: request, key: key, transport: take transport, encrypt: encrypt))
+    fail refused("policy.claim-declined")
+} Desk.claim
+
+/// Claims the machine for `key` from a keyed task once presence is given, answering `request`, a request 0 being none; on a dedicated console the owner's PIN is read next.
+fn Desk.claimed(mut self, request: u64, key: Array[u8, 32], take transport: text::String, encrypt: bool, mut env: Env, mut cx: sys::Cx[Console]) {
+    let alloc = env.alloc
+    self.code = None
+    let reach = Reach.of(env)
+    let dedicated = env.dedicated
+    mut cx.spawn(key: SERVING + request, run: fn[take transport](out: sys::Outbox[Console]) fails task::Cancelled uses wait limits stack 65_536 {
+        let outcome = try await reach.owned(key, transport: transport.as_str(), encrypt, dedicated)
+        var bytes = mem::Bytes.empty(alloc)
+        var block: Option[mem::Bytes] = None
+        let reply: Result[Unit, ConsoleFailure] = match outcome {
+            Ok(_) => Ok(Unit)
+            Err(code) => Err(ConsoleFailure.Failed(code: code))
+        }
+        match outcome {
+            Ok(printed) => {
+                block = Some(take printed)
+            }
+            Err(code) => {
+                block = Some(failed_block(verb: "claim", code: code.as_str(), subject: "-", alloc))
+            }
+        }
+        mem::wire::Codec[Result[Unit, ConsoleFailure]].encode(reply, out: mut bytes)
+        discard attempt await out.served(request, reply: sys::Encoded(bytes: take bytes, handles: mem::List.empty(alloc)), take block)
+    })
+    if env.dedicated {
+        self.dialog = Some(Dialog.Pinning(principal: ident::Principal(text: text::Fixed[64].of("owner")), entered: None))
+    }
+} Desk.claimed
+
+/// Shows from a keyed task the approvals pending that it did not show yet.
+pub fn Desk.changed(
+    mut self,
+    take subscription: u64,
+    take commit: ident::CommitId,
+    take paths: mem::List[ident::Path],
+    take more: u64,
+    mut env: Env,
+    mut cx: sys::Cx[Console],
+    ) {
+    let reach = Reach.of(env)
+    let shown = self.shown
+    mut cx.spawn(key: SHOWING, run: fn(out: sys::Outbox[Console]) fails task::Cancelled uses wait limits stack 65_536 {
+        let Showing(block: block, shown: last) = try await reach.unshown(after: shown)
+        discard attempt await out.showed(take block, shown: last)
+    })
+} Desk.changed
+
+fn Desk.showed(mut self, take block: Option[mem::Bytes], take shown: u64, mut env: Env, mut cx: sys::Cx[Console]) {
+    if shown > self.shown {
+        self.shown = shown
+    }
+    match block {
+        Some(printed) => mut self.print(take printed, mut env, mut cx)
+        None => {
+        }
+    }
+} Desk.showed
+
+pub fn Desk.appended(mut self, take subscription: u64, take path: ident::Path, take seq: u64, mut env: Env, mut cx: sys::Cx[Console]) {
+} Desk.appended
+
+pub fn Desk.lost(mut self, take subscription: u64, take commits: u64, mut env: Env, mut cx: sys::Cx[Console]) {
+} Desk.lost
+
+/// Reads the reserved lane of the console UART for good, posting each line it completes, and reads again `READ_RETRY_MS` after a read fails.
+fn read_lane(uart: os::Port[devices::Console], clock: sys::Clock, out: sys::Outbox[Console], alloc: mem::Alloc) fails task::Cancelled uses wait {
+    var line = mem::Bytes.empty(alloc)
+    loop {
+        var call = sys::Encoded.empty(alloc)
+        let reply = sys::Wire[devices::Console].read_reserved(mut call, max: READ_BYTES)
+        let data = match first attempt await uart.call(take call, reply, alloc) {
+            Ok(bytes) => bytes
+            Err(os::PortError.Cancelled(cancelled)) => fail cancelled
+            Err(_) => {
+                try await clock.sleep(READ_RETRY_MS)
+                continue
+            }
+        }
+        let lines = lines_of(data.view(), mut line, alloc)
+        for typed in take lines {
+            discard attempt await out.typed(text: take typed)
+        }
+    }
+} read_lane
+
+/// The lines the bytes `data` complete after `line`, which keeps the line they leave unended.
+validator fn lines_of(data: Untrusted[Slice[u8]], mut line: mem::Bytes, alloc: mem::Alloc) -> mem::List[text::String] {
+    var lines = mem::List[text::String].empty(alloc)
+    for byte in data.inspect() {
+        if byte != b'\n' and byte != b'\r' {
+            if line.len() < usize.widen(READ_BYTES) {
+                mut line.push(byte)
+            }
+            continue
+        }
+        if line.len() == 0 {
+            continue
+        }
+        match attempt text::String.try_from_utf8(line.view(), alloc) {
+            Ok(text) => mut lines.push(take text)
+            Err(_) => {
+            }
+        }
+        mut line.truncate(0)
+    }
+    return lines
+} lines_of
+
+/// The block of the id `console` answering `verb` with `word` and the records `records`.
+fn block_of(word: Str, verb: Str, records: mem::List[text::String], alloc: mem::Alloc) -> mem::Bytes {
     var verdict = text::String.of(word, alloc)
     mut verdict.append(" console ")
-    mut verdict.append(text)
+    mut verdict.append(verb)
     mut verdict.append(": records ")
     mut verdict.write(Dyn[Render].view(records.len()), budget: 24)
     mut verdict.push('\n')
@@ -117,37 +667,27 @@ fn answer(text: Str, live: store::service::View, alloc: mem::Alloc) -> mem::Byte
     }
     mut block.append(verdict.as_bytes())
     return block
-} answer
+} block_of
 
-/// The `node` record of the record `/live/<name>`, read through the View of `/live`, its value rendered on a continuation line.
-fn record_line(live: store::service::View, name: Str, type: Str, alloc: mem::Alloc) -> text::String fails task::Cancelled uses wait {
-    var path = text::String.of("/", alloc)
-    mut path.append(name)
-    var line = text::String.of("node /live/", alloc)
-    mut line.append(name)
-    mut line.append(", type: \"")
-    mut line.append(type)
-    mut line.append("\"\n    ")
-    let node = match first attempt await live.get(ident::Path(text: take path), at: None, alloc) {
-        Ok(found) => found
-        Err(store::service::ViewError.Cancelled(cancelled)) => fail cancelled
-        Err(_) => return line
+/// The block failing `verb` with the record `error <code> <subject>`.
+fn failed_block(verb: Str, code: Str, subject: Str, alloc: mem::Alloc) -> mem::Bytes {
+    var record = text::String.of("error ", alloc)
+    mut record.append(code)
+    mut record.push(' ')
+    mut record.append(subject)
+    return block_of(word: "failed", verb, records: single(record.as_str(), alloc), alloc)
+} failed_block
+
+fn single(text: Str, alloc: mem::Alloc) -> mem::List[text::String] {
+    var held = mem::List[text::String].empty(alloc)
+    mut held.push(text::String.of(text, alloc))
+    return held
+} single
+
+/// The monotonic time in nanoseconds, 0 through a revoked clock.
+fn now_ns(clock: sys::Clock) -> u64 {
+    return match attempt clock.elapsed_ns() {
+        Ok(ns) => ns
+        Err(_) => 0
     }
-    let Some(value) = node.value else {
-        return line
-    }
-    if type == "os::LiveStatus" {
-        match attempt mem::wire::Codec[os::LiveStatus].decode(value.view(), alloc) {
-            Ok(status) => mut line.write(Dyn[Render].view(status), budget: 65_536)
-            Err(_) => {
-            }
-        }
-    } else {
-        match attempt mem::wire::Codec[os::LiveSecurity].decode(value.view(), alloc) {
-            Ok(security) => mut line.write(Dyn[Render].view(security), budget: 65_536)
-            Err(_) => {
-            }
-        }
-    }
-    return line
-} record_line
+} now_ns

@@ -1,0 +1,259 @@
+//! The emergency controls `console` runs: the freezes, in one commit each, and `rollback` and `recovery` through `boot`.
+
+/// The type of `/sys/config/supervisor`.
+const SUPERVISOR_CONFIG_TYPE: Str = "supervisor::SupervisorConfig"
+
+/// Carries out the freeze `action` for `principal`: checks a request `signed` outside a session, which verifies by its principal's key for the purpose `request`, names the machine and lies within 5 min of the wall time, then freezes acting in `session` when it names one, with the intent the control's words; gives what the freeze did, or the code of the failure.
+fn Reach.invoked(
+    self,
+    action: policy::Action,
+    take principal: ident::Principal,
+    take signed: Option[policy::SignedRequest],
+    session: Option[ident::SessionId],
+    effect: ident::HashValue,
+    ) -> Result[Froze, text::Fixed[32]] fails task::Cancelled uses wait {
+    let alloc = self.alloc
+    match signed {
+        Some(given) => {
+            var call = sys::Encoded.empty(alloc)
+            let reply = sys::Wire[keys::Keys].verify(mut call, principal: ident::Principal(text: given.request.principal.text), kind: text::String.of("request", alloc), subject: effect, signature: given.signature, former: false)
+            match first attempt await self.keys.call(take call, reply, alloc) {
+                Ok(_) => {
+                }
+                Err(os::PortError.Cancelled(cancelled)) => fail cancelled
+                Err(_) => return Err(text::Fixed[32].of("auth.bad-signature"))
+            }
+            if given.request.action != action or given.request.principal != principal {
+                return Err(text::Fixed[32].of("auth.bad-signature"))
+            }
+            match given.request.refusal(now: self.wall.now(self.clock), machine: try await self.machine()) {
+                Some(code) => return Err(code)
+                None => {
+                }
+            }
+        }
+        None => {
+        }
+    }
+    return try await self.freeze(action, take principal, session, intent: action.words().as_str(), effect)
+} Reach.invoked
+
+/// Freezes as `action` asks in one commit, acting for `principal` in `session` when it names one, with the intent `intent`: removes every grant a principal of an agent's family holds for `agents`, every `Egress` grant for `egress`, both with `frozen` set in `/sys/config/supervisor` for `all`; then withdraws the approvals pending that agents' families asked, adds the audit entry `freeze` of effect `effect`, and emits `policy.frozen`. Gives what it did, or the code of the failure.
+fn Reach.freeze(
+    self,
+    action: policy::Action,
+    take principal: ident::Principal,
+    session: Option[ident::SessionId],
+    intent: Str,
+    effect: ident::HashValue,
+    ) -> Result[Froze, text::Fixed[32]] fails task::Cancelled uses wait {
+    let alloc = self.alloc
+    let agents = action == policy::Action.FreezeAgents or action == policy::Action.FreezeAll
+    let egress = action == policy::Action.FreezeEgress or action == policy::Action.FreezeAll
+    var writes = mem::List[store::Write].empty(alloc)
+    var removed: u32 = 0
+    for node in try await self.children("/grants") {
+        let Some(value) = node.value else {
+            continue
+        }
+        let Some(grant) = grant_from(value.view(), alloc) else {
+            continue
+        }
+        var removing = egress and is_egress(grant.object)
+        if agents and not removing {
+            removing = try await self.of_agents(grant.holder)
+        }
+        if removing {
+            removed += 1
+            var path = text::String.of("/grants/", alloc)
+            mut path.append(name_of(node.path.text.as_str(), alloc).as_str())
+            mut writes.push(store::Write.Delete(path: ident::Path(text: take path)))
+        }
+    }
+    if action == policy::Action.FreezeAll {
+        match try await self.frozen_config() {
+            Some(write) => mut writes.push(take write)
+            None => {
+            }
+        }
+    }
+    let writer = match session {
+        Some(acting) => match first attempt await self.system.acting(ident::Principal(text: principal.text), session: acting, origins: mem::List.empty(alloc), alloc) {
+            Ok(view) => view
+            Err(store::service::ViewError.Cancelled(cancelled)) => fail cancelled
+            Err(failed) => return Err(failed.code())
+        }
+        None => self.system
+    }
+    let transaction = store::Transaction(base: None, reads: mem::List.empty(alloc), expects: mem::List.empty(alloc), writes: take writes, key: None, plan: None, intent: Some(text::String.of(intent, alloc)))
+    let committed = match first attempt await writer.commit(take transaction, typed: true, alloc) {
+        Ok(made) => made
+        Err(store::service::ViewError.Cancelled(cancelled)) => fail cancelled
+        Err(failed) => return Err(failed.code())
+    }
+    if agents {
+        try await self.withdraw_agents()
+    }
+    discard try await self.events.audit(journal::Audited(principal: ident::Principal(text: principal.text), session: session, taint: mem::List.empty(alloc), operation: text::String.of("freeze", alloc), plan: None, rule: None, approval: None, effect: effect, result: journal::AuditResult.Ok), alloc)
+    try await self.events.emit("policy.frozen", severity: journal::Severity.Critical, payload: policy::Frozen(control: action, principal: take principal, commit: Some(committed.number)), alloc)
+    return Ok(Froze(commit: committed.number, grants: removed))
+} Reach.freeze
+
+/// `rollback` or `recovery` typed at the console, through `boot` once the owner's PIN `pin` checks.
+fn Reach.owner_control(self, action: policy::Action, pin: Str) -> mem::Bytes fails task::Cancelled uses wait {
+    let alloc = self.alloc
+    let words = action.words()
+    let owner = ident::Principal(text: text::Fixed[64].of("owner"))
+    match try await self.pin_checked(owner, pin) {
+        Some(code) => return failed_block(verb: words.as_str(), code: code.as_str(), subject: "owner", alloc)
+        None => {
+        }
+    }
+    var call = sys::Encoded.empty(alloc)
+    let reply = match action {
+        policy::Action.Rollback => sys::Wire[generations::Generations].rollback(mut call)
+        else => sys::Wire[generations::Generations].recovery(mut call)
+    }
+    try await self.events.emit("policy.frozen", severity: journal::Severity.Critical, payload: policy::Frozen(control: action, principal: ident::Principal(text: owner.text), commit: None), alloc)
+    discard try await self.events.audit(journal::Audited(principal: take owner, session: None, taint: mem::List.empty(alloc), operation: text::String.of("freeze", alloc), plan: None, rule: None, approval: None, effect: ident::HashValue.of_object(ident::Kind.Request, bytes: words.as_bytes()), result: journal::AuditResult.Ok), alloc)
+    return match first attempt await self.boot.call(take call, reply, alloc) {
+        Ok(_) => block_of(word: "ok", verb: words.as_str(), records: single(words.as_str(), alloc), alloc)
+        Err(os::PortError.Cancelled(cancelled)) => fail cancelled
+        Err(os::PortError.Failed(failure)) => failed_block(verb: words.as_str(), code: failure.code().as_str(), subject: "boot", alloc)
+        Err(port) => failed_block(verb: words.as_str(), code: port.code().as_str(), subject: "boot", alloc)
+    }
+} Reach.owner_control
+
+/// The block a freeze prints: `frozen <scope>, commit, grants`.
+fn frozen_block(action: policy::Action, froze: Froze, alloc: mem::Alloc) -> mem::Bytes {
+    let words = action.words()
+    var record = text::String.of("frozen ", alloc)
+    match words.as_str().slice_bytes(7, end: words.as_str().byte_len()) {
+        Some(scope) => mut record.append(scope)
+        None => {
+        }
+    }
+    mut record.append(", commit: ")
+    mut record.write(Dyn[Render].view(froze.commit), budget: 24)
+    mut record.append(", grants: ")
+    mut record.write(Dyn[Render].view(froze.grants), budget: 12)
+    return block_of(word: "ok", verb: words.as_str(), records: single(record.as_str(), alloc), alloc)
+} frozen_block
+
+/// Whether the grant's object is an `Egress` one.
+fn is_egress(object: os::Object) -> bool {
+    return match object {
+        os::Object.Egress(destination: _, low: _, high: _) => true
+        else => false
+    }
+} is_egress
+
+/// Whether `holder` is of an agent's family: an `agent.*` principal or one of its descendants, or an instance acting for one.
+fn Reach.of_agents(self, holder: ident::Principal) -> bool fails task::Cancelled uses wait {
+    let alloc = self.alloc
+    let name = holder.text.as_str()
+    if name.starts_with("agent.") {
+        return true
+    }
+    if not name.starts_with("inst.") {
+        return false
+    }
+    let Some(moniker) = name.slice_bytes(5, end: name.byte_len()) else {
+        return false
+    }
+    var path = text::String.of("/instances/", alloc)
+    mut path.append(moniker)
+    let node = match first attempt await self.system.get(ident::Path(text: take path), at: None, alloc) {
+        Ok(found) => found
+        Err(store::service::ViewError.Cancelled(cancelled)) => fail cancelled
+        Err(_) => return false
+    }
+    let Some(value) = node.value else {
+        return false
+    }
+    return match spec_from(value.view(), alloc) {
+        Some(spec) => spec.principal.text.as_str().starts_with("agent.")
+        None => false
+    }
+} Reach.of_agents
+
+/// The write of `/sys/config/supervisor` with `frozen` set, `None` when it holds no configuration.
+fn Reach.frozen_config(self) -> Option[store::Write] fails task::Cancelled uses wait {
+    let alloc = self.alloc
+    let node = match first attempt await self.system.get(ident::Path(text: text::String.of("/config/supervisor", alloc)), at: None, alloc) {
+        Ok(found) => found
+        Err(store::service::ViewError.Cancelled(cancelled)) => fail cancelled
+        Err(_) => return None
+    }
+    let Some(value) = node.value else {
+        return None
+    }
+    let Some(held) = supervision_from(value.view(), alloc) else {
+        return None
+    }
+    var config = held
+    config.frozen = true
+    var bytes = mem::Bytes.empty(alloc)
+    mem::wire::Codec[supervisor::SupervisorConfig].encode(config, out: mut bytes)
+    let type = store::TypeRef.of(SUPERVISOR_CONFIG_TYPE, schema: mem::wire::Codec[supervisor::SupervisorConfig].schema_hash(), alloc)
+    return Some(store::Write.Put(path: ident::Path(text: text::String.of("/config/supervisor", alloc)), value: store::Value.Record(type: take type, bytes: take bytes, secret: false)))
+} Reach.frozen_config
+
+/// Has `policy` withdraw each pending approval a principal of an agent's family asked.
+fn Reach.withdraw_agents(self) fails task::Cancelled uses wait {
+    let alloc = self.alloc
+    for approval in try await self.approvals() {
+        if approval.state != policy::ApprovalState.Pending or not try await self.of_agents(approval.requester) {
+            continue
+        }
+        var call = sys::Encoded.empty(alloc)
+        let reply = sys::Wire[policy::Oversight].withdraw(mut call, approval: ident::ApprovalId(number: approval.number), lapsed: false)
+        match attempt await self.oversight.call(take call, reply, alloc) {
+            Err(os::PortError.Cancelled(cancelled)) => fail cancelled
+            else => {
+            }
+        }
+    }
+} Reach.withdraw_agents
+
+/// The machine id `/sys/config/policy` holds, zeros while it holds none.
+fn Reach.machine(self) -> Array[u8, 16] fails task::Cancelled uses wait {
+    let alloc = self.alloc
+    let node = match first attempt await self.system.get(ident::Path(text: text::String.of("/config/policy", alloc)), at: None, alloc) {
+        Ok(found) => found
+        Err(store::service::ViewError.Cancelled(cancelled)) => fail cancelled
+        Err(_) => return Array[u8, 16].filled(0)
+    }
+    let Some(value) = node.value else {
+        return Array[u8, 16].filled(0)
+    }
+    return machine_from(value.view(), alloc).value_or(Array[u8, 16].filled(0))
+} Reach.machine
+
+validator fn grant_from(raw: Untrusted[Slice[u8]], alloc: mem::Alloc) -> Option[os::Grant] {
+    return match attempt mem::wire::Codec[os::Grant].decode(raw, alloc) {
+        Ok(grant) => Some(take grant)
+        Err(_) => None
+    }
+} grant_from
+
+validator fn spec_from(raw: Untrusted[Slice[u8]], alloc: mem::Alloc) -> Option[os::InstanceSpec] {
+    return match attempt mem::wire::Codec[os::InstanceSpec].decode(raw, alloc) {
+        Ok(spec) => Some(take spec)
+        Err(_) => None
+    }
+} spec_from
+
+validator fn supervision_from(raw: Untrusted[Slice[u8]], alloc: mem::Alloc) -> Option[supervisor::SupervisorConfig] {
+    return match attempt mem::wire::Codec[supervisor::SupervisorConfig].decode(raw, alloc) {
+        Ok(config) => Some(take config)
+        Err(_) => None
+    }
+} supervision_from
+
+validator fn machine_from(raw: Untrusted[Slice[u8]], alloc: mem::Alloc) -> Option[Array[u8, 16]] {
+    return match attempt mem::wire::Codec[policy::PolicyConfig].decode(raw, alloc) {
+        Ok(config) => Some(config.machine)
+        Err(_) => None
+    }
+} machine_from

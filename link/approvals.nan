@@ -1,0 +1,471 @@
+//! Approvals as the link meets them: the ask of a plan whose apply the policy decides `Ask`, with the facts its approvers read first, the wait of its apply while the approval is pending, what each state the approval reaches does to the plan, and the `approve` verb.
+
+/// The facts of the plan `applying` its approvers read first: its steps by class, each point of no return as its outbox entry, and the previewing session's taint.
+fn Applying.facts(self, alloc: mem::Alloc) -> mem::List[text::String] {
+    var facts = mem::List[text::String].empty(alloc)
+    var counts = Array[u32, 4].filled(0)
+    for step in self.plan.effects.steps {
+        counts[usize.widen(step.class.rank())] += 1
+    }
+    var classes = text::String.of("steps none: ", alloc)
+    mut classes.write(Dyn[Render].view(counts[0]), budget: 12)
+    mut classes.append(", recorded: ")
+    mut classes.write(Dyn[Render].view(counts[1]), budget: 12)
+    mut classes.append(", restorable: ")
+    mut classes.write(Dyn[Render].view(counts[2]), budget: 12)
+    mut classes.append(", irreversible: ")
+    mut classes.write(Dyn[Render].view(counts[3]), budget: 12)
+    mut facts.push(take classes)
+    for delivery in self.plan.effects.deliveries {
+        if not delivery.class.is_irreversible() {
+            continue
+        }
+        var line = text::String.of("no-return step: ", alloc)
+        mut line.write(Dyn[Render].view(delivery.step), budget: 12)
+        mut line.append(", target: ")
+        mut line.append(delivery.target.as_str())
+        if delivery.destination.byte_len() > 0 {
+            mut line.append(", destination: ")
+            mut line.append(delivery.destination.as_str())
+        }
+        mut line.append(", size_bytes: ")
+        mut line.write(Dyn[Render].view(delivery.size_bytes), budget: 24)
+        mut line.append(", blake3: ")
+        mut line.append(delivery.blake3.short_form().as_str())
+        mut facts.push(take line)
+    }
+    if self.plan.effects.taint.len() > 0 {
+        var line = text::String.of("taint", alloc)
+        var separated = false
+        for label in self.plan.effects.taint {
+            mut line.append(match separated {
+                true => ", "
+                false => " "
+            })
+            mut line.append(label.text.as_str())
+            separated = true
+        }
+        mut facts.push(take line)
+    }
+    return facts
+} Applying.facts
+
+/// The key of the keyed task reading the approvals the plans kept await.
+const APPROVING: u64 = 9
+
+/// Asks `oversight` for the approval of the plan `applying` applies, which the policy decides `Ask`: what `policy` gives, or the failure of its refusal.
+fn ask_approval(applying: Applying, oversight: os::Port[policy::Oversight], alloc: mem::Alloc) -> Result[policy::Asked, Failure] fails task::Cancelled uses wait {
+    let Some(subjects) = duplicate(applying.subjects, alloc) else {
+        return Err(Failure.of("store.corrupt", subject: "plan", alloc))
+    }
+    let intent = match applying.plan.options.intent {
+        Some(text) => Some(text::String.of(text.as_str(), alloc))
+        None => None
+    }
+    let asking = policy::Asking(requester: ident::Principal(text: applying.plan.principal.text), session: Some(applying.session), plan: applying.hash, read_set: applying.plan.read_set_hash(alloc), subjects: take subjects, facts: applying.facts(alloc), intent: take intent, scheduled: applying.scheduled.is_some())
+    var call = sys::Encoded.empty(alloc)
+    let reply = sys::Wire[policy::Oversight].ask(mut call, take asking)
+    return match first attempt await oversight.call(take call, reply, alloc) {
+        Ok(asked) => Ok(asked)
+        Err(os::PortError.Cancelled(cancelled)) => fail cancelled
+        Err(os::PortError.Failed(failure)) => Err(Failure.of(failure.code().as_str(), subject: "policy", alloc))
+        Err(failed) => Err(Failure.of(failed.code().as_str(), subject: "policy", alloc))
+    }
+} ask_approval
+
+/// Commits the record of the plan `applying` at `/sys/plans` through `acting` while it awaits its approval, giving the store's code when that fails.
+fn keep_awaiting(applying: Applying, acting: store::service::View, alloc: mem::Alloc) -> Option[text::String] fails task::Cancelled uses wait {
+    var record = mem::Bytes.empty(alloc)
+    mem::wire::Codec[Plan].encode(applying.plan, out: mut record)
+    var writes = mem::List[store::Write].empty(alloc)
+    mut writes.push(store::Write.Put(path: plan_path(applying.hash, alloc), value: store::Value.Record(type: store::TypeRef.of("link::Plan", schema: mem::wire::Codec[Plan].schema_hash(), alloc), bytes: take record, secret: false)))
+    return try await commit_writes(applying, take writes, acting, alloc)
+} keep_awaiting
+
+/// The state a plan ends in when its apply fails with `code`: `denied` for a policy that denies it, `failed` otherwise.
+fn state_of(code: Str) -> PlanState {
+    return match code == "policy.denied" {
+        true => PlanState.Denied
+        false => PlanState.Failed
+    }
+} state_of
+
+/// What an approval a plan awaits became.
+pub closed struct ApprovalMove derives Copy, Eq, Encode {
+    pub approval: ident::ApprovalId
+    pub state: policy::ApprovalState
+} ApprovalMove
+
+/// Has a keyed task read the approvals the plans kept await, after a commit changed `/sys/approvals`.
+fn Linker.read_approvals(mut self, mut env: Env, mut cx: sys::Cx[LinkSession]) {
+    let alloc = env.alloc
+    var awaited = mem::List[ident::ApprovalId].empty(alloc)
+    for held in self.plans {
+        if held.state != PlanState.AwaitingApproval {
+            continue
+        }
+        match held.approval {
+            Some(found) => mut awaited.push(found)
+            None => {
+            }
+        }
+    }
+    if awaited.len() == 0 {
+        return
+    }
+    let tree = env.tree
+    mut cx.spawn(key: APPROVING, run: fn[take awaited](out: sys::Outbox[LinkSession]) fails task::Cancelled uses wait limits stack 32_768 {
+        var moved = mem::List[ApprovalMove].empty(alloc)
+        for approval in awaited {
+            var path = text::String.of("/sys/approvals/", alloc)
+            mut path.append(approval.to_text().as_str())
+            match try await Records[policy::Approval].at(tree, path: path.as_str(), alloc) {
+                Some(record) => mut moved.push(ApprovalMove(approval: approval, state: record.state))
+                None => {
+                }
+            }
+        }
+        discard attempt await out.approvals_moved(moved: take moved)
+    })
+} Linker.read_approvals
+
+/// Moves each plan awaiting an approval that `moved` names out of `pending`: an allow resumes its waiting apply, or makes the plan of a `call` previewed again; a deny, an expiry, a lapse and a withdrawal end it.
+fn Linker.approvals_moved(mut self, take moved: mem::List[ApprovalMove], mut env: Env, mut cx: sys::Cx[LinkSession]) {
+    for change in moved {
+        let Some(plan_at) = self.plans.position(fn(each: KeptPlan) => each.state == PlanState.AwaitingApproval and each.approval == Some(change.approval)) else {
+            continue
+        }
+        match change.state {
+            policy::ApprovalState.Pending => {
+            }
+            policy::ApprovalState.Allowed => mut self.resume_approved(plan_at, mut env, mut cx)
+            policy::ApprovalState.Denied => mut self.end_awaiting(plan_at, state: PlanState.Denied, code: "policy.approval-denied", mut env, mut cx)
+            policy::ApprovalState.Expired => mut self.end_awaiting(plan_at, state: PlanState.Expired, code: "policy.approval-expired", mut env, mut cx)
+            policy::ApprovalState.Lapsed => mut self.end_awaiting(plan_at, state: PlanState.Failed, code: "plan.stale", mut env, mut cx)
+            policy::ApprovalState.Withdrawn => mut self.end_awaiting(plan_at, state: PlanState.Failed, code: "plan.cancelled", mut env, mut cx)
+        }
+    }
+} Linker.approvals_moved
+
+/// Resumes the apply waiting on the plan kept at `plan_at`, now that its approval allows it, or makes the plan of a `call` previewed again for an `apply` to come.
+fn Linker.resume_approved(mut self, plan_at: usize, mut env: Env, mut cx: sys::Cx[LinkSession]) {
+    let waiting = match self.plans[plan_at].applying {
+        Some(number) => self.running.position(fn(each: Running) => each.number == number)
+        None => None
+    }
+    let Some(at) = waiting else {
+        self.plans[plan_at].state = PlanState.Previewed
+        self.plans[plan_at].applying = None
+        self.plans[plan_at].until = None
+        mut self.announce(plan_at, mut env, mut cx)
+        return
+    }
+    let timed = self.plans[plan_at].timed
+    mut self.start_applying(plan_at, at, scheduled: timed, mut env, mut cx)
+} Linker.resume_approved
+
+/// Ends the plan kept at `plan_at`, which awaits an approval, in `state` with `code`, deleting its record at `/sys/plans` from a keyed task, and gives a waiting apply its final block.
+fn Linker.end_awaiting(
+    mut self,
+    plan_at: usize,
+    state: PlanState,
+    code: Str,
+    mut env: Env,
+    mut cx: sys::Cx[LinkSession],
+    ) {
+    let alloc = env.alloc
+    self.plans[plan_at].state = state
+    self.plans[plan_at].code = Some(text::String.of(code, alloc))
+    self.plans[plan_at].ended_ns = Some(now_ns(env.clock))
+    self.plans[plan_at].until = None
+    mut self.announce(plan_at, mut env, mut cx)
+    let hash = self.plans[plan_at].hash
+    let principal = ident::Principal(text: self.plans[plan_at].plan.principal.text)
+    let session = ident::SessionId(boot: self.boot(), number: self.plans[plan_at].session)
+    let origins = self.taint_of(principal, alloc)
+    let branch = text::String.of(self.plans[plan_at].plan.effects.branch.as_str(), alloc)
+    let tree = env.tree
+    mut cx.spawn(key: APPROVING + 1, run: fn[take principal, take origins, take branch](out: sys::Outbox[LinkSession]) fails task::Cancelled uses wait limits stack 32_768 {
+        let acting = match first attempt await acting_on(tree, branch: branch.as_str(), take principal, session, take origins, alloc) {
+            Ok(view) => view
+            Err(store::service::ViewError.Cancelled(cancelled)) => fail cancelled
+            Err(_) => return
+        }
+        var writes = mem::List[store::Write].empty(alloc)
+        mut writes.push(store::Write.Delete(path: plan_path(hash, alloc)))
+        let transaction = store::Transaction(base: None, reads: mem::List.empty(alloc), expects: mem::List.empty(alloc), writes: take writes, key: None, plan: Some(hash), intent: None)
+        match attempt await acting.commit(take transaction, typed: true, alloc) {
+            Err(store::service::ViewError.Cancelled(cancelled)) => fail cancelled
+            else => {
+            }
+        }
+    })
+    let Some(number) = self.plans[plan_at].applying else {
+        return
+    }
+    self.plans[plan_at].applying = None
+    let Some(at) = self.running.position(fn(each: Running) => each.number == number) else {
+        return
+    }
+    let block = self.final_block(plan_at, at, alloc)
+    mut self.respond(at, take block, mut env, mut cx)
+} Linker.end_awaiting
+
+/// The `approval <id>, plan, expires` record of the approval a plan awaits.
+fn approval_record(approval: ident::ApprovalId, plan: ident::HashValue, expires: ident::WallTime, alloc: mem::Alloc) -> Record {
+    var record = Record.of("approval", alloc)
+    mut record.subject(Dyn[Render].view(approval))
+    mut record.hash("plan", value: plan)
+    mut record.field("expires", value: Dyn[Render].view(expires))
+    return record
+} approval_record
+
+/// The channel of a decision taken in the session numbered `session`: the console in `dev` mode on serial, independent when its connection carries no session of an agent, of a child or of an instance, shared otherwise.
+fn Linker.via_of(self, session: u64) -> policy::Via {
+    let Some(at) = self.sessions.position(fn(each: Session) => each.number == session) else {
+        return policy::Via.Shared
+    }
+    let Some(connection) = self.sessions[at].connection else {
+        return policy::Via.Shared
+    }
+    if self.dev() and self.transport_of(connection) == Transport.Serial {
+        return policy::Via.Console
+    }
+    for each in self.sessions {
+        if each.connection != Some(connection) {
+            continue
+        }
+        let name = each.principal.text.as_str()
+        let human = name.starts_with("human.") and dots_of(name) == 1
+        if name != "owner" and not human {
+            return policy::Via.Shared
+        }
+    }
+    return policy::Via.Independent
+} Linker.via_of
+
+/// The dots of `name`.
+fn dots_of(name: Str) -> u32 {
+    var count: u32 = 0
+    for byte in name.as_bytes() {
+        if byte == b'.' {
+            count += 1
+        }
+    }
+    return count
+} dots_of
+
+/// What an `approve` gives: the approval, the decision, its constraint and the signature.
+struct Approving derives Copy {
+    approval: ident::ApprovalId
+    allow: bool
+    constraint: policy::Constraint
+    signature: ident::Signature
+} Approving
+
+/// The operands of `approve <approval> allow|deny [<constraint>] <signature>`, the constraint `Once` unless given as `Once` or `HashFor(seconds: <n>)`, with or without `Constraint.`.
+fn approving_of(request: Request, alloc: mem::Alloc) -> Result[Approving, Failure] {
+    let count = request.operands.len()
+    if count != 3 and count != 4 {
+        return Err(Failure.of("request.invalid-operand", subject: "-", alloc).expecting("<approval> allow|deny [<constraint>] <signature>", found: request.operand_text(alloc).as_str(), alloc))
+    }
+    let Some(approval) = ident::ApprovalId.of_text(request.operands[0].as_str()) else {
+        return Err(Failure.of("request.invalid-operand", subject: request.operands[0].as_str(), alloc).expecting("an approval a<n>", found: request.operands[0].as_str(), alloc))
+    }
+    let allow = match request.operands[1].as_str() {
+        "allow" => true
+        "deny" => false
+        else => return Err(Failure.of("request.invalid-operand", subject: request.operands[1].as_str(), alloc).expecting("allow or deny", found: request.operands[1].as_str(), alloc))
+    }
+    var constraint = policy::Constraint.Once
+    if count == 4 {
+        let Some(given) = constraint_of(request.operands[2].as_str()) else {
+            return Err(Failure.of("request.invalid-operand", subject: request.operands[2].as_str(), alloc).expecting("Constraint.Once or Constraint.HashFor(seconds: <n>)", found: request.operands[2].as_str(), alloc))
+        }
+        constraint = given
+    }
+    let written = request.operands[count - 1].as_str()
+    let Some(signature) = ident::Signature.of_text(written) else {
+        return Err(Failure.of("request.invalid-operand", subject: written, alloc).expecting("a signature in checksummed base32", found: written, alloc))
+    }
+    return Ok(Approving(approval: approval, allow: allow, constraint: constraint, signature: signature))
+} approving_of
+
+/// The constraint `text` writes: `Once` or `HashFor(seconds: <n>)`, with or without `Constraint.`.
+fn constraint_of(text: Str) -> Option[policy::Constraint] {
+    let skipped: usize = match text.starts_with("Constraint.") {
+        true => 11
+        false => 0
+    }
+    let Some(bare) = text.slice_bytes(skipped, end: text.byte_len()) else {
+        return None
+    }
+    if bare == "Once" {
+        return Some(policy::Constraint.Once)
+    }
+    if not bare.starts_with("HashFor(seconds: ") or not bare.ends_with(")") {
+        return None
+    }
+    let Some(figures) = bare.slice_bytes(17, end: bare.byte_len() - 1) else {
+        return None
+    }
+    return match number_of(figures) {
+        Some(seconds) => Some(policy::Constraint.HashFor(seconds: u32.saturate(seconds)))
+        None => None
+    }
+} constraint_of
+
+/// `approve <approval> allow|deny [<constraint>] <signature>`: a keyed task reads the approval and the machine id, and has `policy` take the decision the session's principal signed over the channel of its connection, printing `approval <id>, allow, constraint, plan, principal`.
+fn Linker.approve(mut self, take request: Request, number: u64, mut env: Env, mut cx: sys::Cx[LinkSession]) {
+    let alloc = env.alloc
+    let Some(at) = self.running.position(fn(each: Running) => each.number == number) else {
+        return
+    }
+    let session = self.running[at].session
+    let Some(session_at) = self.sessions.position(fn(each: Session) => each.number == session) else {
+        let block = self.running[at].failed(Failure.of("link.no-session", subject: "-", alloc), alloc)
+        mut self.respond(at, take block, mut env, mut cx)
+        return
+    }
+    let operands = match approving_of(request, alloc) {
+        Ok(found) => found
+        Err(failure) => {
+            let block = self.running[at].failed(take failure, alloc)
+            mut self.respond(at, take block, mut env, mut cx)
+            return
+        }
+    }
+    let principal = ident::Principal(text: self.sessions[session_at].principal.text)
+    let via = self.via_of(session)
+    let deciding = ident::SessionId(boot: self.boot(), number: session)
+    let tree = env.tree
+    let oversight = env.oversight
+    let failed = self.running[at].block(Verdict.Failed, alloc)
+    let answered = self.running[at].block(Verdict.Ok, alloc)
+    mut cx.spawn(key: self.key_of(number), run: fn[take principal, take failed, take answered](out: sys::Outbox[LinkSession]) fails task::Cancelled uses wait limits stack 32_768 {
+        let block = try await decided_block(operands, take principal, via, session: deciding, tree, oversight, take failed, take answered, alloc)
+        discard attempt await out.responded(number, take block)
+    })
+    mut cx.after(ms: u64.widen(self.config.pending_ms), send: LinkSession.due(number: number))
+} Linker.approve
+
+/// The block answering an `approve` of `principal` in `session` over `via`: `answered` with the decision's record once `policy` took it, else `failed` with its code.
+fn decided_block(
+    operands: Approving,
+    take principal: ident::Principal,
+    via: policy::Via,
+    session: ident::SessionId,
+    tree: store::service::View,
+    oversight: os::Port[policy::Oversight],
+    take failed: Block,
+    take answered: Block,
+    alloc: mem::Alloc,
+    ) -> Block fails task::Cancelled uses wait {
+    let named = operands.approval.to_text()
+    var path = text::String.of("/sys/approvals/", alloc)
+    mut path.append(named.as_str())
+    let Some(record) = try await Records[policy::Approval].at(tree, path: path.as_str(), alloc) else {
+        return take failed.failing(Failure.of("request.unknown-name", subject: named.as_str(), alloc).expecting("an approval of /sys/approvals", found: named.as_str(), alloc), alloc)
+    }
+    let machine = match try await Records[policy::PolicyConfig].at(tree, path: "/sys/config/policy", alloc) {
+        Some(config) => config.machine
+        None => Array[u8, 16].filled(0)
+    }
+    let decision = policy::ApprovalDecision(approval: operands.approval, plan: record.plan, read_set: record.read_set, allow: operands.allow, constraint: operands.constraint, machine: machine)
+    var call = sys::Encoded.empty(alloc)
+    let reply = sys::Wire[policy::Oversight].approve(mut call, approval: operands.approval, principal: ident::Principal(text: principal.text), deciding: policy::Deciding.Signed(decision: decision, signature: operands.signature), via, session: Some(session))
+    match first attempt await oversight.call(take call, reply, alloc) {
+        Ok(_) => {
+        }
+        Err(os::PortError.Cancelled(cancelled)) => fail cancelled
+        Err(os::PortError.Failed(failure)) => return take failed.failing(Failure.of(failure.code().as_str(), subject: named.as_str(), alloc), alloc)
+        Err(port) => return take failed.failing(Failure.of(port.code().as_str(), subject: "policy", alloc), alloc)
+    }
+    var block = answered
+    var taken = Record.of("approval", alloc)
+    mut taken.subject(Dyn[Render].view(operands.approval))
+    mut taken.field("allow", value: Dyn[Render].view(operands.allow))
+    mut taken.field("constraint", value: Dyn[Render].view(operands.constraint))
+    mut taken.hash("plan", value: record.plan)
+    mut taken.field("principal", value: Dyn[Render].view(principal))
+    mut block.records.push(take taken)
+    return block
+} decided_block
+
+/// Withdraws through `oversight` the approval `approval` a cancelled plan awaited.
+fn withdrawn(approval: ident::ApprovalId, oversight: os::Port[policy::Oversight], alloc: mem::Alloc) fails task::Cancelled uses wait {
+    var call = sys::Encoded.empty(alloc)
+    let reply = sys::Wire[policy::Oversight].withdraw(mut call, approval, lapsed: false)
+    match attempt await oversight.call(take call, reply, alloc) {
+        Err(os::PortError.Cancelled(cancelled)) => fail cancelled
+        else => {
+        }
+    }
+} withdrawn
+
+/// The record showing `approval` to its approvers: its header, then each asking rule with its requirements, the facts computed for it, and the plan's intent as untrusted content labelled `principal.<requester>` and the requesting session's taint.
+fn approval_shown(approval: policy::Approval, alloc: mem::Alloc) -> Record {
+    var record = Record.of("approval", alloc)
+    mut record.subject(Dyn[Render].view(ident::ApprovalId(number: approval.number)))
+    mut record.rendered("kind", rendered: match approval.kind {
+        policy::ApprovalKind.Plan => "plan"
+        policy::ApprovalKind.Policy => "policy"
+    }, alloc)
+    mut record.field("requester", value: Dyn[Render].view(approval.requester))
+    match approval.session {
+        Some(session) => mut record.field("session", value: Dyn[Render].view(session))
+        None => {
+        }
+    }
+    mut record.hash("plan", value: approval.plan)
+    mut record.hash("read_set", value: approval.read_set)
+    mut record.field("expires", value: Dyn[Render].view(approval.expires))
+    mut record.field("state", value: Dyn[Render].view(approval.state))
+    for requirement in approval.requirements {
+        var line = text::String.of("rule ", alloc)
+        mut line.append(requirement.rule.as_str())
+        mut line.append(", decision: Decision.Ask, approvers: ")
+        mut line.write(Dyn[Render].view(requirement.approvers), budget: 1_024)
+        mut line.append(", quorum: ")
+        mut line.write(Dyn[Render].view(requirement.quorum), budget: 4)
+        mut line.append(", channel: ")
+        mut line.write(Dyn[Render].view(requirement.channel), budget: 32)
+        mut record.line(line.as_str(), alloc)
+    }
+    for fact in approval.facts {
+        mut record.line(fact.as_str(), alloc)
+    }
+    match approval.intent {
+        Some(intent) => {
+            var labels = mem::List[ident::OriginLabel].empty(alloc)
+            var author = text::Fixed[260].of("principal.")
+            mut author.append(approval.requester.text.as_str())
+            mut labels.push(ident::OriginLabel(text: author))
+            mut record.envelope("intent", labels: labels, content: intent.as_str(), alloc)
+        }
+        None => {
+        }
+    }
+    return record
+} approval_shown
+
+/// The approval a record node holds, `None` for a node of another type.
+fn shown_approval(node: store::Node, alloc: mem::Alloc) -> Option[policy::Approval] {
+    let Some(declared) = node.declared else {
+        return None
+    }
+    if declared.name.as_str() != "policy::Approval" {
+        return None
+    }
+    let Some(value) = node.value else {
+        return None
+    }
+    return approval_from(value.view(), alloc)
+} shown_approval
+
+validator fn approval_from(raw: Untrusted[Slice[u8]], alloc: mem::Alloc) -> Option[policy::Approval] {
+    return match attempt mem::wire::Codec[policy::Approval].decode(raw, alloc) {
+        Ok(record) => Some(take record)
+        Err(_) => None
+    }
+} approval_from

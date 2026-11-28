@@ -6,7 +6,7 @@ const CONVERGE_MS: u64 = 30_000
 /// How often an apply looks at the instances it activated and at the confirmation of a provisional span.
 const POLL_MS: u64 = 250
 
-/// What applying a plan needs: the request applying it, its hash and record, the principal and session previewing it, the work of its spans, the subjects the policy decides, the request key it applies under, the wall time it is scheduled at when timed, and the time its spans' instances have to pause.
+/// What applying a plan needs: the request applying it, its hash and record, the principal and session previewing it, the work of its spans, the subjects the policy decides, the request key it applies under, the wall time it is scheduled at when timed, the time its spans' instances have to pause, and whether its record waits at `/sys/plans` since it awaited an approval.
 pub closed struct Applying derives Encode {
     pub number: u64
     pub hash: ident::HashValue
@@ -17,13 +17,15 @@ pub closed struct Applying derives Encode {
     pub key: text::String
     pub scheduled: Option[ident::WallTime]
     pub activation_ms: u32
+    pub awaited: bool
 } Applying
 
-/// How an apply goes on: a span committed, its health window or confirmation running until `until`; the encoding of the reply to the request of a call step; an outbox entry ended `Delivered`, `Failed` or `Cancelled`; or the plan ended in `state`, with the code of its failure.
+/// How an apply goes on: a span committed, its health window or confirmation running until `until`; the encoding of the reply to the request of a call step; an outbox entry ended `Delivered`, `Failed` or `Cancelled`; the plan awaits the approval `approval`, pending until `expires`; or the plan ended in `state`, with the code of its failure.
 pub closed enum Moved derives Encode {
     Committed(span: u32, commit: ident::CommitId, until: Option[ident::WallTime])
     Replied(step: u32, reply: mem::Bytes)
     Delivered(entry: text::String, status: DeliveryStatus)
+    Awaiting(approval: ident::ApprovalId, expires: ident::WallTime)
     Ended(state: PlanState, code: Option[text::String])
 } Moved
 
@@ -33,17 +35,18 @@ pub closed struct Clocks derives Copy {
     pub wall: ident::Wall
 } Clocks
 
-/// Applies the plan `applying` names through `tree`, carrying out its commands through `control`, the policy deciding it again through `oversight`, telling `moves` of each span it commits, each outbox entry it delivers, and its end.
-pub fn apply_plan(
+/// Applies the plan `applying` names through `tree`, carrying out its commands through `control`, the policy deciding it again through `oversight`, adding its entries to the audit chain through `events`, telling `moves` of each span it commits, each outbox entry it delivers, and its end.
+fn apply_plan(
     take applying: Applying,
     tree: store::service::View,
     control: os::Control,
     oversight: os::Port[policy::Oversight],
+    events: journal::Source,
     clocks: Clocks,
     moves: task::Sender[Moved],
     alloc: mem::Alloc,
     ) fails task::Cancelled uses wait {
-    let outcome = try await applied(applying, tree, control, oversight, clocks, moves, alloc)
+    let outcome = try await applied(applying, tree, control, oversight, events, clocks, moves, alloc)
     discard attempt await moves.send(take outcome)
 } apply_plan
 
@@ -54,6 +57,7 @@ fn apply_charged(
     tree: store::service::View,
     control: os::Control,
     oversight: os::Port[policy::Oversight],
+    events: journal::Source,
     clocks: Clocks,
     out: sys::Outbox[LinkSession],
     alloc: mem::Alloc,
@@ -80,7 +84,7 @@ fn apply_charged(
                     let Some(taken) = mut given.extract() else {
                         return
                     }
-                    try await apply_plan(take taken, tree, control, oversight, clocks, moves, alloc: account.alloc)
+                    try await apply_plan(take taken, tree, control, oversight, events, clocks, moves, alloc: account.alloc)
                 })
             }, exec: account.exec, alloc: account.alloc) {
                 Ok(_) => None
@@ -111,6 +115,7 @@ fn applied(
     tree: store::service::View,
     control: os::Control,
     oversight: os::Port[policy::Oversight],
+    events: journal::Source,
     clocks: Clocks,
     moves: task::Sender[Moved],
     alloc: mem::Alloc,
@@ -126,16 +131,21 @@ fn applied(
     match try await decided(take subjects, at_apply: true, oversight, alloc) {
         Ok(approvals) => {
             if approvals.position(fn(approval: ApprovalNeed) => approval.decision.as_str() == "ask").is_some() {
-                return finish_as(PlanState.AwaitingApproval, code: "policy.approval-required", alloc)
+                let asked = match try await ask_approval(applying, oversight, alloc) {
+                    Ok(given) => given
+                    Err(failure) => return finish_as(state_of(failure.code.as_str()), code: failure.code.as_str(), alloc)
+                }
+                if not asked.allowed {
+                    match try await keep_awaiting(applying, acting, alloc) {
+                        Some(code) => return finish_as(PlanState.Failed, code: code.as_str(), alloc)
+                        None => {
+                        }
+                    }
+                    return Moved.Awaiting(approval: asked.approval, expires: asked.expires)
+                }
             }
         }
-        Err(failure) => {
-            let state = match failure.code.as_str() == "policy.denied" {
-                true => PlanState.Denied
-                false => PlanState.Failed
-            }
-            return finish_as(state, code: failure.code.as_str(), alloc)
-        }
+        Err(failure) => return finish_as(state_of(failure.code.as_str()), code: failure.code.as_str(), alloc)
     }
     match applying.scheduled {
         Some(at) => {
@@ -160,7 +170,7 @@ fn applied(
             Err(code) => return finish_as(PlanState.Failed, code: code.as_str(), alloc)
         }
         mut commits.push(commit)
-        match try await committed_span(applying, span, commit, acting, control, clocks, moves, alloc) {
+        match try await committed_span(applying, span, commit, acting, control, events, clocks, moves, alloc) {
             Some(ended) => return ended
             None => {
             }
@@ -169,17 +179,23 @@ fn applied(
     return Moved.Ended(state: PlanState.Applied, code: None)
 } applied
 
-/// Follows the span `span` of `applying` once `commit` committed it: tells `out` of the commit and the end of its window and of the replies its replays gave, carries out its other commands below the point of no return through `control`, telling `out` of their replies, awaits its activations, watches its health window and awaits its confirmation, then delivers its outbox; the end of the plan when one of them ends it.
+/// Follows the span `span` of `applying` once `commit` committed it: adds its entries to the audit chain through `events`, tells `out` of the commit and the end of its window and of the replies its replays gave, carries out its other commands below the point of no return through `control`, telling `out` of their replies, awaits its activations, watches its health window and awaits its confirmation, then delivers its outbox; the end of the plan when one of them ends it.
 fn committed_span(
     applying: Applying,
     span: SpanWork,
     commit: ident::CommitId,
     acting: store::service::View,
     control: os::Control,
+    events: journal::Source,
     clocks: Clocks,
     moves: task::Sender[Moved],
     alloc: mem::Alloc,
     ) -> Option[Moved] fails task::Cancelled uses wait {
+    match try await audit_span(applying, span, commit, acting, events, alloc) {
+        Some(code) => return Some(finish_as(PlanState.Failed, code: code.as_str(), alloc))
+        None => {
+        }
+    }
     let watched = span.activations.position(fn(activation: Activation) => activation.kind != ActivationKind.Stop).is_some()
     let health_s = match watched {
         true => applying.plan.options.health_s
@@ -236,7 +252,7 @@ fn committed_span(
     if confirm_s > 0 and not try await confirmed(applying.hash, within_s: confirm_s, tree: acting, clocks, alloc) {
         return Some(try await reverted(applying, span, commit, acting, control, code: "plan.unconfirmed", moves, alloc))
     }
-    return match try await deliver_outbox(applying, span, control, acting, clocks, moves, alloc) {
+    return match try await deliver_outbox(applying, span, control, acting, events, clocks, moves, alloc) {
         Some(code) => Some(finish_as(PlanState.Failed, code: code.as_str(), alloc))
         None => None
     }
@@ -290,6 +306,8 @@ pub fn commit_span(
         for path in take scheduling_paths(applying.hash, alloc) {
             mut all.push(store::Write.Delete(path: take path))
         }
+    } else if applying.awaited and span.span == 1 and applying.plan.options.confirm_within_s.is_none() {
+        mut all.push(store::Write.Delete(path: plan_path(applying.hash, alloc)))
     }
     for write in take entries_in(applying, span: span.span, entries: outbox_of(applying, span, alloc), from: 0, status: DeliveryStatus.Held, alloc) {
         mut all.push(take write)

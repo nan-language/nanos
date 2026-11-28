@@ -17,7 +17,7 @@ Only what an agent needs to place a change correctly. The why is in ADRs.
 | `ident/` | The `ident` package: the names, identifiers, hashes and times of NaN OS records |
 | `bootfmt/` | The `bootfmt` package: the boot record with the loader's choice among generations, the handoff record, the kernel image and the generation manifest |
 | `acpi/` | The `acpi` package: the ACPI tables NaN OS reads |
-| `crypto/` | The `crypto` package: XChaCha20-Poly1305 sealing and opening and BLAKE3 key derivation on secret values |
+| `crypto/` | The `crypto` package: XChaCha20-Poly1305 sealing and opening, BLAKE3 key derivation and Argon2id on secret values |
 | `tpm/` | The `tpm` package: the TPM 2.0 commands the `tpm-crb` driver sends, and the responses it reads |
 | `code/` | The `code` package: the records of bundle files, their code hash and their admission, reading their artefacts, gathering the sources they carry, making a bundle from what a bundle build writes, the `nan` job's request and report, the capability running its toolchain with the file system the toolchain reaches, and the capability reading the running kernel's interface file |
 | `admission/` | The `admission` package: the `admission` instance, judging bundles by the steps of admission, and checking them from their sources with the `nan` job's toolchain |
@@ -28,20 +28,21 @@ Only what an agent needs to place a change correctly. The why is in ADRs.
 | `drivers/` | The `drivers` package: one module per driver family, each contributing its `drivers` entries, and `dma`, the buffers drivers hand their devices |
 | `fat/` | The `fat` package: the boot volume's file system |
 | `store/` | The `store` package: the store's engine, its log, index trees, item table, blob cache and keyring, the in-memory volume its tests run on, and in `service/` the `store` instance, its protocol, Views and mappings |
-| `journal/` | The `journal` package: events and the kernel image's kind table, causes and traces, metrics, the streams of `/journal`, sources, log capabilities, and the `journal` instance |
+| `journal/` | The `journal` package: events and the kernel image's kind table, causes and traces, metrics, the audit chain, the streams of `/journal`, sources, log capabilities, and the `journal` instance |
 | `keys/` | The `keys` package: what the `keys` instance serves, its Env, what the kernel tells it at its start, and the work behind its operations on the machine's keys and the principals' |
 | `keyring/` | The `keyring` program: the `keys` instance as the bundle the generation ships |
-| `policy/` | The `policy` package: the policy's records, presets, patterns and evaluation, and the `policy` instance |
+| `policy/` | The `policy` package: the policy's records, presets, patterns and evaluation, approvals and proposals, the emergency controls' requests, and the `policy` instance |
 | `genesis/` | The `genesis` package: a kernel image's genesis record, its base components with their protocols and state schemas, and their specifications, grants and admission records |
 | `generations/` | The `generations` package: the `boot` instance, recording each boot in the boot record, `/sys/boot` and `/live/boot`, its operations on the boot volume, and the health gate |
 | `clock/` | The `clock` package: the `clock` instance and its time sources |
+| `infer/` | The `infer` package: the `infer` instance and the protocol of the servers of its models |
 | `power/` | The `power` package: the `power` instance, the power settings and the switch the core carries out |
-| `link/` | The `link` package: requests, blocks in canonical rendering and JSON, sessions under their principals' grants, queries, watches, plans with their previews, applies and undos, uploads, request keys, the primer, the code catalogue and the `link` instance on the serial and port transports; in `transcripts/` the link transcripts `tools/transcripts` runs |
-| `console/` | The `console` package: the `console` instance, sharing the console UART with the link |
+| `link/` | The `link` package: requests, blocks in canonical rendering and JSON, sessions under their principals' grants, queries, watches, plans with their previews, applies and undos, uploads, request keys, approvals, delegations, extractions and freezes, the primer, the code catalogue and the `link` instance on the serial and port transports; in `transcripts/` the link transcripts `tools/transcripts` runs |
+| `console/` | The `console` package: the `console` instance, the human's trusted path at the machine for the claim, PINs, decisions and emergency controls, sharing the console UART with the link or dedicated |
 | `loader/` | The `loader` package |
 | `jobs/` | The jobs a generation ships, one package each |
 | `kernel/` | The `kernel` package |
-| `tools/` | The `install`, `sandbox`, `toolchain` and `transcripts` scripts, `sandbox.seed`, the seed of the sandbox vendor's key, and in `bundler/` the host program making bundle files and generations |
+| `tools/` | The `install`, `sandbox`, `toolchain` and `transcripts` scripts, `sandbox.seed`, the seed of the sandbox vendor's key, in `bundler/` the host program making bundle files and generations, and in `client/` the host program computing what a principal's client signs |
 | `docs/` | Documentation: the specification in `docs/spec/`, ADRs in `docs/decisions/` |
 
 One row per top-level directory; deeper only where the tree alone would not tell an agent where a change belongs.
@@ -59,6 +60,8 @@ One row per top-level directory; deeper only where the tree alone would not tell
 | `tools/sandbox reset [<instance>]` | Delete a sandbox instance |
 | `tools/toolchain [<workspace>]` | Build the `nan` job's toolchain from the pinned release's source against the workspace's kernel interface file into its `.nan/images/x86_64-nanos/`, the repository's by default |
 | `tools/transcripts [<instance>]` | Boot a fresh sandbox instance and run each link transcript of `link/transcripts/` on its serial console |
+| `nan run client -- key\|public <seed file>` | Print the public key of a principal's seed file as an `Array[u8, 32]` construction literal or in checksummed base32, writing a random seed when it is missing |
+| `nan run client -- hello\|approve\|freeze <seed file> <operands>` | Print the signature answering a `hello` challenge, deciding an approval or requesting a freeze without session; `nan run client` prints each form's operands |
 | `nan run bundler -- key <seed file>` | Print the public key of a builder's seed file, writing a random seed when it is missing |
 | `nan run bundler -- bundle <root> <workspace> <interface file> <builder> <seed file> <out> [<vendor> <vendor seed file>]` | Write the bundle file of the bundle build of `root` in `workspace`, carrying its closure's sources, certified by `builder` with the seed's key and signed by `vendor` with its seed's key when given, and print its code hash and blob id |
 | `nan run bundler -- generation <n> <kernel image> <interface file> <keyring bundle> <signer> <seed file> <out>` | Write to the directory `out` generation `n` of the kernel image, its interface file and the `keyring` bundle, with the genesis record of the image and the manifest naming them signed by `signer` with the seed's key, and print the manifest hash; `vendor.sandbox` with `tools/sandbox.seed` signs generations a development loader boots |

@@ -18,6 +18,8 @@ pub closed struct KeptPlan derives Encode {
     pub code: Option[text::String]
     pub previewed_ns: u64
     pub ended_ns: Option[u64]
+    pub approval: Option[ident::ApprovalId]
+    pub timed: Option[ident::WallTime]
 } KeptPlan
 
 /// An outbox entry of a plan and the status it ended in.
@@ -166,7 +168,7 @@ fn Linker.preview_steps(
     let session = self.running[at].session
     let slot = self.running[at].slot
     let asked = match steps {
-        Ok(found) => self.planning(request, steps: take found, session, undone, now_utc: now_utc_ns(env.wall, clock: env.clock), alloc)
+        Ok(found) => self.planning(request, steps: take found, session, undone, now_utc: now_utc_ns(env.wall, clock: env.clock), now: now_ns(env.clock), alloc)
         Err(failure) => Err(take failure)
     }
     let planned = match asked {
@@ -252,6 +254,7 @@ fn Linker.planning(
     session: u64,
     undone: Option[ident::HashValue],
     now_utc: i64,
+    now: u64,
     alloc: mem::Alloc,
     ) -> Result[Planning, Failure] {
     let Some(at) = self.sessions.position(fn(each: Session) => each.number == session) else {
@@ -316,7 +319,7 @@ fn Linker.planning(
         }
         mut open.push(OpenSession(session: ident::SessionId(boot: self.boot(), number: each.number), principal: ident::Principal(text: each.principal.text), path: take path))
     }
-    return Ok(Planning(steps: take steps, options: take options, principal: ident::Principal(text: principal.text), session: ident::SessionId(boot: self.boot(), number: session), holding: take holding, plans: self.config.plans, taint: take taint, open: take open, json: request.has("json-in"), now_utc: now_utc, reserved: self.reserved_grants(alloc)))
+    return Ok(Planning(steps: take steps, options: take options, principal: ident::Principal(text: principal.text), session: ident::SessionId(boot: self.boot(), number: session), holding: take holding, plans: self.config.plans, taint: take taint, open: take open, json: request.has("json-in"), now_utc: now_utc, reserved: self.reserved_grants(alloc), extracted: self.extracted_recently(principal.text.as_str(), now_utc, alloc), no_return: self.no_return_of(principal.text.as_str(), now, alloc)))
 } Linker.planning
 
 /// Answers the `plan` numbered `number` with its effect set, keeping the plan, or with the failure ending its preview; the plan of a `call` applies at once under its key.
@@ -352,7 +355,7 @@ fn Linker.previewed(
     let now = now_ns(env.clock)
     mut self.forget_plans(now, mut env, mut cx)
     if self.plans.position(fn(each: KeptPlan) => each.hash == hash).is_none() {
-        mut self.plans.push(KeptPlan(hash: hash, plan: take plan, spans: take spans, subjects: take subjects, session: session, state: PlanState.Previewed, span: 0, commits: mem::List.empty(alloc), replies: mem::List.empty(alloc), ended: mem::List.empty(alloc), until: None, key: None, applying: None, code: None, previewed_ns: now, ended_ns: None))
+        mut self.plans.push(KeptPlan(hash: hash, plan: take plan, spans: take spans, subjects: take subjects, session: session, state: PlanState.Previewed, span: 0, commits: mem::List.empty(alloc), replies: mem::List.empty(alloc), ended: mem::List.empty(alloc), until: None, key: None, applying: None, code: None, previewed_ns: now, ended_ns: None, approval: None, timed: None))
         mut self.announce(self.plans.len() - 1, mut env, mut cx)
     }
     if not calling {
@@ -391,6 +394,9 @@ fn Linker.announce(mut self, at: usize, mut env: Env, mut cx: sys::Cx[LinkSessio
     let record = LivePlan(state: held.state, span: held.span, commits: take commits, until: held.until, deliveries: outbox_entries(held, alloc), as_of: now_ns(env.clock))
     let hash = held.hash
     let kind = held.state.event_kind()
+    if held.state.ended() {
+        mut self.notify(Notice.Audit(held.ended_entry(event, session: ident::SessionId(boot: self.boot(), number: held.session), alloc)), mut env, mut cx)
+    }
     mut self.notify(Notice.Plan(kind: kind, event: take event), mut env, mut cx)
     mut self.notify(Notice.PlanLive(plan: hash, record: take record), mut env, mut cx)
 } Linker.announce
@@ -440,6 +446,29 @@ fn Linker.announce_delivery(
     let event = PlanEvent(plan: held.hash, state: held.state, span: held.span, commit: commit, entry: Some(take entry), code: None)
     mut self.notify(Notice.Plan(kind: text::Fixed[32].of("plan.delivered"), event: take event), mut env, mut cx)
 } Linker.announce_delivery
+
+/// The hour of the agent budgets' counts, in nanoseconds.
+const HOUR_NS: u64 = 3_600_000_000_000
+
+/// The points of no return the plans of the family of `principal` applied in the hour before the monotonic time `now`.
+fn Linker.no_return_of(self, principal: Str, now: u64, alloc: mem::Alloc) -> u32 {
+    let family = policy::family_of(principal, alloc)
+    var count: u32 = 0
+    for each in self.plans {
+        let Some(ended) = each.ended_ns else {
+            continue
+        }
+        if each.state != PlanState.Applied or now.saturating_sub(ended) > HOUR_NS or policy::family_of(each.plan.principal.text.as_str(), alloc).as_str() != family.as_str() {
+            continue
+        }
+        for step in each.plan.effects.steps {
+            if step.class.is_irreversible() {
+                count += 1
+            }
+        }
+    }
+    return count
+} Linker.no_return_of
 
 /// Forgets the plans kept past `PlanConfig.keep_s` since their preview while previewed, or since their end once ended, withdrawing their records at `/live/plans`.
 fn Linker.forget_plans(mut self, now: u64, mut env: Env, mut cx: sys::Cx[LinkSession]) {
@@ -547,6 +576,12 @@ fn Linker.apply(
         }
         None => None
     }
+    if self.plans[plan_at].state == PlanState.AwaitingApproval {
+        self.plans[plan_at].applying = Some(number)
+        self.plans[plan_at].timed = scheduled
+        mut cx.after(ms: u64.widen(self.config.pending_ms), send: LinkSession.due(number: number))
+        return
+    }
     mut self.start_applying(plan_at, at, scheduled, mut env, mut cx)
 } Linker.apply
 
@@ -573,15 +608,17 @@ fn Linker.start_applying(
         None => PlanState.Applying
     }
     self.plans[plan_at].until = scheduled
+    self.plans[plan_at].timed = scheduled
     self.plans[plan_at].applying = Some(number)
     mut self.announce(plan_at, mut env, mut cx)
     let tree = env.tree
     let control = env.control
     let oversight = env.oversight
+    let events = env.events
     let clocks = Clocks(clock: env.clock, wall: env.wall)
     let charge = self.charge_of(self.running[at].session, accounts: env.accounts)
     mut cx.spawn(key: ANSWERING + slot, run: fn[take applying, take charge](out: sys::Outbox[LinkSession]) fails task::Cancelled uses wait limits stack 16_384 {
-        try await apply_charged(take applying, take charge, tree, control, oversight, clocks, out, alloc)
+        try await apply_charged(take applying, take charge, tree, control, oversight, events, clocks, out, alloc)
     })
     mut cx.after(ms: u64.widen(self.config.pending_ms), send: LinkSession.due(number: number))
 } Linker.start_applying
@@ -618,7 +655,8 @@ fn Linker.applying(mut self, request: Request, at: usize, alloc: mem::Alloc) -> 
         }
         return Ok(plan_at)
     }
-    if state != PlanState.Previewed {
+    let waits = state == PlanState.AwaitingApproval and self.plans[plan_at].applying.is_none()
+    if state != PlanState.Previewed and not waits {
         return Err(Failure.of("plan.busy", subject: operand.as_str(), alloc))
     }
     self.plans[plan_at].key = Some(take key)
@@ -648,7 +686,7 @@ fn Linker.applying_work(
         Some(text) => text::String.of(text.as_str(), alloc)
         None => text::String.empty(alloc)
     }
-    return Some(Applying(number: number, hash: held.hash, plan: take plan, session: session, spans: take spans, subjects: take subjects, key: take key, scheduled: scheduled, activation_ms: self.config.plans.activation_ms))
+    return Some(Applying(number: number, hash: held.hash, plan: take plan, session: session, spans: take spans, subjects: take subjects, key: take key, scheduled: scheduled, activation_ms: self.config.plans.activation_ms, awaited: held.approval.is_some()))
 } Linker.applying_work
 
 /// Follows the plan the `apply` numbered `number` applies: a committed span moves it into its health window, and its end gives the `apply` its final block.
@@ -680,6 +718,21 @@ fn Linker.plan_moved(
                 mut self.announce_delivery(plan_at, entry: text::String.of(entry.as_str(), alloc), mut env, mut cx)
             }
             mut self.plans[plan_at].ended.push(EndedEntry(entry: take entry, status: status))
+        }
+        Moved.Awaiting(approval: approval, expires: expires) => {
+            self.plans[plan_at].state = PlanState.AwaitingApproval
+            self.plans[plan_at].approval = Some(approval)
+            self.plans[plan_at].until = Some(expires)
+            mut self.announce(plan_at, mut env, mut cx)
+            let Some(at) = self.running.position(fn(each: Running) => each.number == number) else {
+                return
+            }
+            if self.running[at].verb.as_str() == "call" {
+                self.plans[plan_at].applying = None
+                var block = self.running[at].failed(Failure.of("policy.approval-required", subject: approval.to_text().as_str(), alloc).expecting("an approval allowing the plan", found: "a pending one", alloc), alloc)
+                mut block.records.push(approval_record(approval, plan: self.plans[plan_at].hash, expires, alloc))
+                mut self.respond(at, take block, mut env, mut cx)
+            }
         }
         Moved.Ended(state: state, code: code) => {
             self.plans[plan_at].state = state
@@ -820,6 +873,13 @@ fn Linker.pending_record(self, number: u64, alloc: mem::Alloc) -> Record {
         None => {
         }
     }
+    if held.state == PlanState.AwaitingApproval {
+        match held.approval {
+            Some(approval) => mut record.field("approval", value: Dyn[Render].view(approval))
+            None => {
+            }
+        }
+    }
     return record
 } Linker.pending_record
 
@@ -954,7 +1014,7 @@ fn confirmed_plan(
     return reply_block
 } confirmed_plan
 
-/// Answers the `cancel` running at `at` when `named` names a plan the link keeps: a plan of the session's principal awaiting approval or scheduled ends `failed` with `plan.cancelled`, its scheduled apply ending, and a keyed task deletes its records at `/sys/schedule` and `/sys/plans` before the answer; any other fails with `request.not-cancellable`; false when it names no plan kept.
+/// Answers the `cancel` running at `at` when `named` names a plan the link keeps: a plan of the session's principal awaiting approval or scheduled ends `failed` with `plan.cancelled`, its scheduled apply ending, and a keyed task withdraws the approval it awaits and deletes its records at `/sys/schedule` and `/sys/plans` before the answer; any other fails with `request.not-cancellable`; false when it names no plan kept.
 fn Linker.cancel_plan(
     mut self,
     named: Str,
@@ -1008,11 +1068,21 @@ fn Linker.cancel_plan(
         }
     }
     let tree = env.tree
+    let oversight = env.oversight
+    let awaited = match state == PlanState.AwaitingApproval {
+        true => self.plans[plan_at].approval
+        false => None
+    }
     let origins = self.taint_of(principal, alloc)
     let branch = text::String.of(self.plans[plan_at].plan.effects.branch.as_str(), alloc)
     let charge = self.charge_of(session, accounts: env.accounts)
     let failed = self.running[at].block(Verdict.Failed, alloc)
     mut cx.spawn(key: ANSWERING + slot, run: fn[take principal, take origins, take branch, take block, take charge, take failed](out: sys::Outbox[LinkSession]) fails task::Cancelled uses wait limits stack 16_384 {
+        match awaited {
+            Some(approval) => try await withdrawn(approval, oversight, alloc)
+            None => {
+            }
+        }
         let answered = match try await open_account(take charge, alloc) {
             Ok(account) => match try await sys::Domain.run(fn[take principal, take origins, take branch, take block]() -> Option[Block] fails task::Cancelled uses wait limits stack 32_768 {
                 var given = Some(Owned(principal: take principal, origins: take origins, key: text::String.empty(alloc), block: take block))
