@@ -1,0 +1,488 @@
+//! What `net` follows and tells: its configuration record and the gate's grants through its subscriptions, `configure`, the events of chapter 16 told to the journal in order, and `/live/net` with its flows' records published.
+
+/// The most grants a scan reads at once.
+const GRANTS_SCANNED: u32 = 256
+
+/// The payload of `net.link-up` and `net.link-down`.
+pub closed struct LinkEvent derives Render, Encode {
+    pub interface_name: text::String
+    pub link: devices::LinkState
+} LinkEvent
+
+/// The payload of `net.address-added` and `net.address-removed`.
+pub closed struct AddressEvent derives Render, Encode {
+    pub interface_name: text::String
+    pub address: text::String
+    pub origin: AddressOrigin
+} AddressEvent
+
+/// The payload of `net.address-conflict`: the interface, the address and the other host's link-layer address.
+pub closed struct ConflictEvent derives Render, Encode {
+    pub interface_name: text::String
+    pub address: text::String
+    pub other: mem::Bytes
+} ConflictEvent
+
+/// The payload of `net.egress-denied`.
+pub closed struct DeniedEvent derives Render, Encode {
+    pub account: text::String
+    pub session: Option[ident::SessionId]
+    pub principal: ident::Principal
+    pub host: text::String
+    pub port: u16
+} DeniedEvent
+
+/// The payload of `net.flow-closed`: the flow's record and how long it lived.
+pub closed struct ClosedEvent derives Render, Encode {
+    pub flow: LiveFlow
+    pub duration_ns: u64
+} ClosedEvent
+
+/// An event waiting for the journal; a denial and a closed flow name their account by the slot of the instance charged, read when the event is told.
+pub closed enum Notice derives Encode {
+    Linked(up: bool, payload: LinkEvent)
+    Addressed(added: bool, payload: AddressEvent)
+    Conflicted(ConflictEvent)
+    EgressDenied(account: u32, principal: ident::Principal, host: text::String, port: u16)
+    Closed(caller: u32, payload: ClosedEvent)
+} Notice
+
+/// Takes a notice of the stack: an event to tell, and for a flow's end its record's withdrawal.
+fn Networking.take_notice(mut self, take notice: stack::Notice, mut env: Env) {
+    let alloc = env.alloc
+    match notice {
+        stack::Notice.LinkChanged(nic: name, state: state) => mut self.notices.push(Notice.Linked(up: state.up, payload: LinkEvent(interface_name: take name, link: state)))
+        stack::Notice.AddressAdded(nic: name, address: address, origin: origin) => mut self.notices.push(Notice.Addressed(added: true, payload: AddressEvent(interface_name: take name, address: address.text(alloc), origin: AddressOrigin.of(origin))))
+        stack::Notice.AddressRemoved(nic: name, address: address, origin: origin) => mut self.notices.push(Notice.Addressed(added: false, payload: AddressEvent(interface_name: take name, address: address.text(alloc), origin: AddressOrigin.of(origin))))
+        stack::Notice.AddressConflict(nic: name, address: address, other: other) => mut self.notices.push(Notice.Conflicted(ConflictEvent(interface_name: take name, address: address.text(alloc), other: take other)))
+        stack::Notice.FlowEnded(flow: flow, ending: _, kind: kind, local: local, peer: peer, sent_bytes: sent, received_bytes: received) => {
+            let Some(at) = self.holders.position(fn(each: Holding) => each.flow == flow) else {
+                return
+            }
+            let held = mut self.holders.remove(at)
+            let now_ns = now_ms(env.clock) * 1_000_000
+            let record = record_of(held, kind, local, peer, sent, received, now_ns, alloc)
+            let duration = now_ns.saturating_sub(held.opened_ms * 1_000_000)
+            mut self.withdrawn.push(flow)
+            mut self.notices.push(Notice.Closed(caller: held.caller, payload: ClosedEvent(flow: take record, duration_ns: duration)))
+        }
+    }
+    self.changed_live = true
+} Networking.take_notice
+
+/// The transport of a flow of `kind`.
+fn transport_of(kind: stack::Kind) -> FlowTransport {
+    return match kind {
+        stack::Kind.Tcp => FlowTransport.Tcp
+        stack::Kind.Udp => FlowTransport.Udp
+        stack::Kind.Vsock => FlowTransport.Vsock
+    }
+} transport_of
+
+/// The record of the flow `held` holds, of `kind` between `local` and `peer` with its bytes each way, its account left to name.
+fn record_of(held: Holding, kind: stack::Kind, local: stack::Endpoint, peer: stack::Endpoint, sent: u64, received: u64, now_ns: u64, alloc: mem::Alloc) -> LiveFlow {
+    let transport = transport_of(kind)
+    let name = match held.name {
+        Some(text) => Some(text::String.of(text.as_str(), alloc))
+        None => None
+    }
+    let origin = origin_of(peer, transport, name: name, alloc)
+    let named = match held.name {
+        Some(text) => Some(text::String.of(text.as_str(), alloc))
+        None => None
+    }
+    return LiveFlow(id: held.flow, account: text::String.empty(alloc), session: None, principal: ident::Principal(text: held.holder.text), transport: transport, local: end_text(local, transport, alloc), peer: end_text(peer, transport, alloc), name: take named, origin: take origin, sent_bytes: sent, received_bytes: received, opened: held.opened, as_of: now_ns)
+} record_of
+
+/// Has a keyed task tell the journal the notice at the head of the queue, taken off it, once none is being told.
+fn Networking.notify(mut self, mut env: Env, mut cx: sys::Cx[Network]) {
+    if self.notifying or self.notices.len() == 0 {
+        return
+    }
+    self.notifying = true
+    let notice = mut self.notices.remove(0)
+    let events = env.events
+    let callers = env.callers
+    let alloc = env.alloc
+    mut cx.spawn(key: NOTIFYING, run: fn[take notice](out: sys::Outbox[Network]) fails task::Cancelled uses wait limits stack 32_768 {
+        try await tell(take notice, events, callers, alloc)
+        discard attempt await out.notified()
+    })
+} Networking.notify
+
+/// Tells the journal the event of `notice`, its account named by the moniker of the instance its slot names.
+fn tell(take notice: Notice, events: journal::Source, callers: os::Callers, alloc: mem::Alloc) fails task::Cancelled uses wait {
+    match notice {
+        Notice.Linked(up: up, payload: payload) => {
+            let kind = match up {
+                true => "net.link-up"
+                false => "net.link-down"
+            }
+            try await events.emit(kind, severity: journal::Severity.Info, payload: payload, alloc)
+        }
+        Notice.Addressed(added: added, payload: payload) => {
+            let kind = match added {
+                true => "net.address-added"
+                false => "net.address-removed"
+            }
+            try await events.emit(kind, severity: journal::Severity.Info, payload: payload, alloc)
+        }
+        Notice.Conflicted(payload) => try await events.emit("net.address-conflict", severity: journal::Severity.Warn, payload: payload, alloc)
+        Notice.EgressDenied(account: account, principal: principal, host: host, port: port) => {
+            let named = try await account_name(callers, slot: account, alloc)
+            try await events.emit("net.egress-denied", severity: journal::Severity.Notice, payload: DeniedEvent(account: take named, session: None, principal: take principal, host: take host, port: port), alloc)
+        }
+        Notice.Closed(caller: caller, payload: payload) => {
+            var event = payload
+            event.flow.account = try await account_name(callers, slot: caller, alloc)
+            try await events.emit("net.flow-closed", severity: journal::Severity.Info, payload: event, alloc)
+        }
+    }
+} tell
+
+/// The name of the account of the instance of slot `slot`: its moniker, `net` for the core's.
+fn account_name(callers: os::Callers, slot: u32, alloc: mem::Alloc) -> text::String fails task::Cancelled uses wait {
+    return match try await callers.moniker_of(slot) {
+        Some(moniker) => text::String.of(moniker.text.as_str(), alloc)
+        None => text::String.of("net", alloc)
+    }
+} account_name
+
+/// The journal took the notice told: the next one is.
+fn Networking.notified(mut self, mut env: Env, mut cx: sys::Cx[Network]) {
+    self.notifying = false
+    mut self.notify(mut env, mut cx)
+} Networking.notified
+
+/// Has a keyed task publish `/live/net`, the records of the flows not yet published and the withdrawal of those that ended, once none is being published and something changed.
+fn Networking.publish(mut self, mut env: Env, mut cx: sys::Cx[Network]) {
+    if self.publishing or not self.changed_live {
+        return
+    }
+    self.changed_live = false
+    self.publishing = true
+    let alloc = env.alloc
+    let now_ns = now_ms(env.clock) * 1_000_000
+    let record = live_of(self.network, desired: self.desired, since: self.since, wall: env.wall, now_ns, alloc)
+    var flows = mem::List[Published].empty(alloc)
+    for at in 0..<self.holders.len() {
+        if self.holders[at].published {
+            continue
+        }
+        self.holders[at].published = true
+        let Some(index) = self.network.flow_at(self.holders[at].flow) else {
+            continue
+        }
+        let held = self.network.flows[index]
+        mut flows.push(Published(caller: self.holders[at].caller, record: record_of(self.holders[at], kind: held.kind, local: held.local, peer: held.peer, sent: held.sent_bytes, received: held.received_bytes, now_ns, alloc)))
+    }
+    var withdrawn = mem::List[u64].empty(alloc)
+    while self.withdrawn.len() > 0 {
+        mut withdrawn.push(mut self.withdrawn.remove(0))
+    }
+    let live = env.live
+    let callers = env.callers
+    mut cx.spawn(key: PUBLISHING, run: fn[take record, take flows, take withdrawn](out: sys::Outbox[Network]) fails task::Cancelled uses wait limits stack 32_768 {
+        try await live.publish(LIVE_TYPE, value: record, alloc)
+        for each in take flows {
+            var published = each.record
+            published.account = try await account_name(callers, slot: each.caller, alloc)
+            try await live.publish_below(below: flow_path(published.id, alloc).as_str(), value: os::published(FLOW_TYPE, value: published, alloc), alloc)
+        }
+        for flow in withdrawn {
+            try await live.withdraw_below(below: flow_path(flow, alloc).as_str(), alloc)
+        }
+        discard attempt await out.published()
+    })
+} Networking.publish
+
+/// A flow's record to publish, its account named by the slot `caller`.
+struct Published {
+    caller: u32
+    record: LiveFlow
+} Published
+
+/// The path of a flow's record below `/live/net`.
+fn flow_path(flow: u64, alloc: mem::Alloc) -> text::String {
+    var path = text::String.of("flows/", alloc)
+    frames::push_decimal(mut path, value: flow)
+    return path
+} flow_path
+
+/// The publication ended: the next one runs when something changed meanwhile.
+fn Networking.published(mut self, mut env: Env, mut cx: sys::Cx[Network]) {
+    self.publishing = false
+    mut self.publish(mut env, mut cx)
+} Networking.published
+
+/// Has a keyed task subscribe `net`'s own port to the changes of its configuration record and of the grants.
+fn Networking.subscribe(mut self, mut env: Env, mut cx: sys::Cx[Network]) {
+    let configuring = env.configuring
+    let grants = env.grants
+    let own = env.own
+    let alloc = env.alloc
+    mut cx.spawn(key: SUBSCRIBING, run: fn(out: sys::Outbox[Network]) fails task::Cancelled uses wait limits stack 16_384 {
+        try await subscribe_to(configuring, own, alloc)
+        try await subscribe_to(grants, own, alloc)
+    })
+} Networking.subscribe
+
+/// Subscribes `own` to the changes below `view`'s root.
+fn subscribe_to(view: store::service::View, own: os::PortHandle, alloc: mem::Alloc) fails task::Cancelled uses wait {
+    match first attempt await view.subscribe(ident::Path(text: text::String.of("/", alloc)), since: ident::CommitId(number: 0), port: own, alloc) {
+        Err(store::service::ViewError.Cancelled(cancelled)) => fail cancelled
+        else => {
+        }
+    }
+} subscribe_to
+
+/// A commit changed the configuration record or the grants: both are read again.
+pub fn Networking.changed(mut self, take subscription: u64, take commit: ident::CommitId, take paths: mem::List[ident::Path], take more: u64, mut env: Env, mut cx: sys::Cx[Network]) {
+    mut self.read_config(mut env, mut cx)
+    mut self.read_grants(mut env, mut cx)
+} Networking.changed
+
+pub fn Networking.appended(mut self, take subscription: u64, take path: ident::Path, take seq: u64, mut env: Env, mut cx: sys::Cx[Network]) {
+} Networking.appended
+
+/// Commits went untold: the configuration and the grants are read again.
+pub fn Networking.lost(mut self, take subscription: u64, take commits: u64, mut env: Env, mut cx: sys::Cx[Network]) {
+    mut self.read_config(mut env, mut cx)
+    mut self.read_grants(mut env, mut cx)
+} Networking.lost
+
+/// Has a keyed task read the configuration record.
+fn Networking.read_config(mut self, mut env: Env, mut cx: sys::Cx[Network]) {
+    let configuring = env.configuring
+    let alloc = env.alloc
+    mut cx.spawn(key: READING_CONFIG, run: fn(out: sys::Outbox[Network]) fails task::Cancelled uses wait limits stack 32_768 {
+        let node = match first attempt await configuring.get(ident::Path(text: text::String.of("/", alloc)), at: None, alloc) {
+            Ok(found) => found
+            Err(store::service::ViewError.Cancelled(cancelled)) => fail cancelled
+            Err(_) => {
+                discard attempt await out.configured(config: None, commit: 0)
+                return
+            }
+        }
+        let decoded = match node.value {
+            Some(value) => match attempt mem::wire::Codec[NetConfig].decode(value.view(), alloc) {
+                Ok(config) => Some(take config)
+                Err(_) => None
+            }
+            None => None
+        }
+        discard attempt await out.configured(config: take decoded, commit: node.version.number)
+    })
+} Networking.read_config
+
+/// Takes the configuration record of commit `commit`, or the configuration by default: the stack reconfigures to it, carrying its flows.
+fn Networking.configured(mut self, take config: Option[NetConfig], take commit: u64, mut env: Env, mut cx: sys::Cx[Network]) {
+    let alloc = env.alloc
+    let taken = match config {
+        Some(given) => given
+        None => NetConfig.default_of(alloc)
+    }
+    let Some(settings) = taken.settings(alloc) else {
+        return
+    }
+    self.config = taken
+    if commit != self.desired {
+        self.desired = commit
+        self.since = env.wall.now(env.clock)
+    }
+    mut self.network.configure(take settings, now: now_ms(env.clock), random: env.random, alloc)
+    self.changed_live = true
+    mut self.after_event(mut env, mut cx)
+} Networking.configured
+
+/// Has a keyed task read the grants of `Egress` and `Listen` objects with their daily budgets.
+fn Networking.read_grants(mut self, mut env: Env, mut cx: sys::Cx[Network]) {
+    let grants = env.grants
+    let alloc = env.alloc
+    mut cx.spawn(key: READING_GRANTS, run: fn(out: sys::Outbox[Network]) fails task::Cancelled uses wait limits stack 32_768 {
+        let Some(read) = try await gate_grants(grants, alloc) else {
+            return
+        }
+        discard attempt await out.granted(take read)
+    })
+} Networking.read_grants
+
+/// The grants of `Egress` and `Listen` objects `grants` holds, `None` when they could not be read.
+fn gate_grants(grants: store::service::View, alloc: mem::Alloc) -> Option[mem::List[Budgeted]] fails task::Cancelled uses wait {
+    var found = mem::List[Budgeted].empty(alloc)
+    var from = text::String.empty(alloc)
+    loop {
+        let nodes = match first attempt await grants.scan(ident::Path(text: text::String.of("/", alloc)), from: text::String.of(from.as_str(), alloc), to: text::String.empty(alloc), limit: GRANTS_SCANNED, alloc) {
+            Ok(listed) => listed
+            Err(store::service::ViewError.Cancelled(cancelled)) => fail cancelled
+            Err(_) => return None
+        }
+        var read: u32 = 0
+        for node in take nodes {
+            let path = node.path.text.as_str()
+            let Some(name) = path.slice_bytes(last_cut(path), end: path.byte_len()) else {
+                continue
+            }
+            if name == from.as_str() {
+                continue
+            }
+            read += 1
+            from = text::String.of(name, alloc)
+            let Some(number) = grant_number(name) else {
+                continue
+            }
+            let Some(value) = node.value else {
+                continue
+            }
+            let Ok(grant) = attempt mem::wire::Codec[os::Grant].decode(value.view(), alloc) else {
+                continue
+            }
+            let gated = match grant.object {
+                os::Object.Egress(destination: _, low: _, high: _) or os::Object.Listen(port: _) => true
+                else => false
+            }
+            if gated {
+                mut found.push(Budgeted(grant: number, budget: grant.caveats.budget, day: 0, sent: 0))
+            }
+        }
+        if read == 0 {
+            return Some(take found)
+        }
+    }
+} gate_grants
+
+/// Where the last segment of `path` starts.
+fn last_cut(path: Str) -> usize {
+    var cut: usize = 0
+    for at in 0..<path.byte_len() {
+        if path.as_bytes()[at] == b'/' {
+            cut = at + 1
+        }
+    }
+    return cut
+} last_cut
+
+/// The number of the grant `g<n>` names.
+fn grant_number(name: Str) -> Option[u64] {
+    let bytes = name.as_bytes()
+    if bytes.len() < 2 or bytes[0] != b'g' {
+        return None
+    }
+    var value: u64 = 0
+    for at in 1..<bytes.len() {
+        let byte = bytes[at]
+        if byte < b'0' or byte > b'9' {
+            return None
+        }
+        let Some(scaled) = value.checked_mul(10) else {
+            return None
+        }
+        value = scaled + u64.widen(byte - b'0')
+    }
+    return Some(value)
+} grant_number
+
+/// Takes the live grants of the gate: their budgets' counts kept, and the flows, ports and waiting requests of the grants no longer among them revoked.
+fn Networking.granted(mut self, take grants: mem::List[Budgeted], mut env: Env, mut cx: sys::Cx[Network]) {
+    let alloc = env.alloc
+    let now = now_ms(env.clock)
+    var merged = mem::List[Budgeted].empty(alloc)
+    for each in grants {
+        var kept = each
+        match self.budgets.position(fn(held: Budgeted) => held.grant == each.grant) {
+            Some(at) => {
+                kept.day = self.budgets[at].day
+                kept.sent = self.budgets[at].sent
+            }
+            None => {
+            }
+        }
+        mut merged.push(kept)
+    }
+    self.budgets = merged
+    for at in 0..<self.holders.len() {
+        let grant = self.holders[at].grant
+        if grants.position(fn(each: Budgeted) => each.grant == grant).is_none() {
+            mut self.network.revoke(self.holders[at].flow, now, alloc)
+        }
+    }
+    var numbers = mem::List[u64].empty(alloc)
+    for each in grants {
+        mut numbers.push(each.grant)
+    }
+    for port in self.network.unheld_ports(live: numbers.view(), alloc) {
+        mut self.network.close_port(port, now, alloc)
+    }
+    mut self.revoke_waiting(grants.view(), mut env, mut cx)
+    mut self.after_event(mut env, mut cx)
+} Networking.granted
+
+/// The request of a waiting operation and the grant it acts under, for those acting under one.
+struct Claim derives Copy {
+    request: u64
+    grant: u64
+} Claim
+
+fn Waiting.claim(self) -> Option[Claim] {
+    return match self {
+        Waiting.Dialing(dial) => Some(Claim(request: dial.request, grant: dial.grant))
+        Waiting.Accepting(request: request, port: _, grant: grant, holder: _, account: _, caller: _) => Some(Claim(request: request, grant: grant))
+        Waiting.Writing(request: request, flow: _, grant: grant, data: _) => Some(Claim(request: request, grant: grant))
+        else => None
+    }
+} Waiting.claim
+
+/// Fails with `net.revoked` the waiting requests of grants `live` no longer holds.
+fn Networking.revoke_waiting(mut self, live: Slice[Budgeted], mut env: Env, mut cx: sys::Cx[Network]) {
+    var kept = mem::List[Waiting].empty(env.alloc)
+    while self.waiting.len() > 0 {
+        let held = mut self.waiting.remove(0)
+        let revoked = match held.claim() {
+            Some(claim) => live.position(fn(each: Budgeted) => each.grant == claim.grant).is_none()
+            None => false
+        }
+        if not revoked {
+            mut kept.push(take held)
+            continue
+        }
+        let request = match held.claim() {
+            Some(claim) => claim.request
+            None => 0
+        }
+        let failed: Result[Unit, NetFailure] = Err(NetFailure.Revoked)
+        answer(request, result: failed, alloc: env.alloc, mut cx)
+    }
+    self.waiting = kept
+} Networking.revoke_waiting
+
+/// Writes `config` as `/sys/config/net` from a keyed task; `schema.invalid` when one of its texts does not parse.
+pub fn Networking.configure(mut self, take config: NetConfig, mut env: Env, mut cx: sys::Cx[Network]) fails NetFailure {
+    if config.settings(env.alloc).is_none() {
+        fail NetFailure.Invalid
+    }
+    let Some(request) = mut cx.postpone() else {
+        fail NetFailure.Invalid
+    }
+    let configuring = env.configuring
+    let alloc = env.alloc
+    mut cx.spawn(key: ANSWERING + request, run: fn[take config](out: sys::Outbox[Network]) fails task::Cancelled uses wait limits stack 32_768 {
+        var bytes = mem::Bytes.empty(alloc)
+        mem::wire::Codec[NetConfig].encode(config, out: mut bytes)
+        var writes = mem::List[store::Write].empty(alloc)
+        mut writes.push(store::Write.Put(path: ident::Path(text: text::String.of("/", alloc)), value: store::Value.Record(type: store::TypeRef.of(CONFIG_TYPE, schema: mem::wire::Codec[NetConfig].schema_hash(), alloc), bytes: take bytes, secret: false)))
+        let transaction = store::Transaction(base: None, reads: mem::List.empty(alloc), expects: mem::List.empty(alloc), writes: take writes, key: None, plan: None, intent: None)
+        let outcome: Result[Unit, NetFailure] = match first attempt await configuring.commit(take transaction, typed: true, alloc) {
+            Ok(_) => Ok(Unit)
+            Err(store::service::ViewError.Cancelled(cancelled)) => fail cancelled
+            Err(_) => Err(NetFailure.Invalid)
+        }
+        var reply = sys::Encoded.empty(alloc)
+        mem::wire::Codec[Result[Unit, NetFailure]].encode(outcome, out: mut reply.bytes)
+        discard attempt await out.answered(request, take reply)
+    })
+} Networking.configure
+
+fn Networking.answered(mut self, take request: u64, take reply: sys::Encoded, mut env: Env, mut cx: sys::Cx[Network]) {
+    discard attempt mut cx.reply(request, reply)
+    mut cx.cancel(key: ANSWERING + request)
+} Networking.answered

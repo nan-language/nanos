@@ -1,0 +1,367 @@
+//! The link's TCP transport from the client's side: the Noise_IK handshake as initiator with the X25519 key of a principal's seed, the link's signature of the handshake checked against its identity key, then request lines out and the lines of their blocks back, each in transport messages.
+
+/// The most bytes one read of the connection takes.
+const READ_BYTES: usize = 16_384
+
+/// The most bytes of a transport message's plaintext: a Noise message's 65,535 less its tag.
+const PLAIN_BYTES: usize = 65_519
+
+/// The longest the link may take to answer, from the connection's opening to the end of each request's blocks.
+const ANSWER_MS: u64 = 60_000
+
+/// A connection to the link after its handshake: the TCP connection, the bytes of a Noise message not yet whole, the ciphers each way, and the text received and not yet printed.
+linear struct Linked {
+    conn: sys::net::Conn
+    held: mem::Bytes
+    sending: crypto::Cipher
+    receiving: crypto::Cipher
+    text: mem::Bytes
+} Linked
+
+/// Runs `tcp <seed file> <host> <port> <static key> <identity key> <request>...`, the link's X25519 static key and Ed25519 identity key as the byte literals `/live/security` shows them: prints the ready record, then each request's blocks up to the second verdict line of its id; status 1 when the connection, the handshake or the link's signature fails or the link stops answering, `None` for operands of the wrong form.
+pub fn tcp(world: host::World, arguments: mem::List[text::String], alloc: mem::Alloc) -> Option[u8] fails ClientError uses wait {
+    let Some(port) = number_of(arguments[3].as_str()) else {
+        return None
+    }
+    if port > 65_535 {
+        return None
+    }
+    let Some(remote) = key_literal(arguments[4].as_str()) else {
+        return None
+    }
+    let Some(identity) = key_literal(arguments[5].as_str()) else {
+        return None
+    }
+    let seed = try await seed_of_file(world.fs, random: world.random, path: arguments[1].as_str(), alloc)
+    var ephemeral = Array[u8, 32].filled(0)
+    try world.random.fill(mut ephemeral.view_mut())
+    let Some(started) = crypto::Initiating.start(local: crypto::edwards_scalar(crypto::Key.of(seed), alloc), remote, ephemeral: crypto::Key.of(ephemeral), prologue: keys::LINK_PROLOGUE.as_bytes(), payload: b"", alloc) else {
+        return Some(try await failed(world, reason: "the link key is of small order"))
+    }
+    let conn = match first attempt await world.net.connect(arguments[2].as_str(), port: u16.truncate(port)) {
+        Ok(opened) => opened
+        Err(sys::net::NetError.Cancelled(cancelled)) => fail cancelled
+        Err(_) => return Some(try await failed(world, reason: "no connection"))
+    }
+    var linked = Linked(conn: take conn, held: mem::Bytes.empty(alloc), sending: crypto::Cipher.of(crypto::Key.of(Array[u8, 32].filled(0))), receiving: crypto::Cipher.of(crypto::Key.of(Array[u8, 32].filled(0))), text: mem::Bytes.empty(alloc))
+    defer take linked.abandon()
+    var first_message = mem::Bytes.empty(alloc)
+    frame(started.message.view(), out: mut first_message)
+    if not try await mut linked.sent(first_message.view()) {
+        return Some(try await failed(world, reason: "the connection ended"))
+    }
+    let Some(second_message) = try await mut linked.message(world.clock, alloc) else {
+        return Some(try await failed(world, reason: "no message 2"))
+    }
+    let Some(initiated) = take started.read(message: second_message.view(), alloc) else {
+        return Some(try await failed(world, reason: "message 2 does not open"))
+    }
+    let crypto::Initiated(payload: payload, signed: signed, hash: _, sending: sending, receiving: receiving) = initiated
+    let Some(signature) = signature_of(payload.view()) else {
+        return Some(try await failed(world, reason: "the link's signature is missing"))
+    }
+    if not signature.verifies(identity, object: ident::HashValue.of_object(ident::Kind.Handshake, bytes: signed.view())) {
+        return Some(try await failed(world, reason: "the link's signature does not verify"))
+    }
+    linked.sending = sending
+    linked.receiving = receiving
+    if not try await mut linked.until(id: "0", clock: world.clock, alloc) {
+        return Some(try await failed(world, reason: "no ready record"))
+    }
+    try await mut linked.print(world)
+    for at in 6..<arguments.len() {
+        let line = arguments[at].as_str()
+        var request = mem::Bytes.empty(alloc)
+        mut request.append(line.as_bytes())
+        mut request.push(b'\n')
+        if not try await mut linked.sealed_out(request.view(), alloc) {
+            return Some(try await failed(world, reason: "the connection ended"))
+        }
+        let Some(id) = line.slice_bytes(0, end: id_end(line)) else {
+            return None
+        }
+        if not try await mut linked.until(id, clock: world.clock, alloc) {
+            try await mut linked.print(world)
+            return Some(try await failed(world, reason: "the link stopped answering"))
+        }
+        try await mut linked.print(world)
+    }
+    discard try await mut linked.sealed_out(b"", alloc)
+    return Some(0)
+} tcp
+
+/// The 32 bytes the byte literal `text` writes, `b"` then printable ASCII, `\\`, `\"` and `\xNN` escapes, then `"`; `None` for another text.
+fn key_literal(text: Str) -> Option[Array[u8, 32]] {
+    let bytes = text.as_bytes()
+    if bytes.len() < 3 or bytes[0] != b'b' or bytes[1] != b'"' or bytes[bytes.len() - 1] != b'"' {
+        return None
+    }
+    var key = Array[u8, 32].filled(0)
+    var count: usize = 0
+    var at: usize = 2
+    while at < bytes.len() - 1 {
+        var byte = bytes[at]
+        at += 1
+        if byte == b'\\' {
+            if at >= bytes.len() - 1 {
+                return None
+            }
+            let escape = bytes[at]
+            at += 1
+            if escape == b'x' {
+                if at + 2 > bytes.len() - 1 {
+                    return None
+                }
+                let Some(high) = hex_value(bytes[at]) else {
+                    return None
+                }
+                let Some(low) = hex_value(bytes[at + 1]) else {
+                    return None
+                }
+                byte = 16 * high + low
+                at += 2
+            } else if escape == b'\\' or escape == b'"' {
+                byte = escape
+            } else {
+                return None
+            }
+        }
+        if count == 32 {
+            return None
+        }
+        key[count] = byte
+        count += 1
+    }
+    if count != 32 {
+        return None
+    }
+    return Some(key)
+} key_literal
+
+/// The value of the hexadecimal digit `digit`.
+fn hex_value(digit: u8) -> Option[u8] {
+    if digit >= b'0' and digit <= b'9' {
+        return Some(digit - b'0')
+    }
+    if digit >= b'a' and digit <= b'f' {
+        return Some(digit - b'a' + 10)
+    }
+    if digit >= b'A' and digit <= b'F' {
+        return Some(digit - b'A' + 10)
+    }
+    return None
+} hex_value
+
+/// Writes `reason` to standard error, giving status 1.
+fn failed(world: host::World, reason: Str) -> u8 fails ClientError uses wait {
+    try await world.stdio.write_err(b"client: ")
+    try await world.stdio.write_err(reason.as_bytes())
+    try await world.stdio.write_err(b"\n")
+    return 1
+} failed
+
+/// Appends `message` to `out` after its length as a 2-byte big-endian integer.
+fn frame(message: Slice[u8], mut out: mem::Bytes) {
+    mut out.push(u8.truncate(message.len() >> 8))
+    mut out.push(u8.truncate(message.len()))
+    mut out.append(message)
+} frame
+
+/// Abandons the connection.
+fn Linked.abandon(take self) {
+    let Linked(conn: conn, held: _, sending: _, receiving: _, text: _) = self
+    take conn.abandon()
+} Linked.abandon
+
+/// Writes all of `data`, false once the connection fails.
+fn Linked.sent(mut self, data: Slice[u8]) -> bool fails ClientError uses wait {
+    var at: usize = 0
+    while at < data.len() {
+        let Some(parts) = data.split_at(at) else {
+            return false
+        }
+        let written = match first attempt await mut self.conn.write(parts.tail) {
+            Ok(count) => count
+            Err(sys::net::NetError.Cancelled(cancelled)) => fail cancelled
+            Err(_) => return false
+        }
+        if written == 0 {
+            return false
+        }
+        at += written
+    }
+    return true
+} Linked.sent
+
+/// Seals `data` into transport messages and writes them, an empty `data` writing nothing; false once the connection fails.
+fn Linked.sealed_out(mut self, data: Slice[u8], alloc: mem::Alloc) -> bool fails ClientError uses wait {
+    var wire = mem::Bytes.empty(alloc)
+    var offset: usize = 0
+    while offset < data.len() {
+        let end = (offset + PLAIN_BYTES).min(data.len())
+        let Some(from) = data.split_at(offset) else {
+            return false
+        }
+        let Some(piece) = from.tail.prefix(end - offset) else {
+            return false
+        }
+        let sealed = mut self.sending.seal(aad: b"", plain: piece, alloc)
+        frame(sealed.view(), out: mut wire)
+        offset = end
+    }
+    return try await mut self.sent(wire.view())
+} Linked.sealed_out
+
+/// The next Noise message, `None` once the connection ends or `ANSWER_MS` passes.
+fn Linked.message(mut self, clock: sys::Clock, alloc: mem::Alloc) -> Option[mem::Bytes] fails ClientError uses wait {
+    loop {
+        match whole_message(self.held.view(), alloc) {
+            Some(taken) => {
+                let Some(parts) = self.held.view().split_at(taken.len() + 2) else {
+                    return None
+                }
+                var rest = mem::Bytes.empty(alloc)
+                mut rest.append(parts.tail)
+                self.held = rest
+                return Some(take taken)
+            }
+            None => {
+            }
+        }
+        let read = match first attempt await task::within(clock, ms: ANSWER_MS, body: fn[mut self]() -> Untrusted[mem::Bytes] fails sys::net::NetError uses wait {
+            var buf = Untrusted.of(mem::Bytes.zeroed(READ_BYTES, alloc))
+            let count = try await mut self.conn.read(mut buf.view_mut())
+            return buf.copy_prefix(count, alloc)
+        }) {
+            Ok(Some(data)) => data
+            Err(sys::net::NetError.Cancelled(cancelled)) => fail cancelled
+            else => return None
+        }
+        if read.byte_len() == 0 {
+            return None
+        }
+        mut self.held.append(received_bytes(read.view(), alloc).view())
+    }
+} Linked.message
+
+/// Reads until the text received holds the two verdict lines of the request `id`, giving false once the connection ends, a message does not open or `ANSWER_MS` passes.
+fn Linked.until(mut self, id: Str, clock: sys::Clock, alloc: mem::Alloc) -> bool fails ClientError uses wait {
+    while verdicts(self.text.view(), id) < 2 {
+        let Some(message) = try await mut self.message(clock, alloc) else {
+            return false
+        }
+        let Some(plain) = mut self.receiving.open(aad: b"", sealed: message.view(), alloc) else {
+            return false
+        }
+        mut self.text.append(plain.view())
+    }
+    return true
+} Linked.until
+
+/// Prints the text received, up to its last line ending.
+fn Linked.print(mut self, world: host::World) fails ClientError uses wait {
+    try await world.stdio.write_out(self.text.view())
+    mut self.text.truncate(0)
+} Linked.print
+
+/// A whole Noise message at the head of `held`, after its length, `None` while one is not whole.
+fn whole_message(held: Slice[u8], alloc: mem::Alloc) -> Option[mem::Bytes] {
+    if held.len() < 2 {
+        return None
+    }
+    let length = (usize.widen(held[0]) << 8) | usize.widen(held[1])
+    let Some(after) = held.split_at(2) else {
+        return None
+    }
+    let Some(message) = after.tail.prefix(length) else {
+        return None
+    }
+    var bytes = mem::Bytes.empty(alloc)
+    mut bytes.append(message)
+    return Some(take bytes)
+} whole_message
+
+/// How many lines of `text` are verdict lines of the request `id`: `ok`, `failed` or `invalid`, then the id.
+fn verdicts(text: Slice[u8], id: Str) -> usize {
+    var count: usize = 0
+    var start: usize = 0
+    for at in 0..<text.len() {
+        if text[at] != b'\n' {
+            continue
+        }
+        let Some(from) = text.split_at(start) else {
+            break
+        }
+        let Some(line) = from.tail.prefix(at - start) else {
+            break
+        }
+        if verdict_of(line, id) {
+            count += 1
+        }
+        start = at + 1
+    }
+    return count
+} verdicts
+
+/// Whether `line` is a verdict line of the request `id`.
+fn verdict_of(line: Slice[u8], id: Str) -> bool {
+    return verdict_as(line, word: "ok ", id) or verdict_as(line, word: "failed ", id) or verdict_as(line, word: "invalid ", id)
+} verdict_of
+
+/// Whether `line` is the verdict `word` of the request `id`.
+fn verdict_as(line: Slice[u8], word: Str, id: Str) -> bool {
+    let Some(parts) = line.split_at(word.byte_len()) else {
+        return false
+    }
+    if parts.head != word.as_bytes() {
+        return false
+    }
+    let Some(rest) = parts.tail.split_at(id.byte_len()) else {
+        return false
+    }
+    return rest.head == id.as_bytes() and (rest.tail.len() == 0 or rest.tail[0] == b' ')
+} verdict_as
+
+/// The 64-byte signature `payload` holds, `None` for another length.
+fn signature_of(payload: Slice[u8]) -> Option[ident::Signature] {
+    if payload.len() != 64 {
+        return None
+    }
+    var bytes = Array[u8, 64].filled(0)
+    for at in 0..<64usize {
+        bytes[at] = payload[at]
+    }
+    return Some(ident::Signature(bytes: bytes))
+} signature_of
+
+/// The bytes the link sent, which the client prints or opens as they are.
+validator fn received_bytes(raw: Untrusted[Slice[u8]], alloc: mem::Alloc) -> mem::Bytes {
+    var bytes = mem::Bytes.empty(alloc)
+    mut bytes.append(raw.inspect())
+    return bytes
+} received_bytes
+
+/// The end of the request's id in `line`: its first space, else its end.
+fn id_end(line: Str) -> usize {
+    let bytes = line.as_bytes()
+    for at in 0..<bytes.len() {
+        if bytes[at] == b' ' {
+            return at
+        }
+    }
+    return bytes.len()
+} id_end
+
+test key_literals_read_as_rendered for key_literal {
+    let Some(key) = key_literal("b\"\\x00ab\\\\\\\"\\x10\\x11\\x12\\x13\\x14\\x15\\x16\\x17\\x18\\x19\\x1a\\x1b\\x1c\\x1d\\x1e\\x1f\\x20\\x21\\x22\\x23\\x24\\x25\\x26\\x27\\x28\\x29\\x2a\"") else {
+        expect false
+        return
+    }
+    expect key[0] == 0 and key[1] == b'a' and key[2] == b'b' and key[3] == 0x5C and key[4] == 0x22 and key[5] == 0x10 and key[31] == 0x2A
+    expect key_literal("b\"\\x00\"").is_none() and key_literal("abc").is_none()
+} key_literals_read_as_rendered
+
+test verdict_lines_count_by_id for verdicts {
+    let text = b"ok 0 link: records 1\nlink version: 1\nok 0 link: records 1\nfailed 12 get /x: records 1\n"
+    expect verdicts(text, id: "0") == 2 and verdicts(text, id: "12") == 1 and verdicts(text, id: "1") == 0
+} verdict_lines_count_by_id

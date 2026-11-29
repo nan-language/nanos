@@ -1,0 +1,386 @@
+//! IPv6 on an interface: its link-local address and SLAAC addresses of RFC 4862 with the stable identifiers of RFC 7217, duplicate address detection, router solicitations and advertisements with RDNSS of RFC 8106, MLDv2 reports of its solicited-node groups, neighbour discovery of RFC 4861, IPv6 packets in and out, and ICMPv6.
+
+/// Router solicitations: their count and the gap between them.
+const SOLICITATIONS: u32 = 3
+
+const SOLICITATION_GAP_MS: u64 = 4_000
+
+/// The wait after a duplicate address detection's one solicitation.
+const DAD_WAIT_MS: u64 = 1_000
+
+/// The times an identifier is regenerated after a duplicate, as RFC 7217 §6 bounds it.
+const MOST_REGENERATIONS: u8 = 3
+
+/// The lifetime of 2 hours under which RFC 4862 §5.5.3 does not shorten a valid lifetime from an advertisement, in seconds.
+const TWO_HOURS_S: u32 = 7_200
+
+/// The lifetime advertisements use for infinity.
+const INFINITE: u32 = 0xFFFF_FFFF
+
+/// The state of SLAAC on an interface: the router solicitations sent and when the next is due, and the ICMP rate limit's second and count.
+pub closed struct Slaac derives Copy, Eq, Encode {
+    pub solicited: u32
+    pub solicit_due: Option[u64]
+    pub icmp_second: u64
+    pub icmp_sent: u32
+} Slaac
+
+pub fn Slaac.fresh() -> Slaac = Slaac(solicited: 0, solicit_due: None, icmp_second: 0, icmp_sent: 0)
+
+pub fn Slaac.deadline(self) -> Option[u64] = self.solicit_due
+
+/// `fe80::/64`.
+fn link_local_prefix() -> frames::Prefix {
+    var bytes = Array[u8, 16].filled(0)
+    bytes[0] = 0xFE
+    bytes[1] = 0x80
+    return frames::Prefix(address: frames::Address.Ipv6(bytes), length: 64)
+} link_local_prefix
+
+/// The address of the stable identifier of RFC 7217 in `prefix` for the interface `name` and the identifier generation `counter`: the first 64 bits of the BLAKE3 key derivation of the stack's secret, the prefix, the interface's name and the counter.
+fn Stack.stable_address(self, prefix: frames::Prefix, name: Str, counter: u8, alloc: mem::Alloc) -> frames::Address {
+    var material = mem::List[core::Secret[u8]].empty(alloc)
+    for byte in self.secret {
+        mut material.push(core::Secret.of(byte))
+    }
+    for at in 0..<8usize {
+        mut material.push(core::Secret.of(prefix.address.byte(at)))
+    }
+    for byte in name.as_bytes() {
+        mut material.push(core::Secret.of(byte))
+    }
+    mut material.push(core::Secret.of(counter))
+    let key = crypto::derive_key("NaN OS net stable interface identifier 1", material: material.view(), alloc)
+    var bytes = Array[u8, 16].filled(0)
+    for at in 0..<8usize {
+        bytes[at] = prefix.address.byte(at)
+        bytes[8 + at] = key.bytes[at].reveal()
+    }
+    return frames::Address.Ipv6(bytes)
+} Stack.stable_address
+
+/// Starts IPv6 on the interface: its link-local address probed, a static address too when the settings give one, and the router solicitations of SLAAC.
+pub fn Stack.start_ipv6(mut self, index: usize, now: u64, random: sys::Random, alloc: mem::Alloc) {
+    let name = text::String.of(self.interfaces[index].name.as_str(), alloc)
+    let local = self.stable_address(prefix: link_local_prefix(), name: name.as_str(), counter: 0, alloc)
+    mut self.assign(index, prefix: frames::Prefix(address: local, length: 64), origin: Origin.LinkLocal, gateway: None, now, alloc)
+    match self.interfaces[index].settings.ipv6 {
+        Mode.Fixed(address: address, gateway: gateway) => mut self.assign(index, prefix: address, origin: Origin.Static, gateway, now, alloc)
+        Mode.Learned => {
+            self.interfaces[index].slaac.solicit_due = Some(now)
+        }
+        Mode.Off => {
+        }
+    }
+} Stack.start_ipv6
+
+/// Sends the next probe of the tentative IPv6 address at `at`: one neighbour solicitation from `::` after joining its solicited-node group, the address preferred 1 s later when none answered.
+pub fn Stack.probe_v6(mut self, index: usize, at: usize, now: u64, alloc: mem::Alloc) {
+    let assigned = self.interfaces[index].addresses[at]
+    if assigned.probes == 0 {
+        mut self.join(index, group: frames::solicited_node(assigned.prefix.address), alloc)
+        let unspecified = frames::Address.Ipv6(Array[u8, 16].filled(0))
+        let group = frames::solicited_node(assigned.prefix.address)
+        let body = frames::solicitation_body(target: assigned.prefix.address, mac: None, alloc)
+        let message = frames::icmp_message(kind: frames::NEIGHBOUR_SOLICITATION, code: 0, rest: 0, body: body.view(), source: unspecified, destination: group, alloc)
+        mut self.send_link(index, source: unspecified, destination: group, protocol: frames::ICMPV6_PROTOCOL, hop_limit: frames::NEIGHBOUR_HOP_LIMIT, router_alert: false, payload: message.view(), alloc)
+        self.interfaces[index].addresses[at].probes = 1
+        self.interfaces[index].addresses[at].probe_due = Some(now + DAD_WAIT_MS)
+        return
+    }
+    mut self.prefer(index, at, alloc)
+} Stack.probe_v6
+
+/// Joins the multicast group `group`, reporting every group the interface holds in one MLDv2 report.
+fn Stack.join(mut self, index: usize, group: frames::Address, alloc: mem::Alloc) {
+    if self.interfaces[index].groups.position(fn(held: frames::Address) => held == group).is_some() {
+        return
+    }
+    mut self.interfaces[index].groups.push(group)
+    var reported = mem::List[frames::Address].empty(alloc)
+    for each in self.interfaces[index].groups {
+        mut reported.push(each)
+    }
+    let source = self.interfaces[index].source_for(frames::solicited_node(group)).value_or(frames::Address.Ipv6(Array[u8, 16].filled(0)))
+    var routers = Array[u8, 16].filled(0)
+    routers[0] = 0xFF
+    routers[1] = 0x02
+    routers[15] = 0x16
+    let destination = frames::Address.Ipv6(routers)
+    let body = frames::report_body(groups: reported.view(), alloc)
+    let message = frames::icmp_message(kind: frames::MLD_REPORT, code: 0, rest: frames::report_rest(groups: reported.view()), body: body.view(), source, destination, alloc)
+    mut self.send_link(index, source, destination, protocol: frames::ICMPV6_PROTOCOL, hop_limit: 1, router_alert: true, payload: message.view(), alloc)
+} Stack.join
+
+/// Regenerates the identifier of the SLAAC address at `at` after a duplicate, at most 3 times, the address then failing; a link-local duplicate fails it.
+pub fn Stack.regenerate(mut self, index: usize, at: usize, now: u64, random: sys::Random, alloc: mem::Alloc) {
+    let assigned = self.interfaces[index].addresses[at]
+    self.interfaces[index].addresses[at].state = AddressState.Failed
+    self.interfaces[index].addresses[at].probe_due = None
+    if assigned.counter >= MOST_REGENERATIONS {
+        return
+    }
+    let name = text::String.of(self.interfaces[index].name.as_str(), alloc)
+    let address = self.stable_address(prefix: assigned.prefix.network(), name: name.as_str(), counter: assigned.counter + 1, alloc)
+    discard mut self.interfaces[index].addresses.remove(at)
+    mut self.interfaces[index].addresses.push(Assigned(prefix: frames::Prefix(address: address, length: assigned.prefix.length), origin: Origin.Slaac, state: AddressState.Tentative, preferred_until: assigned.preferred_until, valid_until: assigned.valid_until, probes: 0, probe_due: Some(now), counter: assigned.counter + 1))
+} Stack.regenerate
+
+/// Runs SLAAC's timer: up to three router solicitations 4 s apart.
+pub fn Stack.slaac_timers(mut self, index: usize, now: u64, random: sys::Random, alloc: mem::Alloc) {
+    if not reached(self.interfaces[index].slaac.solicit_due, now) {
+        return
+    }
+    if self.interfaces[index].slaac.solicited >= SOLICITATIONS {
+        self.interfaces[index].slaac.solicit_due = None
+        return
+    }
+    self.interfaces[index].slaac.solicited += 1
+    self.interfaces[index].slaac.solicit_due = Some(now + SOLICITATION_GAP_MS)
+    let source = self.interfaces[index].source_for(link_local_prefix().address).value_or(frames::Address.Ipv6(Array[u8, 16].filled(0)))
+    var all_routers = Array[u8, 16].filled(0)
+    all_routers[0] = 0xFF
+    all_routers[1] = 0x02
+    all_routers[15] = 0x02
+    let destination = frames::Address.Ipv6(all_routers)
+    var body = mem::Bytes.empty(alloc)
+    if not source.is_unspecified() {
+        body = frames::router_solicitation_body(self.interfaces[index].mac, alloc)
+    }
+    let message = frames::icmp_message(kind: frames::ROUTER_SOLICITATION, code: 0, rest: 0, body: body.view(), source, destination, alloc)
+    mut self.send_link(index, source, destination, protocol: frames::ICMPV6_PROTOCOL, hop_limit: frames::NEIGHBOUR_HOP_LIMIT, router_alert: false, payload: message.view(), alloc)
+} Stack.slaac_timers
+
+/// Asks for the link-layer address of `target` with a neighbour solicitation to its solicited-node group.
+pub fn Stack.neighbour_solicitation(mut self, index: usize, target: frames::Address, alloc: mem::Alloc) {
+    let Some(source) = self.interfaces[index].source_for(target) else {
+        return
+    }
+    let group = frames::solicited_node(target)
+    let body = frames::solicitation_body(target, mac: Some(self.interfaces[index].mac), alloc)
+    let message = frames::icmp_message(kind: frames::NEIGHBOUR_SOLICITATION, code: 0, rest: 0, body: body.view(), source, destination: group, alloc)
+    mut self.send_link(index, source, destination: group, protocol: frames::ICMPV6_PROTOCOL, hop_limit: frames::NEIGHBOUR_HOP_LIMIT, router_alert: false, payload: message.view(), alloc)
+} Stack.neighbour_solicitation
+
+/// Whether the IPv6 address `destination` reaches the interface: one of its usable addresses, all nodes, or a group it joined.
+fn Interface.accepts_v6(self, destination: frames::Address) -> bool {
+    if destination.is_multicast() {
+        let all_nodes = destination.byte(1) == 0x02 and destination.byte(15) == 1 and destination.shares(other: frames::Address.Ipv6(Array[u8, 16].filled(0)), length: 0)
+        return all_nodes or self.groups.position(fn(group: frames::Address) => group == destination).is_some()
+    }
+    return self.addresses.position(fn(assigned: Assigned) => assigned.prefix.address == destination and assigned.state != AddressState.Tentative and assigned.state != AddressState.Failed).is_some()
+} Interface.accepts_v6
+
+/// Takes an IPv6 packet the interface received, as `ipv4_in` does an IPv4 one.
+pub fn Stack.ipv6_in(mut self, index: usize, packet: Untrusted[Slice[u8]], now: u64, random: sys::Random, alloc: mem::Alloc) {
+    let Ok(header) = attempt frames::ipv6(packet) else {
+        return
+    }
+    if not self.interfaces[index].accepts_v6(header.destination) {
+        return
+    }
+    let Some(whole) = packet.prefix(header.end) else {
+        return
+    }
+    let Some(parts) = whole.split_at(header.payload_at) else {
+        return
+    }
+    match header.fragment {
+        Some(fragment) => {
+            let Some(body) = mut self.reassemble(header, fragment, data: parts.tail, now, alloc) else {
+                return
+            }
+            mut self.deliver_ip(index, header, body: body.view(), now, random, alloc)
+        }
+        None => mut self.deliver_ip(index, header, body: parts.tail, now, random, alloc)
+    }
+} Stack.ipv6_in
+
+/// Takes an ICMPv6 message: neighbour discovery with a hop limit of 255, echo requests answered within the rate limit, and errors handed to the flow of the packet they quote.
+pub fn Stack.icmpv6_in(mut self, index: usize, header: frames::IpHeader, body: Untrusted[Slice[u8]], now: u64, random: sys::Random, alloc: mem::Alloc) {
+    let Ok(message) = attempt frames::icmpv6(body, source: header.source, destination: header.destination, alloc) else {
+        return
+    }
+    let discovery = message.kind >= frames::ROUTER_SOLICITATION and message.kind <= frames::NEIGHBOUR_ADVERTISEMENT
+    if discovery and (header.hop_limit != frames::NEIGHBOUR_HOP_LIMIT or message.code != 0) {
+        return
+    }
+    let Some(parts) = body.split_at(8) else {
+        return
+    }
+    if message.kind == frames::ROUTER_ADVERTISEMENT and header.source.is_link_local() {
+        mut self.router_advertised(index, header, body, now, random, alloc)
+    } else if message.kind == frames::NEIGHBOUR_SOLICITATION {
+        mut self.neighbour_solicited(index, header, body, now, random, alloc)
+    } else if message.kind == frames::NEIGHBOUR_ADVERTISEMENT {
+        mut self.neighbour_advertised(index, body, now, random, alloc)
+    } else if message.kind == frames::ECHO_REQUEST_V6 {
+        if header.destination.is_multicast() or not mut self.icmp_allowed(index, now) {
+            return
+        }
+        let reply = frames::icmp_message(kind: frames::ECHO_REPLY_V6, code: 0, rest: message.rest, body: frames::echoed(parts.tail, alloc).view(), source: header.destination, destination: header.source, alloc)
+        discard mut self.send_ip(source: header.destination, destination: header.source, protocol: frames::ICMPV6_PROTOCOL, payload: reply.view(), queue: 0, now, alloc)
+    } else if message.kind == frames::UNREACHABLE_V6 or message.kind == frames::TOO_BIG or message.kind == frames::TIME_EXCEEDED_V6 {
+        let Ok(quoted) = attempt frames::quoted(parts.tail, from_v4: false) else {
+            return
+        }
+        var mtu: Option[u32] = None
+        if message.kind == frames::TOO_BIG {
+            mtu = Some(message.rest)
+        }
+        mut self.icmp_error(quoted, mtu, now, alloc)
+    }
+} Stack.icmpv6_in
+
+/// Takes a router advertisement: its source as a default router for its lifetime, its autonomous /64 prefixes as SLAAC addresses with RFC 4862 §5.5.3's lifetimes, its MTU and its RDNSS servers.
+fn Stack.router_advertised(mut self, index: usize, header: frames::IpHeader, body: Untrusted[Slice[u8]], now: u64, random: sys::Random, alloc: mem::Alloc) {
+    let Ok(advertised) = attempt frames::advertisement(body, alloc) else {
+        return
+    }
+    let any = frames::Prefix(address: frames::Address.Ipv6(Array[u8, 16].filled(0)), length: 0)
+    mut self.interfaces[index].routes.retain(fn(route: Learned) => not (route.origin == Origin.Slaac and route.destination == any and route.gateway == header.source))
+    if advertised.lifetime_s > 0 {
+        mut self.interfaces[index].routes.push(Learned(destination: any, gateway: header.source, origin: Origin.Slaac, until: Some(now + u64.widen(advertised.lifetime_s) * 1_000)))
+    }
+    match advertised.mac {
+        Some(mac) => mut self.learn_neighbour(index, address: header.source, mac, create: true, now, alloc)
+        None => {
+        }
+    }
+    match advertised.mtu {
+        Some(mtu) => {
+            if mtu >= 1_280 and mtu <= self.interfaces[index].device_mtu {
+                self.interfaces[index].mtu = mtu
+            }
+        }
+        None => {
+        }
+    }
+    if self.interfaces[index].settings.ipv6 == Mode.Learned {
+        for information in advertised.prefixes {
+            mut self.take_prefix(index, information, now, alloc)
+        }
+    }
+    let until: Option[u64] = match advertised.servers_s == INFINITE {
+        true => None
+        false => Some(now + u64.widen(advertised.servers_s) * 1_000)
+    }
+    for server in advertised.servers {
+        mut self.interfaces[index].servers.retain(fn(held: Server) => held.address != server)
+        if advertised.servers_s > 0 {
+            mut self.interfaces.at_mut(index).servers.push(Server(address: server, until: until))
+        }
+    }
+    self.interfaces[index].slaac.solicit_due = None
+} Stack.router_advertised
+
+/// Takes a prefix information option: an autonomous /64 prefix gives a SLAAC address with a stable identifier, its lifetimes renewed by later advertisements.
+fn Stack.take_prefix(mut self, index: usize, information: frames::PrefixInfo, now: u64, alloc: mem::Alloc) {
+    if not information.autonomous or information.prefix.length != 64 or information.prefix.address.is_link_local() or information.preferred_s > information.valid_s {
+        return
+    }
+    let network = information.prefix.network()
+    let preferred = lifetime_end(seconds: information.preferred_s, now)
+    let found = self.interfaces[index].addresses.position(fn(assigned: Assigned) => assigned.origin == Origin.Slaac and assigned.prefix.network() == network and assigned.state != AddressState.Failed)
+    match found {
+        Some(at) => {
+            let held = self.interfaces[index].addresses[at]
+            let remaining = match held.valid_until {
+                Some(until) => until.saturating_sub(now) / 1_000
+                None => u64.widen(INFINITE)
+            }
+            var valid = lifetime_end(seconds: information.valid_s, now)
+            if u64.widen(information.valid_s) <= remaining and u64.widen(information.valid_s) < u64.widen(TWO_HOURS_S) {
+                valid = match remaining > u64.widen(TWO_HOURS_S) {
+                    true => Some(now + u64.widen(TWO_HOURS_S) * 1_000)
+                    false => held.valid_until
+                }
+            }
+            self.interfaces[index].addresses[at].valid_until = valid
+            self.interfaces[index].addresses[at].preferred_until = preferred
+            if held.state == AddressState.Deprecated and information.preferred_s > 0 {
+                self.interfaces[index].addresses[at].state = AddressState.Preferred
+            }
+        }
+        None => {
+            if information.valid_s == 0 {
+                return
+            }
+            let name = text::String.of(self.interfaces[index].name.as_str(), alloc)
+            let address = self.stable_address(prefix: network, name: name.as_str(), counter: 0, alloc)
+            mut self.assign(index, prefix: frames::Prefix(address: address, length: 64), origin: Origin.Slaac, gateway: None, now, alloc)
+            let Some(at) = self.interfaces[index].addresses.position(fn(assigned: Assigned) => assigned.prefix.address == address) else {
+                return
+            }
+            self.interfaces[index].addresses[at].valid_until = lifetime_end(seconds: information.valid_s, now)
+            self.interfaces[index].addresses[at].preferred_until = preferred
+        }
+    }
+} Stack.take_prefix
+
+/// When a lifetime of `seconds` from `now` ends, `None` for infinity.
+fn lifetime_end(seconds: u32, now: u64) -> Option[u64] {
+    if seconds == INFINITE {
+        return None
+    }
+    return Some(now + u64.widen(seconds) * 1_000)
+} lifetime_end
+
+/// Takes a neighbour solicitation: one for a tentative address of the interface from `::` is a duplicate, one for a usable address is answered with its link-layer address, learning the sender's.
+fn Stack.neighbour_solicited(mut self, index: usize, header: frames::IpHeader, body: Untrusted[Slice[u8]], now: u64, random: sys::Random, alloc: mem::Alloc) {
+    let Ok(solicited) = attempt frames::neighbour(body, kind: frames::NEIGHBOUR_SOLICITATION) else {
+        return
+    }
+    let Some(at) = self.interfaces[index].addresses.position(fn(assigned: Assigned) => assigned.prefix.address == solicited.target) else {
+        return
+    }
+    let assigned = self.interfaces[index].addresses[at]
+    if assigned.state == AddressState.Tentative {
+        if header.source.is_unspecified() {
+            mut self.conflict(index, at, other: frames::Mac(bytes: Array[u8, 6].filled(0)), now, random, alloc)
+        }
+        return
+    }
+    if assigned.state == AddressState.Failed {
+        return
+    }
+    var destination = header.source
+    if header.source.is_unspecified() {
+        var all_nodes = Array[u8, 16].filled(0)
+        all_nodes[0] = 0xFF
+        all_nodes[1] = 0x02
+        all_nodes[15] = 0x01
+        destination = frames::Address.Ipv6(all_nodes)
+    } else {
+        match solicited.mac {
+            Some(mac) => mut self.learn_neighbour(index, address: header.source, mac, create: true, now, alloc)
+            None => {
+            }
+        }
+    }
+    let body_out = frames::advertisement_body(target: solicited.target, mac: self.interfaces[index].mac, alloc)
+    let message = frames::icmp_message(kind: frames::NEIGHBOUR_ADVERTISEMENT, code: 0, rest: frames::advertisement_rest(solicited: not header.source.is_unspecified()), body: body_out.view(), source: solicited.target, destination, alloc)
+    mut self.send_link(index, source: solicited.target, destination, protocol: frames::ICMPV6_PROTOCOL, hop_limit: frames::NEIGHBOUR_HOP_LIMIT, router_alert: false, payload: message.view(), alloc)
+} Stack.neighbour_solicited
+
+/// Takes a neighbour advertisement: for an address of the interface it is a conflict, else it resolves the neighbour it names.
+fn Stack.neighbour_advertised(mut self, index: usize, body: Untrusted[Slice[u8]], now: u64, random: sys::Random, alloc: mem::Alloc) {
+    let Ok(advertised) = attempt frames::neighbour(body, kind: frames::NEIGHBOUR_ADVERTISEMENT) else {
+        return
+    }
+    match self.interfaces[index].addresses.position(fn(assigned: Assigned) => assigned.prefix.address == advertised.target) {
+        Some(at) => {
+            let other = advertised.mac.value_or(frames::Mac(bytes: Array[u8, 6].filled(0)))
+            if other != self.interfaces[index].mac {
+                mut self.conflict(index, at, other, now, random, alloc)
+            }
+            return
+        }
+        None => {
+        }
+    }
+    let Some(mac) = advertised.mac else {
+        return
+    }
+    mut self.learn_neighbour(index, address: advertised.target, mac, create: false, now, alloc)
+} Stack.neighbour_advertised

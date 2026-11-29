@@ -1,0 +1,292 @@
+//! The segments a connection sends: its SYN or SYN-ACK, the holes recovery retransmits, new data within the congestion and peer windows, its FIN, window probes and acknowledgements, and the timers whose ends resend them.
+
+/// The SACK blocks a segment carries beside a timestamp.
+const BLOCKS_SENT: usize = 3
+
+/// The segments the connection sends at the monotonic time `now`.
+pub fn Connection.output(mut self, now: u64, alloc: mem::Alloc) -> mem::List[Outgoing] {
+    var out = mem::List[Outgoing].empty(alloc)
+    match self.state {
+        State.Closed or State.TimeWait => {
+            if self.ack_now and self.state == State.TimeWait {
+                mut out.push(self.acknowledgement(now, alloc))
+                self.ack_now = false
+            }
+            return out
+        }
+        State.SynSent or State.SynReceived => {
+            if not self.syn_out {
+                mut out.push(self.opening(now, alloc))
+                self.syn_out = true
+                self.next = self.initial_send.wrapping_add(1)
+                self.sent_max = self.next
+                self.timing = Some(Timing(seq: self.next, sent_ms: now))
+                self.retransmit_at = Some(now + self.rto_ms)
+            }
+            return out
+        }
+        else => {
+        }
+    }
+    mut self.retransmit_holes(mut out, now, alloc)
+    mut self.send_data(mut out, now, alloc)
+    mut self.send_fin(mut out, now, alloc)
+    if (self.ack_now or due(self.ack_due, now)) and out.len() == 0 {
+        mut out.push(self.acknowledgement(now, alloc))
+    }
+    if out.len() > 0 {
+        self.ack_now = false
+        self.ack_due = None
+        self.unacked_segments = 0
+    }
+    return out
+} Connection.output
+
+fn due(deadline: Option[u64], now: u64) -> bool {
+    return match deadline {
+        Some(at) => at <= now
+        None => false
+    }
+} due
+
+/// The SYN of an active open, or the SYN-ACK of a passive one: the MSS, the window scale, SACK permission and the timestamp offered or agreed.
+fn Connection.opening(self, now: u64, alloc: mem::Alloc) -> Outgoing {
+    var options = frames::Options.none()
+    options.mss = Some(u16.truncate(self.mss.min(0xFFFF)))
+    var flags = frames::SYN
+    var ack: u32 = 0
+    if self.state == State.SynSent {
+        options.scale = Some(self.receive_scale)
+        options.sack_permitted = true
+        options.timestamp = Some(frames::Stamps(value: u32.truncate(now), echo: 0))
+    } else {
+        flags = flags | frames::ACK
+        ack = self.received
+        if self.receive_scale > 0 {
+            options.scale = Some(self.receive_scale)
+        }
+        options.sack_permitted = self.sack
+        if self.stamps {
+            options.timestamp = Some(frames::Stamps(value: u32.truncate(now), echo: self.recent_stamp))
+        }
+    }
+    return Outgoing(seq: self.initial_send, ack: ack, flags: flags, window: self.window_field(syn: true), options: options, data: mem::Bytes.empty(alloc))
+} Connection.opening
+
+/// The options of a segment after the handshake: the timestamp, and the SACK blocks of the data held ahead, most recent first.
+fn Connection.options(self, now: u64) -> frames::Options {
+    var options = frames::Options.none()
+    if self.stamps {
+        options.timestamp = Some(frames::Stamps(value: u32.truncate(now), echo: self.recent_stamp))
+    }
+    if not self.sack {
+        return options
+    }
+    var index = self.ahead.len()
+    while index > 0 and usize.widen(options.block_count) < BLOCKS_SENT {
+        index -= 1
+        let held = self.ahead[index]
+        mut options.add_block(frames::Block(left: held.seq, right: held.seq.wrapping_add(u32.truncate(held.data.byte_len()))))
+    }
+    return options
+} Connection.options
+
+/// A segment of `flags` from `seq` carrying `data`, acknowledging what arrived.
+fn Connection.segment_of(self, seq: u32, flags: u8, take data: mem::Bytes, now: u64) -> Outgoing {
+    return Outgoing(seq: seq, ack: self.received, flags: flags | frames::ACK, window: self.window_field(syn: false), options: self.options(now), data: take data)
+} Connection.segment_of
+
+/// An acknowledgement without data.
+fn Connection.acknowledgement(self, now: u64, alloc: mem::Alloc) -> Outgoing {
+    return self.segment_of(seq: self.next, flags: 0, data: mem::Bytes.empty(alloc), now)
+} Connection.acknowledgement
+
+/// The bytes in flight: those sent and not acknowledged, less those SACKed.
+fn Connection.flight(self) -> u32 {
+    return self.next.wrapping_sub(self.una).saturating_sub(self.sacked_bytes())
+} Connection.flight
+
+/// The bytes the windows let the connection send now.
+fn Connection.allowance(self) -> u32 {
+    let window = self.congestion.window.min(self.peer_window)
+    return window.saturating_sub(self.flight())
+} Connection.allowance
+
+/// While recovery runs, retransmits the holes below the highest SACKed byte from `hole_from`, within the congestion window.
+fn Connection.retransmit_holes(mut self, mut out: mem::List[Outgoing], now: u64, alloc: mem::Alloc) {
+    if self.recovery.is_none() {
+        return
+    }
+    let Some(highest) = self.highest_sacked() else {
+        if self.hole_from == self.una and self.next != self.una {
+            mut self.resend_at(mut out, seq: self.una, end: self.next, now, alloc)
+        }
+        return
+    }
+    while before(self.hole_from, than: highest) and self.allowance() > 0 {
+        let start = self.hole_from
+        var end = highest
+        for block in self.sacked {
+            if at_or_after(start, than: block.left) and before(start, than: block.right) {
+                self.hole_from = block.right
+                end = start
+                break
+            }
+            if before(start, than: block.left) {
+                end = block.left
+                break
+            }
+        }
+        if end == start {
+            continue
+        }
+        mut self.resend_at(mut out, seq: start, end, now, alloc)
+    }
+} Connection.retransmit_holes
+
+/// Resends one segment of the bytes from `seq` before `end`.
+fn Connection.resend_at(mut self, mut out: mem::List[Outgoing], seq: u32, end: u32, now: u64, alloc: mem::Alloc) {
+    let size = end.wrapping_sub(seq).min(self.mss)
+    let data = self.sending.copy(start: seq.wrapping_sub(self.una), count: size, alloc)
+    if data.len() == 0 {
+        self.hole_from = end
+        return
+    }
+    self.hole_from = seq.wrapping_add(u32.truncate(data.len()))
+    mut out.push(self.segment_of(seq, flags: 0, take data, now))
+    if self.retransmit_at.is_none() {
+        self.retransmit_at = Some(now + self.rto_ms)
+    }
+} Connection.resend_at
+
+/// The byte after the highest SACKed one, `None` when the scoreboard is empty.
+fn Connection.highest_sacked(self) -> Option[u32] {
+    if self.sacked.len() == 0 {
+        return None
+    }
+    return Some(self.sacked[self.sacked.len() - 1].right)
+} Connection.highest_sacked
+
+/// Sends the data not yet sent, segments of at most the MSS, within the windows; with a zero peer window and nothing in flight, arms the persist timer, and when it ended, sends one byte as a probe.
+fn Connection.send_data(mut self, mut out: mem::List[Outgoing], now: u64, alloc: mem::Alloc) {
+    loop {
+        let offset = self.next.wrapping_sub(self.una)
+        if offset >= self.sending.length {
+            return
+        }
+        let available = self.sending.length - offset
+        var allowed = self.allowance()
+        if allowed == 0 {
+            if self.peer_window == 0 and self.flight() == 0 {
+                if self.persist_at.is_none() {
+                    self.persist_at = Some(now + self.rto_ms)
+                    return
+                }
+                if not due(self.persist_at, now) {
+                    return
+                }
+                self.persist_at = Some(now + self.rto_ms.min(MAX_RTO_MS))
+                allowed = 1
+            } else {
+                return
+            }
+        }
+        let size = available.min(self.mss).min(allowed)
+        let data = self.sending.copy(start: offset, count: size, alloc)
+        var flags: u8 = 0
+        if size == available {
+            flags = frames::PSH
+        }
+        mut out.push(self.segment_of(seq: self.next, flags, take data, now))
+        self.next = self.next.wrapping_add(size)
+        if before(self.sent_max, than: self.next) {
+            self.sent_max = self.next
+        }
+        if self.timing.is_none() and self.recovery.is_none() and not self.stamps {
+            self.timing = Some(Timing(seq: self.next, sent_ms: now))
+        }
+        if self.retransmit_at.is_none() {
+            self.retransmit_at = Some(now + self.rto_ms)
+        }
+        if self.retransmitting_since.is_none() {
+            self.retransmitting_since = Some(now)
+        }
+        if allowed == 1 and self.peer_window == 0 {
+            return
+        }
+    }
+} Connection.send_data
+
+/// Sends the FIN once every byte before it went out: `FIN-WAIT-1` from `ESTABLISHED`, `LAST-ACK` from `CLOSE-WAIT`.
+fn Connection.send_fin(mut self, mut out: mem::List[Outgoing], now: u64, alloc: mem::Alloc) {
+    if not self.fin_queued or self.fin_sent or self.fin_acked() or self.next.wrapping_sub(self.una) != self.sending.length {
+        return
+    }
+    mut out.push(self.segment_of(seq: self.next, flags: frames::FIN, data: mem::Bytes.empty(alloc), now))
+    self.fin_at = Some(self.next)
+    self.next = self.next.wrapping_add(1)
+    if before(self.sent_max, than: self.next) {
+        self.sent_max = self.next
+    }
+    self.fin_sent = true
+    match self.state {
+        State.Established => {
+            self.state = State.FinWait1
+        }
+        State.CloseWait => {
+            self.state = State.LastAck
+        }
+        else => {
+        }
+    }
+    if self.retransmit_at.is_none() {
+        self.retransmit_at = Some(now + self.rto_ms)
+    }
+    if self.retransmitting_since.is_none() {
+        self.retransmitting_since = Some(now)
+    }
+} Connection.send_fin
+
+/// Runs the timers ended by the monotonic time `now`: an open past its deadline times out, `TIME-WAIT` ends, a delayed acknowledgement falls due, and a retransmission timeout resends the SYN or goes back to the first unacknowledged byte with one segment of window, the timeout doubled, giving up after `GIVE_UP_MS` without progress.
+pub fn Connection.expire(mut self, now: u64) {
+    if due(self.connect_by, now) and (self.state == State.SynSent or self.state == State.SynReceived) {
+        mut self.end(Ending.TimedOut)
+        return
+    }
+    if due(self.time_wait_until, now) {
+        mut self.end(Ending.Closed)
+        return
+    }
+    if due(self.ack_due, now) {
+        self.ack_now = true
+        self.ack_due = None
+    }
+    if not due(self.retransmit_at, now) {
+        return
+    }
+    self.retransmit_at = None
+    self.rto_ms = (self.rto_ms * 2).min(MAX_RTO_MS)
+    self.timing = None
+    if self.state == State.SynSent or self.state == State.SynReceived {
+        self.syn_out = false
+        return
+    }
+    match self.retransmitting_since {
+        Some(since) => {
+            if now.saturating_sub(since) >= GIVE_UP_MS {
+                mut self.end(Ending.TimedOut)
+                return
+            }
+        }
+        None => {
+            self.retransmitting_since = Some(now)
+        }
+    }
+    mut self.congestion.timed_out()
+    self.recovery = None
+    self.dup_acks = 0
+    mut self.sacked.truncate(0)
+    self.next = self.una
+    self.hole_from = self.una
+    self.fin_sent = false
+} Connection.expire

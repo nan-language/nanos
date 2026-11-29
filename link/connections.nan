@@ -6,7 +6,7 @@ const SERIAL_CONNECTION: u64 = 1
 /// The most connections open at once, each keeping the slot its writer's key names.
 const MOST_CONNECTIONS: u64 = 64
 
-/// A connection: its number, its transport, the slot in the runner's table of the instance that opened it, 0 on serial, the slot its writer's key names, the request being gathered from the lines sent on it, the blocks waiting for it and whether one is being written, and the challenge of its latest `hello`.
+/// A connection: its number, its transport, the slot in the runner's table of the instance that opened it, 0 on serial, the slot its writer's key names, the request being gathered from the lines sent on it, the blocks waiting for it and whether one is being written, the challenge of its latest `hello`, and on vsock and TCP its end in `net`.
 pub closed struct Connection derives Encode {
     pub number: u64
     pub transport: Transport
@@ -16,6 +16,7 @@ pub closed struct Connection derives Encode {
     pub output: mem::List[mem::Bytes]
     pub writing: bool
     pub challenge: Option[Challenge]
+    pub network: Option[NetworkEnd]
 } Connection
 
 /// The client of a port connection: the port its blocks go to.
@@ -31,7 +32,7 @@ pub fn Connection.of(
     slot: u64,
     alloc: mem::Alloc,
     ) -> Connection {
-    return Connection(number: number, transport: transport, opener: opener, slot: slot, gathered: Gathered.empty(alloc), output: mem::List.empty(alloc), writing: false, challenge: None)
+    return Connection(number: number, transport: transport, opener: opener, slot: slot, gathered: Gathered.empty(alloc), output: mem::List.empty(alloc), writing: false, challenge: None, network: None)
 } Connection.of
 
 /// Opens a port connection for the calling instance, the ready record its first block.
@@ -79,17 +80,22 @@ pub fn Linker.send(mut self, take line: text::String, mut env: Env, mut cx: sys:
 } Linker.send
 
 fn Linker.received(mut self, take received: Received, mut env: Env, mut cx: sys::Cx[LinkSession]) {
+    mut self.take_line(SERIAL_CONNECTION, take received, mut env, mut cx)
+} Linker.received
+
+/// Takes what a line received on the connection numbered `connection` gives.
+fn Linker.take_line(mut self, connection: u64, take received: Received, mut env: Env, mut cx: sys::Cx[LinkSession]) {
     let alloc = env.alloc
     match received {
-        Received.Request(text) => mut self.request(SERIAL_CONNECTION, text: text.as_str(), mut env, mut cx)
-        Received.Refused(code: code) => mut self.answer(SERIAL_CONNECTION, session: 0, block: failed_block(id: "-", verb: "-", operand: "", failure: Failure.of(code.as_str(), subject: "-", alloc), alloc), mut env, mut cx)
-        Received.Data(bytes) => mut self.upload(connection: SERIAL_CONNECTION, take bytes, mut env)
+        Received.Request(text) => mut self.request(connection, text: text.as_str(), mut env, mut cx)
+        Received.Refused(code: code) => mut self.answer(connection, session: 0, block: failed_block(id: "-", verb: "-", operand: "", failure: Failure.of(code.as_str(), subject: "-", alloc), alloc), mut env, mut cx)
+        Received.Data(bytes) => mut self.upload(connection, take bytes, mut env)
         Received.Console(text) => {
             mut self.lines.push(take text)
             mut self.hand(mut env, mut cx)
         }
     }
-} Linker.received
+} Linker.take_line
 
 /// Hands `console` the console line `line`, without its leading `console `.
 fn hand_over(attendant: os::Port[console::Console], line: Str, alloc: mem::Alloc) fails task::Cancelled uses wait {
@@ -143,7 +149,7 @@ fn Linker.written(
     mut self.write(connection, mut env, mut cx)
 } Linker.written
 
-/// Has a keyed task write the next block waiting for the connection numbered `number`, once the ready record went out and no write is under way: to the console UART on serial, as a `LinkClient.block` to its client on the port transport.
+/// Has a keyed task write the next block waiting for the connection numbered `number`, once the ready record went out and no write is under way: to the console UART on serial, to its flow on vsock and TCP, as a `LinkClient.block` to its client on the port transport.
 fn Linker.write(mut self, number: u64, mut env: Env, mut cx: sys::Cx[LinkSession]) {
     let Some(at) = self.connections.position(fn(each: Connection) => each.number == number) else {
         return
@@ -161,6 +167,10 @@ fn Linker.write(mut self, number: u64, mut env: Env, mut cx: sys::Cx[LinkSession
             try await write_serial(console, take data, alloc)
             discard attempt await out.written(connection: number, lost: false)
         })
+        return
+    }
+    if self.connections[at].network.is_some() {
+        mut self.write_network(at, mut env, mut cx)
         return
     }
     let Some(client) = env.clients.position(fn(each: Client) => each.connection == number) else {
@@ -189,13 +199,37 @@ fn post_block(port: os::Port[LinkClient], take data: mem::Bytes, alloc: mem::All
     }
 } post_block
 
-/// Loses the port connection numbered `number`: its client goes and its sessions detach.
+/// Loses the connection numbered `number`: its client goes, its flow closes, and its sessions detach.
 fn Linker.lose(mut self, number: u64, mut env: Env, mut cx: sys::Cx[LinkSession]) {
+    mut self.drop_connection(number, reset: false, mut env, mut cx)
+} Linker.lose
+
+/// Loses the connection numbered `number` as `lose` does, its flow reset when `reset` holds.
+fn Linker.drop_connection(mut self, number: u64, reset: bool, mut env: Env, mut cx: sys::Cx[LinkSession]) {
     let Some(at) = self.connections.position(fn(each: Connection) => each.number == number) else {
         return
     }
     let lost = mut self.connections.remove(at)
     mut cx.cancel(key: WRITING + lost.slot)
+    match lost.network {
+        Some(end) => {
+            mut cx.cancel(key: NETWORK_READING + lost.slot)
+            mut env.forget_sealing(number)
+            match env.listen {
+                Some(listen) => {
+                    let conn = listen.conn(end.flow)
+                    let alloc = env.alloc
+                    mut cx.spawn(key: FLOW_CLOSING + end.flow, run: fn(out: sys::Outbox[LinkSession]) fails task::Cancelled uses wait limits stack 16_384 {
+                        try await end_flow(conn, reset, alloc)
+                    })
+                }
+                None => {
+                }
+            }
+        }
+        None => {
+        }
+    }
     match env.clients.position(fn(each: Client) => each.connection == number) {
         Some(client) => {
             discard mut env.clients.remove(client)
@@ -208,7 +242,7 @@ fn Linker.lose(mut self, number: u64, mut env: Env, mut cx: sys::Cx[LinkSession]
             mut self.detach(index, mut env, mut cx)
         }
     }
-} Linker.lose
+} Linker.drop_connection
 
 /// The lowest writer slot no connection holds, the serial connection holding slot 0, `None` when `MOST_CONNECTIONS` are open.
 fn Linker.free_connection_slot(self) -> Option[u64] {

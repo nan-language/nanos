@@ -1,0 +1,547 @@
+//! The `virtio-vsock` driver: a virtio socket device serving `Nic` on its one queue pair, each frame a virtio-vsock packet, header first, in a 4 KiB buffer, the receive, transmit and event queues sharing one MSI-X vector on CPU 0. A transport reset event takes the link down and up again.
+
+/// The virtio type of socket devices.
+const SOCKET_TYPE: u16 = 19
+
+/// The feature bit of stream sockets.
+const STREAMS: u32 = 1
+
+/// The queues: receive, transmit and event.
+const RECEIVING_QUEUE: u16 = 0
+
+const TRANSMITTING_QUEUE: u16 = 1
+
+const EVENTS_QUEUE: u16 = 2
+
+/// The bytes of a packet's header, and the most a packet holds.
+const PACKET_HEADER_BYTES: u32 = 44
+
+const PACKET_BYTES: u32 = 4_096
+
+/// The event of a transport reset.
+const TRANSPORT_RESET: u32 = 0
+
+/// The key of the keyed task relaying the device's interrupts.
+const SOCKET_RELAY: u64 = 1
+
+contribute devices::drivers virtio_vsock = devices::Registration(name: text::Fixed[20].of("virtio-vsock"), matches: devices::matches(devices::DeviceMatch.PciDevice(vendor: 0x1AF4, device: 0x1053), rest: devices::DeviceMatch.None), class: devices::Class.Nic, component: text::Fixed[48].of("drivers::virtio::Vsock"), priority: 0)
+
+/// What the driver serves: `Nic`'s operations and its device's interrupts.
+pub protocol VsockDevice {
+    pub fn info() -> devices::NicInfo fails devices::DeviceError limits irreversible(emit, actuate, erase, spend)
+    pub fn link(known: devices::LinkState) -> devices::LinkState fails devices::DeviceError limits irreversible(emit, actuate, erase, spend)
+    pub fn send(queue: u16, frames: mem::List[mem::Bytes]) fails devices::DeviceError limits irreversible(emit, actuate, erase, spend)
+    pub fn receive(queue: u16, max: u32) -> mem::List[Untrusted[mem::Bytes]] fails devices::DeviceError limits irreversible(emit, actuate, erase, spend)
+    pub fn filter(multicast: mem::List[mem::Bytes], promiscuous: bool) fails devices::DeviceError limits irreversible(emit, actuate, erase, spend)
+    fn signalled() limits irreversible(emit, actuate, erase, spend)
+} VsockDevice
+
+/// The device-specific configuration: the guest's context id, in two halves.
+pub registers SocketConfig {
+    cid_low: u32 at 0x00 read
+    cid_high: u32 at 0x04 read
+} SocketConfig
+
+/// A buffer holding one packet, read and written a word at a time.
+pub layout Packet: bytes 4_096 le {
+    words: Array[u64, 512] at 0
+} Packet
+
+/// A buffer the device writes one event to.
+pub layout SocketEvent: bytes 8 le {
+    id: u32 at 0
+    padding: u32 at 4
+} SocketEvent
+
+/// The driver's Env: its function, its common and device configurations, the rings and doorbells of its three queues, a buffer per entry of each, its interrupt and the signal it posts, its clock, its alarm, the meter its packets are charged through and its cell.
+pub open linear struct VsockEnv derives Send {
+    function: hw::PciFunction
+    common: hw::Mmio[Common]
+    config: hw::Mmio[SocketConfig]
+    rx_ring: Ring
+    tx_ring: Ring
+    event_ring: Ring
+    rx_notify: hw::Mmio[Notify]
+    tx_notify: hw::Mmio[Notify]
+    event_notify: hw::Mmio[Notify]
+    rx_queue: hw::DmaShared[Queue]
+    tx_queue: hw::DmaShared[Queue]
+    event_queue: hw::DmaShared[Queue]
+    received: dma::Buffers[Packet]
+    sent: dma::Buffers[Packet]
+    events: dma::Buffers[SocketEvent]
+    irq: hw::IrqShared[Interrupt]
+    signal: mem::Shared[hw::Signal[Unit]]
+    clock: sys::Clock
+    alarm: devices::Alarm
+    meter: os::Meter
+    alloc: mem::Alloc
+} VsockEnv
+
+/// The driver's state: the receives waiting, the available and used indices of the receive, transmit and event queues, the transmit buffers free, the sends waiting for some, the guest's context id, the link as last told, and the `link` requests waiting for it to change.
+pub closed struct Vsock derives Encode {
+    pub receiving: mem::List[Receiving]
+    pub rx_available: u16
+    pub rx_used: u16
+    pub tx_available: u16
+    pub tx_used: u16
+    pub event_available: u16
+    pub event_used: u16
+    pub free: mem::List[u16]
+    pub sending: mem::List[Sending]
+    pub cid: u64
+    pub current: devices::LinkState
+    pub watching: mem::List[Watching]
+} Vsock
+
+impl Vsock: sys::Component[VsockEnv, VsockDevice]
+
+impl Vsock: sys::Resume[VsockEnv, VsockDevice]
+
+/// The Env over the attached function `attached`: its structures mapped, stream sockets negotiated when offered, its three queues set up with a buffer per entry drawn from `alloc` in the function's DMA space, and their interrupt on MSI-X entry 0 of CPU 0 under the storm limit; `None` when the device does not allow it, the function then handed back.
+pub fn VsockEnv.of(
+    take attached: devices::Attached,
+    clock: sys::Clock,
+    take alarm: devices::Alarm,
+    meter: os::Meter,
+    alloc: mem::Alloc,
+    ) -> Option[VsockEnv] {
+    let devices::Attached(function: function, space: space, external: external) = attached
+    var held = function
+    let Some(found) = located(held, kind: SOCKET_TYPE) else {
+        release(take held, common: None, notify: None, queue: None)
+        return None
+    }
+    let Some(place) = found.device else {
+        release(take held, common: None, notify: None, queue: None)
+        return None
+    }
+    let Ok(common) = attempt hw::Mmio[Common].of_bar(mut held, index: found.common.bar, offset: u64.widen(found.common.offset)) else {
+        release(take held, common: None, notify: None, queue: None)
+        return None
+    }
+    var regs = common
+    let Ok(config) = attempt hw::Mmio[SocketConfig].of_bar(mut held, index: place.bar, offset: u64.widen(place.offset)) else {
+        release(take held, common: Some(take regs), notify: None, queue: None)
+        return None
+    }
+    if not negotiate(mut regs, features: offered(mut regs) & STREAMS) {
+        take config.unmap()
+        release(take held, common: Some(take regs), notify: None, queue: None)
+        return None
+    }
+    let signal = mem::Shared.of(hw::Signal[Unit].empty(), alloc)
+    var irq = match mut held.msix(entry: 0, cpu: 0, dev: Interrupt(signal: signal.share()), on_irq: Interrupt.on_irq) {
+        Ok(shared) => shared
+        Err(_) => {
+            take config.unmap()
+            release(take held, common: Some(take regs), notify: None, queue: None)
+            return None
+        }
+    }
+    mut irq.limit(per_second: devices::STORM_LIMIT)
+    return VsockEnv.built(take held, common: take regs, take config, take irq, take signal, found, space, external, clock, take alarm, meter, alloc)
+} VsockEnv.of
+
+/// The Env over `function` once its features are negotiated and its interrupt installed: its queues and buffers set up, then the device made ready; `None` when it lacks a queue or a doorbell, the function then handed back.
+fn VsockEnv.built(
+    take function: hw::PciFunction,
+    take common: hw::Mmio[Common],
+    take config: hw::Mmio[SocketConfig],
+    take irq: hw::IrqShared[Interrupt],
+    take signal: mem::Shared[hw::Signal[Unit]],
+    found: Places,
+    space: hw::IoSpace,
+    external: bool,
+    clock: sys::Clock,
+    take alarm: devices::Alarm,
+    meter: os::Meter,
+    alloc: mem::Alloc,
+    ) -> Option[VsockEnv] {
+    var held = function
+    var regs = common
+    let rings = rings_of(mut regs, found)
+    let Some(placed) = rings else {
+        discard take irq.uninstall()
+        take config.unmap()
+        release(take held, common: Some(take regs), notify: None, queue: None)
+        return None
+    }
+    let Some(rx_notify) = notify_of(mut held, found, ring: placed.rx) else {
+        discard take irq.uninstall()
+        take config.unmap()
+        release(take held, common: Some(take regs), notify: None, queue: None)
+        return None
+    }
+    let Some(tx_notify) = notify_of(mut held, found, ring: placed.tx) else {
+        take rx_notify.unmap()
+        discard take irq.uninstall()
+        take config.unmap()
+        release(take held, common: Some(take regs), notify: None, queue: None)
+        return None
+    }
+    let Some(event_notify) = notify_of(mut held, found, ring: placed.events) else {
+        take rx_notify.unmap()
+        take tx_notify.unmap()
+        discard take irq.uninstall()
+        take config.unmap()
+        release(take held, common: Some(take regs), notify: None, queue: None)
+        return None
+    }
+    let heap = mem::Heap.of(alloc)
+    let rx_queue = hw::DmaShared.of(heap.boxed(empty_queue()), space)
+    let tx_queue = hw::DmaShared.of(heap.boxed(empty_queue()), space)
+    let event_queue = hw::DmaShared.of(heap.boxed(empty_queue()), space)
+    enable(mut regs, index: RECEIVING_QUEUE, ring: placed.rx, queue: rx_queue, vector: 0)
+    enable(mut regs, index: TRANSMITTING_QUEUE, ring: placed.tx, queue: tx_queue, vector: 0)
+    enable(mut regs, index: EVENTS_QUEUE, ring: placed.events, queue: event_queue, vector: 0)
+    ready(mut regs)
+    return Some(VsockEnv(function: take held, common: take regs, config: take config, rx_ring: placed.rx, tx_ring: placed.tx, event_ring: placed.events, rx_notify: take rx_notify, tx_notify: take tx_notify, event_notify: take event_notify, rx_queue: take rx_queue, tx_queue: take tx_queue, event_queue: take event_queue, received: packets_of(placed.rx.size, space, external, heap, alloc), sent: packets_of(placed.tx.size, space, external, heap, alloc), events: events_of(placed.events.size, space, external, heap, alloc), irq: take irq, signal: take signal, clock: clock, alarm: take alarm, meter: meter, alloc: alloc))
+} VsockEnv.built
+
+/// The sizes and doorbell offsets of the device's three queues.
+struct Rings derives Copy {
+    rx: Ring
+    tx: Ring
+    events: Ring
+} Rings
+
+/// The device's three queues as `probe` finds them, `None` when it lacks one.
+fn rings_of(mut common: hw::Mmio[Common], found: Places) -> Option[Rings] {
+    let Some(rx) = probe(mut common, index: RECEIVING_QUEUE, multiplier: found.notify.multiplier) else {
+        return None
+    }
+    let Some(tx) = probe(mut common, index: TRANSMITTING_QUEUE, multiplier: found.notify.multiplier) else {
+        return None
+    }
+    let Some(events) = probe(mut common, index: EVENTS_QUEUE, multiplier: found.notify.multiplier) else {
+        return None
+    }
+    return Some(Rings(rx: rx, tx: tx, events: events))
+} rings_of
+
+/// The doorbell of the queue `ring` sets up, `None` when its window does not map.
+fn notify_of(mut function: hw::PciFunction, found: Places, ring: Ring) -> Option[hw::Mmio[Notify]] {
+    return match attempt hw::Mmio[Notify].of_bar(mut function, index: found.notify.bar, offset: u64.widen(found.notify.offset) + ring.notify_offset) {
+        Ok(window) => Some(take window)
+        Err(_) => None
+    }
+} notify_of
+
+/// `count` packet buffers in `space`, mapped while the device holds them.
+fn packets_of(count: u16, space: hw::IoSpace, external: bool, heap: mem::Heap, alloc: mem::Alloc) -> dma::Buffers[Packet] {
+    var packets = mem::List[mem::Box[Packet]].empty(alloc)
+    for _ in 0..<count {
+        mut packets.push(heap.boxed(Packet.from_bits(Array[u8, 4_096].filled(0))))
+    }
+    var buffers = dma::Buffers.of(take packets, space, external, alloc)
+    mut buffers.submit()
+    return buffers
+} packets_of
+
+/// `count` event buffers in `space`, mapped while the device holds them.
+fn events_of(count: u16, space: hw::IoSpace, external: bool, heap: mem::Heap, alloc: mem::Alloc) -> dma::Buffers[SocketEvent] {
+    var events = mem::List[mem::Box[SocketEvent]].empty(alloc)
+    for _ in 0..<count {
+        mut events.push(heap.boxed(SocketEvent.from_bits(Array[u8, 8].filled(0))))
+    }
+    var buffers = dma::Buffers.of(take events, space, external, alloc)
+    mut buffers.submit()
+    return buffers
+} events_of
+
+/// Resets the device, then releases the interrupt, the windows, the rings and the buffers, and hands the function back.
+pub fn VsockEnv.abandon(take self) {
+    let VsockEnv(function: function, common: common, config: config, rx_ring: _, tx_ring: _, event_ring: _, rx_notify: rx_notify, tx_notify: tx_notify, event_notify: event_notify, rx_queue: rx_queue, tx_queue: tx_queue, event_queue: event_queue, received: received, sent: sent, events: events, irq: irq, signal: _, clock: _, alarm: _, meter: _, alloc: _) = self
+    var regs = common
+    reset(mut regs)
+    discard take irq.uninstall()
+    take rx_notify.unmap()
+    take tx_notify.unmap()
+    take event_notify.unmap()
+    discard take rx_queue.into_box()
+    discard take tx_queue.into_box()
+    discard take event_queue.into_box()
+    take received.release()
+    take sent.release()
+    take events.release()
+    take config.unmap()
+    release(take function, common: Some(take regs), notify: None, queue: None)
+} VsockEnv.abandon
+
+/// The guest's context id the device's configuration holds.
+fn VsockEnv.cid(mut self) -> u64 {
+    let low = mut self.config.read(SocketConfig.cid_low)
+    let high = mut self.config.read(SocketConfig.cid_high)
+    return (u64.widen(high) << 32) | u64.widen(low)
+} VsockEnv.cid
+
+pub fn Vsock.start(mut env: VsockEnv) -> Vsock {
+    var free = mem::List[u16].empty(env.alloc)
+    for slot in 0..<env.tx_ring.size {
+        mut free.push(slot)
+    }
+    mute(mut env.tx_queue)
+    var rx_available: u16 = 0
+    for slot in 0..<env.rx_ring.size {
+        mut env.rx_queue.write_release_at(Queue.descriptors, index: usize.widen(slot), value: Descriptor(addr: env.received.at(usize.widen(slot)).bus_addr().value, len: PACKET_BYTES, flags: WRITE, next: 0))
+        rx_available = offer(mut env.rx_queue, head: slot, index: rx_available, size: env.rx_ring.size)
+    }
+    mut env.rx_notify.write(Notify.queue, value: RECEIVING_QUEUE)
+    var event_available: u16 = 0
+    for slot in 0..<env.event_ring.size {
+        mut env.event_queue.write_release_at(Queue.descriptors, index: usize.widen(slot), value: Descriptor(addr: env.events.at(usize.widen(slot)).bus_addr().value, len: 4, flags: WRITE, next: 0))
+        event_available = offer(mut env.event_queue, head: slot, index: event_available, size: env.event_ring.size)
+    }
+    mut env.event_notify.write(Notify.queue, value: EVENTS_QUEUE)
+    return Vsock(receiving: mem::List.empty(env.alloc), rx_available: rx_available, rx_used: 0, tx_available: 0, tx_used: 0, event_available: event_available, event_used: 0, free: take free, sending: mem::List.empty(env.alloc), cid: mut env.cid(), current: devices::LinkState(up: true, full_duplex: true), watching: mem::List.empty(env.alloc))
+} Vsock.start
+
+/// Once started, turns each interrupt into a message.
+pub fn Vsock.resume(mut self, reason: sys::ResumeReason, mut env: VsockEnv, mut cx: sys::Cx[VsockDevice]) {
+    let signal = env.signal.share()
+    let clock = env.clock
+    mut cx.spawn(key: SOCKET_RELAY, run: fn[take signal](out: sys::Outbox[VsockDevice]) fails task::Cancelled uses wait limits stack 8_192 {
+        try await devices::relay(signal, clock, post: fn() -> bool fails task::Cancelled uses wait {
+            return (attempt await out.signalled()).is_ok()
+        })
+    })
+} Vsock.resume
+
+pub fn Vsock.info(mut self, mut env: VsockEnv, mut cx: sys::Cx[VsockDevice]) -> devices::NicInfo {
+    var address = mem::Bytes.empty(env.alloc)
+    for at in 0..<8u32 {
+        mut address.push(u8.truncate(self.cid >> (at * 8)))
+    }
+    return devices::NicInfo(medium: devices::Medium.Vsock, address: take address, mtu_bytes: PACKET_BYTES - PACKET_HEADER_BYTES, queues: 1, rx_checksum: false, tx_checksum: false, tso: false)
+} Vsock.info
+
+/// The link at once when it differs from `known`, else once a transport reset changes it.
+pub fn Vsock.link(mut self, take known: devices::LinkState, mut env: VsockEnv, mut cx: sys::Cx[VsockDevice]) -> devices::LinkState fails devices::DeviceError {
+    if self.current != known {
+        return self.current
+    }
+    let Some(request) = mut cx.postpone() else {
+        fail devices::DeviceError.Io
+    }
+    mut self.watching.push(Watching(request: request, known: known))
+    return self.current
+} Vsock.link
+
+/// Hands the packets `frames` to the transmit queue, waiting for transmit buffers when too few are free.
+pub fn Vsock.send(
+    mut self,
+    take queue: u16,
+    take frames: mem::List[mem::Bytes],
+    mut env: VsockEnv,
+    mut cx: sys::Cx[VsockDevice],
+    ) fails devices::DeviceError {
+    if queue != 0 or frames.len() == 0 or frames.len() > usize.widen(env.tx_ring.size) {
+        fail devices::DeviceError.OutOfRange
+    }
+    for frame in frames {
+        if frame.len() < usize.widen(PACKET_HEADER_BYTES) or frame.len() > usize.widen(PACKET_BYTES) {
+            fail devices::DeviceError.TooLarge
+        }
+    }
+    let account = os::Header.current().account
+    mut self.reclaim(mut env)
+    if self.sending.len() == 0 and self.free.len() >= frames.len() {
+        mut self.transmit(account, take frames, mut env)
+        return
+    }
+    let Some(request) = mut cx.postpone() else {
+        fail devices::DeviceError.Io
+    }
+    mut self.sending.push(Sending(request: request, account: account, frames: take frames))
+    discard unmute(mut env.tx_queue, seen: self.tx_used, event_idx: false)
+} Vsock.send
+
+/// From 1 to `max` packets received, at once when some wait, else once some arrive.
+pub fn Vsock.receive(
+    mut self,
+    take queue: u16,
+    take max: u32,
+    mut env: VsockEnv,
+    mut cx: sys::Cx[VsockDevice],
+    ) -> mem::List[Untrusted[mem::Bytes]] fails devices::DeviceError {
+    if queue != 0 or max == 0 {
+        fail devices::DeviceError.OutOfRange
+    }
+    let account = os::Header.current().account
+    if self.receiving.len() == 0 {
+        let taken = mut self.take_packets(max, account, mut env)
+        if taken.len() > 0 {
+            return taken
+        }
+    }
+    let Some(request) = mut cx.postpone() else {
+        fail devices::DeviceError.Io
+    }
+    mut self.receiving.push(Receiving(request: request, account: account, max: max))
+    if unmute(mut env.rx_queue, seen: self.rx_used, event_idx: false) {
+        mut cx.send(VsockDevice.signalled())
+    }
+    return mem::List.empty(env.alloc)
+} Vsock.receive
+
+/// A socket device has no multicast groups to filter.
+pub fn Vsock.filter(
+    mut self,
+    take multicast: mem::List[mem::Bytes],
+    take promiscuous: bool,
+    mut env: VsockEnv,
+    mut cx: sys::Cx[VsockDevice],
+    ) fails devices::DeviceError {
+    fail devices::DeviceError.Unsupported
+} Vsock.filter
+
+/// Polls the queues after an interrupt: answers the receives waiting while packets arrived and the sends waiting while transmit buffers freed, takes the transport resets the event queue holds, and mutes the receive queue until a receive waits; raises the alarm instead when the interrupt storms.
+fn Vsock.signalled(mut self, mut env: VsockEnv, mut cx: sys::Cx[VsockDevice]) {
+    if env.irq.storming() {
+        env.alarm.raise(mut cx, key: SOCKET_RELAY, vector: 0)
+        return
+    }
+    mute(mut env.rx_queue)
+    while self.receiving.len() > 0 {
+        let waiting = self.receiving[0]
+        let taken = mut self.take_packets(max: waiting.max, account: waiting.account, mut env)
+        if taken.len() == 0 {
+            break
+        }
+        discard mut self.receiving.remove(0)
+        let answered: Result[mem::List[Untrusted[mem::Bytes]], devices::DeviceError] = Ok(take taken)
+        reply_with(waiting.request, result: take answered, alloc: env.alloc, mut cx)
+    }
+    if self.receiving.len() > 0 and unmute(mut env.rx_queue, seen: self.rx_used, event_idx: false) {
+        mut cx.send(VsockDevice.signalled())
+    }
+    mut self.reclaim(mut env)
+    while self.sending.len() > 0 and self.free.len() >= self.sending[0].frames.len() {
+        let Sending(request: request, account: account, frames: frames) = mut self.sending.remove(0)
+        mut self.transmit(account, take frames, mut env)
+        let answered: Result[Unit, devices::DeviceError] = Ok(Unit)
+        reply_with(request, result: answered, alloc: env.alloc, mut cx)
+    }
+    if self.sending.len() == 0 {
+        mute(mut env.tx_queue)
+    }
+    mut self.take_events(mut env, mut cx)
+} Vsock.signalled
+
+/// Takes the events the device wrote, each buffer handed back once read: a transport reset rereads the guest's context id and answers the `link` requests waiting with the link down, the link being up again at once.
+fn Vsock.take_events(mut self, mut env: VsockEnv, mut cx: sys::Cx[VsockDevice]) {
+    var taken = false
+    loop {
+        let Some(entry) = next_used(mut env.event_queue, seen: self.event_used, size: env.event_ring.size) else {
+            break
+        }
+        self.event_used = self.event_used.wrapping_add(1)
+        let slot = u16.truncate(entry.id) % env.event_ring.size
+        let id = mut env.events.at_mut(usize.widen(slot)).read_acquire(SocketEvent.id)
+        self.event_available = offer(mut env.event_queue, head: slot, index: self.event_available, size: env.event_ring.size)
+        taken = true
+        if id != TRANSPORT_RESET {
+            continue
+        }
+        self.cid = mut env.cid()
+        let down = devices::LinkState(up: false, full_duplex: true)
+        while self.watching.len() > 0 {
+            let watched = mut self.watching.remove(0)
+            let answered: Result[devices::LinkState, devices::DeviceError] = Ok(down)
+            reply_with(watched.request, result: answered, alloc: env.alloc, mut cx)
+        }
+    }
+    if taken {
+        mut env.event_notify.write(Notify.queue, value: EVENTS_QUEUE)
+    }
+} Vsock.take_events
+
+/// Up to `max` packets the receive queue holds, each buffer handed back to the device once read, charged to the account `account`.
+fn Vsock.take_packets(mut self, max: u32, account: u32, mut env: VsockEnv) -> mem::List[Untrusted[mem::Bytes]] {
+    var taken = mem::List[Untrusted[mem::Bytes]].empty(env.alloc)
+    var bytes: u64 = 0
+    let size = env.rx_ring.size
+    while taken.len() < usize.widen(max) {
+        let Some(entry) = next_used(mut env.rx_queue, seen: self.rx_used, size) else {
+            break
+        }
+        self.rx_used = self.rx_used.wrapping_add(1)
+        let slot = u16.truncate(entry.id) % size
+        if entry.len >= PACKET_HEADER_BYTES and entry.len <= PACKET_BYTES {
+            let packet = read_packet(mut env.received, slot, length: usize.widen(entry.len), alloc: env.alloc)
+            bytes += u64.widen(packet.byte_len())
+            mut taken.push(take packet)
+        }
+        let address = env.received.at(usize.widen(slot)).bus_addr().value
+        mut env.rx_queue.write_release_at(Queue.descriptors, index: usize.widen(slot), value: Descriptor(addr: address, len: PACKET_BYTES, flags: WRITE, next: 0))
+        self.rx_available = offer(mut env.rx_queue, head: slot, index: self.rx_available, size)
+    }
+    if taken.len() > 0 {
+        mut env.rx_notify.write(Notify.queue, value: RECEIVING_QUEUE)
+        discard env.meter.charge(account, bytes, written: false)
+    }
+    return taken
+} Vsock.take_packets
+
+/// The `length` bytes receive buffer `slot` holds.
+fn read_packet(mut buffers: dma::Buffers[Packet], slot: u16, length: usize, alloc: mem::Alloc) -> Untrusted[mem::Bytes] {
+    var packet = mem::Bytes.empty(alloc)
+    var at: usize = 0
+    while at < length {
+        let word = mut buffers.at_mut(usize.widen(slot)).read_acquire_at(Packet.words, index: at / 8)
+        mut packet.push(u8.truncate(word >> (u32.truncate(at % 8) * 8)))
+        at += 1
+    }
+    return Untrusted.of(take packet)
+} read_packet
+
+/// Takes back the transmit buffers the device used.
+fn Vsock.reclaim(mut self, mut env: VsockEnv) {
+    loop {
+        let Some(entry) = next_used(mut env.tx_queue, seen: self.tx_used, size: env.tx_ring.size) else {
+            return
+        }
+        self.tx_used = self.tx_used.wrapping_add(1)
+        let slot = u16.truncate(entry.id)
+        if slot < env.tx_ring.size and self.free.position(fn(each: u16) => each == slot).is_none() {
+            mut self.free.push(slot)
+        }
+    }
+} Vsock.reclaim
+
+/// Writes the packets `frames` to free transmit buffers and hands them to the device, charged to the account `account`.
+fn Vsock.transmit(mut self, account: u32, take frames: mem::List[mem::Bytes], mut env: VsockEnv) {
+    var bytes: u64 = 0
+    for frame in take frames {
+        let slot = mut self.free.remove(0)
+        write_packet(mut env.sent, slot, packet: frame.view())
+        let address = env.sent.at(usize.widen(slot)).bus_addr().value
+        mut env.tx_queue.write_release_at(Queue.descriptors, index: usize.widen(slot), value: Descriptor(addr: address, len: u32.fit(frame.len()), flags: 0, next: 0))
+        self.tx_available = offer(mut env.tx_queue, head: slot, index: self.tx_available, size: env.tx_ring.size)
+        bytes += u64.widen(frame.len())
+    }
+    mut env.tx_notify.write(Notify.queue, value: TRANSMITTING_QUEUE)
+    discard env.meter.charge(account, bytes, written: true)
+} Vsock.transmit
+
+/// Writes `packet` to transmit buffer `slot`, a word at a time.
+fn write_packet(mut buffers: dma::Buffers[Packet], slot: u16, packet: Slice[u8]) {
+    var word: u64 = 0
+    var at: usize = 0
+    while at < packet.len() {
+        word = word | (u64.widen(packet[at]) << (u32.truncate(at % 8) * 8))
+        if at % 8 == 7 or at + 1 == packet.len() {
+            mut buffers.at_mut(usize.widen(slot)).write_release_at(Packet.words, index: at / 8, value: word)
+            word = 0
+        }
+        at += 1
+    }
+} write_packet
+
+/// Answers the request `request` with `result`.
+fn reply_with[R: Encode](request: u64, take result: Result[R, devices::DeviceError], alloc: mem::Alloc, mut cx: sys::Cx[VsockDevice]) {
+    var reply = sys::Encoded.empty(alloc)
+    mem::wire::Codec[Result[R, devices::DeviceError]].encode(result, out: mut reply.bytes)
+    discard attempt mut cx.reply(request, reply)
+} reply_with

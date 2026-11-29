@@ -1,0 +1,817 @@
+//! The `virtio-net` driver: a virtio network device serving `Nic` on a queue pair per CPU up to those the device offers, with one MSI-X vector per pair on its CPU and one for link changes. Each receive queue holds a 2 KiB buffer per entry; after an interrupt the pair's queues are polled with the device's notifications muted until they are empty.
+
+/// The virtio type of network devices.
+const NET_TYPE: u16 = 1
+
+/// The feature bits the driver accepts: an MTU, a MAC address, a link status, a control queue with its receive filtering, several queue pairs, and notification suppression through used events.
+const MTU_FEATURE: u32 = 1 << 3
+
+const MAC_FEATURE: u32 = 1 << 5
+
+const STATUS_FEATURE: u32 = 1 << 16
+
+const CONTROL_QUEUE: u32 = 1 << 17
+
+const CONTROL_RX: u32 = 1 << 18
+
+const PAIRS_FEATURE: u32 = 1 << 22
+
+const EVENT_FEATURE: u32 = 1 << 29
+
+/// The status bit of a link that is up.
+const LINK_UP: u16 = 1
+
+/// The header the device puts before each frame and takes before each one sent.
+const HEADER_BYTES: usize = 12
+
+/// The bytes of the Ethernet header before a frame's payload.
+const ETHERNET_BYTES: u32 = 14
+
+/// The MTU of a device that gives none.
+const DEFAULT_MTU: u32 = 1_500
+
+/// The control commands the driver sends: the receive mode's promiscuity, the MAC filter table, and the number of queue pairs.
+const CLASS_RX: u8 = 0
+
+const RX_PROMISC: u8 = 0
+
+const CLASS_MAC: u8 = 1
+
+const MAC_TABLE_SET: u8 = 0
+
+const CLASS_MQ: u8 = 4
+
+const MQ_PAIRS_SET: u8 = 0
+
+/// The acknowledgement of a control command the device carried out.
+const CONTROL_OK: u8 = 0
+
+/// The most multicast addresses the filter table holds in one control command.
+const MOST_MULTICAST: usize = 64
+
+/// How many times the driver reads the control queue's used ring for the device to carry out a command.
+const CONTROL_POLLS: u32 = 1_000_000
+
+/// The keys of the keyed tasks: the one relaying link changes, and those relaying each pair's interrupts, the pair's number added.
+const CHANGE_RELAY: u64 = 2
+
+const PAIR_RELAYS: u64 = 0x100
+
+contribute devices::drivers virtio_net = devices::Registration(name: text::Fixed[20].of("virtio-net"), matches: devices::matches(devices::DeviceMatch.PciDevice(vendor: 0x1AF4, device: 0x1041), rest: devices::DeviceMatch.None), class: devices::Class.Nic, component: text::Fixed[48].of("drivers::virtio::Net"), priority: 0)
+
+/// What the driver serves: `Nic`'s operations, the interrupts of its pairs, and its link changes.
+pub protocol NetDevice {
+    pub fn info() -> devices::NicInfo fails devices::DeviceError limits irreversible(emit, actuate, erase, spend)
+    pub fn link(known: devices::LinkState) -> devices::LinkState fails devices::DeviceError limits irreversible(emit, actuate, erase, spend)
+    pub fn send(queue: u16, frames: mem::List[mem::Bytes]) fails devices::DeviceError limits irreversible(emit, actuate, erase, spend)
+    pub fn receive(queue: u16, max: u32) -> mem::List[Untrusted[mem::Bytes]] fails devices::DeviceError limits irreversible(emit, actuate, erase, spend)
+    pub fn filter(multicast: mem::List[mem::Bytes], promiscuous: bool) fails devices::DeviceError limits irreversible(emit, actuate, erase, spend)
+    fn polled(pair: u16) limits irreversible(emit, actuate, erase, spend)
+    fn changed() limits irreversible(emit, actuate, erase, spend)
+} NetDevice
+
+/// The device-specific configuration: the MAC address, the link status, the most queue pairs and the MTU.
+pub registers NetConfig {
+    mac_0: u8 at 0x00 read
+    mac_1: u8 at 0x01 read
+    mac_2: u8 at 0x02 read
+    mac_3: u8 at 0x03 read
+    mac_4: u8 at 0x04 read
+    mac_5: u8 at 0x05 read
+    status: u16 at 0x06 read
+    max_pairs: u16 at 0x08 read
+    mtu: u16 at 0x0A read
+} NetConfig
+
+/// A buffer holding the device's header and one frame, read and written a word at a time.
+pub layout Frame: bytes 2_048 le {
+    words: Array[u64, 256] at 0
+} Frame
+
+/// A control command and, in its last byte, the device's acknowledgement.
+pub layout Command: bytes 512 le {
+    data: Array[u8, 511] at 0
+    ack: u8 at 511
+} Command
+
+/// A queue pair: the rings and doorbells of its receive and transmit queues, a buffer per entry of each, its interrupt, and the signal that interrupt posts.
+pub open linear struct Pair derives Send {
+    rx_ring: Ring
+    tx_ring: Ring
+    rx_notify: hw::Mmio[Notify]
+    tx_notify: hw::Mmio[Notify]
+    rx_queue: hw::DmaShared[Queue]
+    tx_queue: hw::DmaShared[Queue]
+    received: dma::Buffers[Frame]
+    sent: dma::Buffers[Frame]
+    irq: hw::IrqShared[Interrupt]
+    signal: mem::Shared[hw::Signal[Unit]]
+} Pair
+
+/// The control queue: its ring, doorbell and command buffer.
+pub open linear struct Control derives Send {
+    ring: Ring
+    notify: hw::Mmio[Notify]
+    queue: hw::DmaShared[Queue]
+    command: dma::Buffers[Command]
+    available: u16
+    used: u16
+} Control
+
+/// The driver's Env: the device's MAC address and MTU, the features it accepted, its function, its common and device configurations, its queue pairs, its control queue when it has one, the interrupt of its link changes when it signals them and the signal it posts, the CPU each handler runs on, its clock, its alarm, the meter its frames are charged through and its cell.
+pub open linear struct NetEnv derives Send {
+    mac: Array[u8, 6]
+    mtu: u32
+    features: u32
+    function: hw::PciFunction
+    common: hw::Mmio[Common]
+    config: hw::Mmio[NetConfig]
+    pairs: mem::List[Pair]
+    control: mem::List[Control]
+    changes: mem::List[hw::IrqShared[Interrupt]]
+    signal: mem::Shared[hw::Signal[Unit]]
+    clock: sys::Clock
+    alarm: devices::Alarm
+    meter: os::Meter
+    alloc: mem::Alloc
+} NetEnv
+
+/// A `receive` waiting for frames, the account of the message that asked for it, and the most frames it takes.
+pub closed struct Receiving derives Copy, Eq, Encode {
+    pub request: u64
+    pub account: u32
+    pub max: u32
+} Receiving
+
+/// A `send` waiting for transmit buffers, with the account of the message that asked for it and its frames.
+pub closed struct Sending derives Encode {
+    pub request: u64
+    pub account: u32
+    pub frames: mem::List[mem::Bytes]
+} Sending
+
+/// A `link` waiting for the link to differ from `known`.
+pub closed struct Watching derives Copy, Eq, Encode {
+    pub request: u64
+    pub known: devices::LinkState
+} Watching
+
+/// A pair's work: the receives waiting, its receive queue's available and used indices, its transmit queue's, the transmit buffers free and the sends waiting for some.
+pub closed struct NetTrack derives Encode {
+    pub receiving: mem::List[Receiving]
+    pub rx_available: u16
+    pub rx_used: u16
+    pub tx_available: u16
+    pub tx_used: u16
+    pub free: mem::List[u16]
+    pub sending: mem::List[Sending]
+} NetTrack
+
+/// The driver's state: each pair's work, the link as last read, the `link` requests waiting for it to change, and whether the device failed to come back from a reset.
+pub closed struct Net derives Encode {
+    pub tracks: mem::List[NetTrack]
+    pub current: devices::LinkState
+    pub watching: mem::List[Watching]
+    pub lost: bool
+} Net
+
+impl Net: sys::Component[NetEnv, NetDevice]
+
+impl Net: sys::Resume[NetEnv, NetDevice]
+
+/// The Env over the attached function `attached`, set up as `BlkEnv.of` sets up a block device with a queue pair per CPU up to those the device offers, each pair's interrupt on MSI-X entry 1 plus its number and link changes on entry 0; `None` when the device does not allow it, the function then handed back.
+pub fn NetEnv.of(
+    take attached: devices::Attached,
+    clock: sys::Clock,
+    take alarm: devices::Alarm,
+    meter: os::Meter,
+    alloc: mem::Alloc,
+    ) -> Option[NetEnv] {
+    let devices::Attached(function: function, space: space, external: external) = attached
+    var held = function
+    let Some(found) = located(held, kind: NET_TYPE) else {
+        release(take held, common: None, notify: None, queue: None)
+        return None
+    }
+    let Some(place) = found.device else {
+        release(take held, common: None, notify: None, queue: None)
+        return None
+    }
+    let Ok(common) = attempt hw::Mmio[Common].of_bar(mut held, index: found.common.bar, offset: u64.widen(found.common.offset)) else {
+        release(take held, common: None, notify: None, queue: None)
+        return None
+    }
+    var regs = common
+    let Ok(device) = attempt hw::Mmio[NetConfig].of_bar(mut held, index: place.bar, offset: u64.widen(place.offset)) else {
+        release(take held, common: Some(take regs), notify: None, queue: None)
+        return None
+    }
+    var shape = device
+    var accepted = offered(mut regs) & (MTU_FEATURE | MAC_FEATURE | STATUS_FEATURE | CONTROL_QUEUE | CONTROL_RX | PAIRS_FEATURE | EVENT_FEATURE)
+    if (accepted & CONTROL_QUEUE) == 0 {
+        accepted = accepted & ~(CONTROL_RX | PAIRS_FEATURE)
+    }
+    if (accepted & MAC_FEATURE) == 0 or not negotiate(mut regs, features: accepted) {
+        take shape.unmap()
+        release(take held, common: Some(take regs), notify: None, queue: None)
+        return None
+    }
+    return NetEnv.built(take held, common: take regs, config: take shape, accepted, found, space, external, clock, take alarm, meter, alloc)
+} NetEnv.of
+
+/// The Env over the function `function` whose device accepted the features `accepted`, its common and device configurations mapped: its queue pairs and control queue set up, then the device made ready; `None` when the device does not allow it, the function then handed back.
+fn NetEnv.built(
+    take function: hw::PciFunction,
+    take common: hw::Mmio[Common],
+    take config: hw::Mmio[NetConfig],
+    accepted: u32,
+    found: Places,
+    space: hw::IoSpace,
+    external: bool,
+    clock: sys::Clock,
+    take alarm: devices::Alarm,
+    meter: os::Meter,
+    alloc: mem::Alloc,
+    ) -> Option[NetEnv] {
+    var held = function
+    var regs = common
+    var shape = config
+    let mac = mac_of(mut shape)
+    var mtu = DEFAULT_MTU
+    if (accepted & MTU_FEATURE) != 0 {
+        mtu = u32.widen(mut shape.read(NetConfig.mtu))
+    }
+    var offered_pairs: u16 = 1
+    if (accepted & PAIRS_FEATURE) != 0 {
+        offered_pairs = mut shape.read(NetConfig.max_pairs)
+    }
+    var wanted = u32.widen(offered_pairs)
+    if wanted > hw::cpu_count() {
+        wanted = hw::cpu_count()
+    }
+    let heap = mem::Heap.of(alloc)
+    var pairs = mem::List[Pair].empty(alloc)
+    for index in 0..<wanted {
+        let Some(pair) = pair_of(mut held, common: mut regs, found, index: u16.fit(index), space, external, heap, alloc) else {
+            break
+        }
+        mut pairs.push(take pair)
+    }
+    var control = mem::List[Control].empty(alloc)
+    if pairs.len() > 0 and (accepted & CONTROL_QUEUE) != 0 {
+        match control_of(mut held, common: mut regs, found, index: offered_pairs * 2, space, external, heap, alloc) {
+            Some(queue) => mut control.push(take queue)
+            None => {
+            }
+        }
+    }
+    if pairs.len() == 0 or ((accepted & CONTROL_QUEUE) != 0 and control.len() == 0) {
+        for pair in take pairs {
+            take pair.release()
+        }
+        for queue in take control {
+            take queue.release()
+        }
+        take shape.unmap()
+        release(take held, common: Some(take regs), notify: None, queue: None)
+        return None
+    }
+    let signal = mem::Shared.of(hw::Signal[Unit].empty(), alloc)
+    let changes = changes_of(mut held, signal, signalled: (accepted & STATUS_FEATURE) != 0, alloc)
+    ready(mut regs)
+    if changes.len() > 0 {
+        signal_changes(mut regs, vector: 0)
+    }
+    var env = NetEnv(mac: mac, mtu: mtu, features: accepted, function: take held, common: take regs, config: take shape, pairs: take pairs, control: take control, changes: take changes, signal: take signal, clock: clock, alarm: take alarm, meter: meter, alloc: alloc)
+    if not mut env.use_pairs() {
+        take env.abandon()
+        return None
+    }
+    return Some(take env)
+} NetEnv.built
+
+/// The interrupt of the device's link changes on MSI-X entry 0 of CPU 0 under the storm limit, posting `signal`, when it `signalled` them and the entry is there.
+fn changes_of(mut function: hw::PciFunction, signal: mem::Shared[hw::Signal[Unit]], signalled: bool, alloc: mem::Alloc) -> mem::List[hw::IrqShared[Interrupt]] {
+    var changes = mem::List[hw::IrqShared[Interrupt]].empty(alloc)
+    if not signalled {
+        return changes
+    }
+    match mut function.msix(entry: 0, cpu: 0, dev: Interrupt(signal: signal.share()), on_irq: Interrupt.on_irq) {
+        Ok(shared) => {
+            var irq = shared
+            mut irq.limit(per_second: devices::STORM_LIMIT)
+            mut changes.push(take irq)
+        }
+        Err(_) => {
+        }
+    }
+    return changes
+} changes_of
+
+/// The MAC address the device's configuration holds.
+fn mac_of(mut config: hw::Mmio[NetConfig]) -> Array[u8, 6] {
+    var mac = Array[u8, 6].filled(0)
+    mac[0] = mut config.read(NetConfig.mac_0)
+    mac[1] = mut config.read(NetConfig.mac_1)
+    mac[2] = mut config.read(NetConfig.mac_2)
+    mac[3] = mut config.read(NetConfig.mac_3)
+    mac[4] = mut config.read(NetConfig.mac_4)
+    mac[5] = mut config.read(NetConfig.mac_5)
+    return mac
+} mac_of
+
+/// Queue pair `index`, its receive queue `2 × index` and its transmit queue the next, enabled with a buffer per entry in `space` and an interrupt on CPU `index` under the storm limit; `None`, nothing enabled, when the device lacks either queue or the MSI-X entry or a doorbell for them.
+fn pair_of(
+    mut function: hw::PciFunction,
+    mut common: hw::Mmio[Common],
+    found: Places,
+    index: u16,
+    space: hw::IoSpace,
+    external: bool,
+    heap: mem::Heap,
+    alloc: mem::Alloc,
+    ) -> Option[Pair] {
+    let Some(rx_ring) = probe(mut common, index: index * 2, multiplier: found.notify.multiplier) else {
+        return None
+    }
+    let Some(tx_ring) = probe(mut common, index: index * 2 + 1, multiplier: found.notify.multiplier) else {
+        return None
+    }
+    let signal = mem::Shared.of(hw::Signal[Unit].empty(), alloc)
+    var irq = match mut function.msix(entry: index + 1, cpu: u32.widen(index), dev: Interrupt(signal: signal.share()), on_irq: Interrupt.on_irq) {
+        Ok(shared) => shared
+        Err(_) => return None
+    }
+    mut irq.limit(per_second: devices::STORM_LIMIT)
+    let Ok(rx_notify) = attempt hw::Mmio[Notify].of_bar(mut function, index: found.notify.bar, offset: u64.widen(found.notify.offset) + rx_ring.notify_offset) else {
+        discard take irq.uninstall()
+        return None
+    }
+    let Ok(tx_notify) = attempt hw::Mmio[Notify].of_bar(mut function, index: found.notify.bar, offset: u64.widen(found.notify.offset) + tx_ring.notify_offset) else {
+        take rx_notify.unmap()
+        discard take irq.uninstall()
+        return None
+    }
+    let rx_queue = hw::DmaShared.of(heap.boxed(empty_queue()), space)
+    let tx_queue = hw::DmaShared.of(heap.boxed(empty_queue()), space)
+    enable(mut common, index: index * 2, ring: rx_ring, queue: rx_queue, vector: index + 1)
+    enable(mut common, index: index * 2 + 1, ring: tx_ring, queue: tx_queue, vector: index + 1)
+    return Some(Pair(rx_ring: rx_ring, tx_ring: tx_ring, rx_notify: take rx_notify, tx_notify: take tx_notify, rx_queue: take rx_queue, tx_queue: take tx_queue, received: frames_of(rx_ring.size, space, external, heap, alloc), sent: frames_of(tx_ring.size, space, external, heap, alloc), irq: take irq, signal: take signal))
+} pair_of
+
+/// `count` frame buffers in `space`, mapped while the device holds them.
+fn frames_of(count: u16, space: hw::IoSpace, external: bool, heap: mem::Heap, alloc: mem::Alloc) -> dma::Buffers[Frame] {
+    var frames = mem::List[mem::Box[Frame]].empty(alloc)
+    for _ in 0..<count {
+        mut frames.push(heap.boxed(Frame.from_bits(Array[u8, 2_048].filled(0))))
+    }
+    var buffers = dma::Buffers.of(take frames, space, external, alloc)
+    mut buffers.submit()
+    return buffers
+} frames_of
+
+/// The control queue `index` enabled without interrupt, its command buffer in `space`; `None` when the device has no such queue or doorbell.
+fn control_of(
+    mut function: hw::PciFunction,
+    mut common: hw::Mmio[Common],
+    found: Places,
+    index: u16,
+    space: hw::IoSpace,
+    external: bool,
+    heap: mem::Heap,
+    alloc: mem::Alloc,
+    ) -> Option[Control] {
+    let Some(ring) = probe(mut common, index, multiplier: found.notify.multiplier) else {
+        return None
+    }
+    let Ok(notify) = attempt hw::Mmio[Notify].of_bar(mut function, index: found.notify.bar, offset: u64.widen(found.notify.offset) + ring.notify_offset) else {
+        return None
+    }
+    let queue = hw::DmaShared.of(heap.boxed(empty_queue()), space)
+    enable(mut common, index, ring, queue, vector: NO_VECTOR)
+    var commands = mem::List[mem::Box[Command]].empty(alloc)
+    mut commands.push(heap.boxed(Command.from_bits(Array[u8, 512].filled(0))))
+    return Some(Control(ring: ring, notify: take notify, queue: take queue, command: dma::Buffers.of(take commands, space, external, alloc), available: 0, used: 0))
+} control_of
+
+/// Resets the device, then releases the interrupts, the windows and the buffers, and hands the function back.
+pub fn NetEnv.abandon(take self) {
+    let NetEnv(mac: _, mtu: _, features: _, function: function, common: common, config: config, pairs: pairs, control: control, changes: changes, signal: _, clock: _, alarm: _, meter: _, alloc: _) = self
+    var regs = common
+    reset(mut regs)
+    for irq in take changes {
+        discard take irq.uninstall()
+    }
+    for pair in take pairs {
+        take pair.release()
+    }
+    for queue in take control {
+        take queue.release()
+    }
+    take config.unmap()
+    release(take function, common: Some(take regs), notify: None, queue: None)
+} NetEnv.abandon
+
+/// Releases the pair's interrupt, doorbells, rings and buffers, once the device no longer uses them.
+fn Pair.release(take self) {
+    let Pair(rx_ring: _, tx_ring: _, rx_notify: rx_notify, tx_notify: tx_notify, rx_queue: rx_queue, tx_queue: tx_queue, received: received, sent: sent, irq: irq, signal: _) = self
+    discard take irq.uninstall()
+    take rx_notify.unmap()
+    take tx_notify.unmap()
+    discard take rx_queue.into_box()
+    discard take tx_queue.into_box()
+    take received.release()
+    take sent.release()
+} Pair.release
+
+/// Releases the control queue's doorbell, ring and buffer, once the device no longer uses them.
+fn Control.release(take self) {
+    let Control(ring: _, notify: notify, queue: queue, command: command, available: _, used: _) = self
+    take notify.unmap()
+    discard take queue.into_box()
+    take command.release()
+} Control.release
+
+/// Tells a device with several queue pairs how many the driver uses; false when it refuses.
+fn NetEnv.use_pairs(mut self) -> bool {
+    if (self.features & PAIRS_FEATURE) == 0 {
+        return true
+    }
+    var data = mem::Bytes.empty(self.alloc)
+    mut data.push(u8.truncate(self.pairs.len()))
+    mut data.push(u8.truncate(self.pairs.len() >> 8))
+    return mut self.command(class: CLASS_MQ, command: MQ_PAIRS_SET, data: data.view())
+} NetEnv.use_pairs
+
+/// Has the device carry out the control command `command` of class `class` on `data`; false without a control queue, when it does not within its polls, or when it refuses it.
+fn NetEnv.command(mut self, class: u8, command: u8, data: Slice[u8]) -> bool {
+    if self.control.len() == 0 {
+        return false
+    }
+    return mut self.control.at_mut(0).carry_out(class, command, data)
+} NetEnv.command
+
+fn Control.carry_out(mut self, class: u8, command: u8, data: Slice[u8]) -> bool {
+    if data.len() + 2 > 511 {
+        return false
+    }
+    mut self.command.submit()
+    mut self.command.at_mut(0).write_release_at(Command.data, index: 0, value: class)
+    mut self.command.at_mut(0).write_release_at(Command.data, index: 1, value: command)
+    for at in 0..<data.len() {
+        mut self.command.at_mut(0).write_release_at(Command.data, index: at + 2, value: data[at])
+    }
+    mut self.command.at_mut(0).write_release(Command.ack, value: 0xFF)
+    let address = self.command.at(0).bus_addr().value
+    mut self.queue.write_release_at(Queue.descriptors, index: 0, value: Descriptor(addr: address, len: u32.fit(data.len() + 2), flags: NEXT, next: 1))
+    mut self.queue.write_release_at(Queue.descriptors, index: 1, value: Descriptor(addr: address + 511, len: 1, flags: WRITE, next: 0))
+    self.available = offer(mut self.queue, head: 0, index: self.available, size: self.ring.size)
+    mut self.notify.write(Notify.queue, value: 0)
+    var polls: u32 = 0
+    while next_used(mut self.queue, seen: self.used, size: self.ring.size).is_none() {
+        polls += 1
+        if polls >= CONTROL_POLLS {
+            mut self.command.complete()
+            return false
+        }
+    }
+    self.used = self.used.wrapping_add(1)
+    let ack = mut self.command.at_mut(0).read_acquire(Command.ack)
+    mut self.command.complete()
+    return ack == CONTROL_OK
+} Control.carry_out
+
+/// The link as the device's status gives it, up when it has no status.
+fn NetEnv.link_now(mut self) -> devices::LinkState {
+    if (self.features & STATUS_FEATURE) == 0 {
+        return devices::LinkState(up: true, full_duplex: true)
+    }
+    let status = mut self.config.read(NetConfig.status)
+    return devices::LinkState(up: (status & LINK_UP) != 0, full_duplex: true)
+} NetEnv.link_now
+
+pub fn Net.start(mut env: NetEnv) -> Net {
+    var tracks = mem::List[NetTrack].empty(env.alloc)
+    for index in 0..<env.pairs.len() {
+        var free = mem::List[u16].empty(env.alloc)
+        for slot in 0..<env.pairs[index].tx_ring.size {
+            mut free.push(slot)
+        }
+        var track = NetTrack(receiving: mem::List.empty(env.alloc), rx_available: 0, rx_used: 0, tx_available: 0, tx_used: 0, free: take free, sending: mem::List.empty(env.alloc))
+        track.rx_available = mut env.pairs.at_mut(index).offer_all()
+        mut tracks.push(take track)
+    }
+    return Net(tracks: take tracks, current: mut env.link_now(), watching: mem::List.empty(env.alloc), lost: false)
+} Net.start
+
+/// Hands the device every receive buffer, the receive queue's interrupts muted until a `receive` waits; the available index after them.
+fn Pair.offer_all(mut self) -> u16 {
+    mute(mut self.rx_queue)
+    mute(mut self.tx_queue)
+    var available: u16 = 0
+    for slot in 0..<self.rx_ring.size {
+        mut self.rx_queue.write_release_at(Queue.descriptors, index: usize.widen(slot), value: Descriptor(addr: self.received.at(usize.widen(slot)).bus_addr().value, len: 2_048, flags: WRITE, next: 0))
+        available = offer(mut self.rx_queue, head: slot, index: available, size: self.rx_ring.size)
+    }
+    mut self.rx_notify.write(Notify.queue, value: 0)
+    return available
+} Pair.offer_all
+
+/// Once started, turns each pair's interrupts and the link changes into messages.
+pub fn Net.resume(mut self, reason: sys::ResumeReason, mut env: NetEnv, mut cx: sys::Cx[NetDevice]) {
+    let clock = env.clock
+    for index in 0..<env.pairs.len() {
+        let signal = env.pairs[index].signal.share()
+        let pair = u16.fit(index)
+        mut cx.spawn(key: PAIR_RELAYS + u64.widen(index), run: fn[take signal](out: sys::Outbox[NetDevice]) fails task::Cancelled uses wait limits stack 8_192 {
+            try await devices::relay(signal, clock, post: fn() -> bool fails task::Cancelled uses wait {
+                return (attempt await out.polled(pair)).is_ok()
+            })
+        })
+    }
+    if env.changes.len() > 0 {
+        let signal = env.signal.share()
+        mut cx.spawn(key: CHANGE_RELAY, run: fn[take signal](out: sys::Outbox[NetDevice]) fails task::Cancelled uses wait limits stack 8_192 {
+            try await devices::relay(signal, clock, post: fn() -> bool fails task::Cancelled uses wait {
+                return (attempt await out.changed()).is_ok()
+            })
+        })
+    }
+} Net.resume
+
+pub fn Net.info(mut self, mut env: NetEnv, mut cx: sys::Cx[NetDevice]) -> devices::NicInfo {
+    var address = mem::Bytes.empty(env.alloc)
+    mut address.append(env.mac.view())
+    return devices::NicInfo(medium: devices::Medium.Ethernet, address: take address, mtu_bytes: env.mtu, queues: u16.fit(env.pairs.len()), rx_checksum: false, tx_checksum: false, tso: false)
+} Net.info
+
+/// The link at once when it differs from `known`, else once it changes.
+pub fn Net.link(mut self, take known: devices::LinkState, mut env: NetEnv, mut cx: sys::Cx[NetDevice]) -> devices::LinkState fails devices::DeviceError {
+    if self.current != known {
+        return self.current
+    }
+    let Some(request) = mut cx.postpone() else {
+        fail devices::DeviceError.Io
+    }
+    mut self.watching.push(Watching(request: request, known: known))
+    return self.current
+} Net.link
+
+/// Hands `frames` to the transmit queue of pair `queue`, waiting for transmit buffers when too few are free.
+pub fn Net.send(
+    mut self,
+    take queue: u16,
+    take frames: mem::List[mem::Bytes],
+    mut env: NetEnv,
+    mut cx: sys::Cx[NetDevice],
+    ) fails devices::DeviceError {
+    let pair = usize.widen(queue)
+    if pair >= self.tracks.len() or frames.len() == 0 or frames.len() > usize.widen(env.pairs[pair].tx_ring.size) {
+        fail devices::DeviceError.OutOfRange
+    }
+    for frame in frames {
+        if frame.len() < usize.widen(ETHERNET_BYTES) or frame.len() > usize.widen(ETHERNET_BYTES + env.mtu) or frame.len() + HEADER_BYTES > 2_048 {
+            fail devices::DeviceError.TooLarge
+        }
+    }
+    if self.lost {
+        fail devices::DeviceError.Reset
+    }
+    if not self.current.up {
+        fail devices::DeviceError.LinkDown
+    }
+    let account = os::Header.current().account
+    mut self.reclaim(pair, mut env)
+    if self.tracks[pair].sending.len() == 0 and self.tracks[pair].free.len() >= frames.len() {
+        mut self.transmit(pair, account, take frames, mut env)
+        return
+    }
+    let Some(request) = mut cx.postpone() else {
+        fail devices::DeviceError.Io
+    }
+    mut self.tracks[pair].sending.push(Sending(request: request, account: account, frames: take frames))
+    unmute_transmit(mut env, pair, seen: self.tracks[pair].tx_used)
+} Net.send
+
+/// From 1 to `max` frames pair `queue` received, at once when some wait, else once some arrive.
+pub fn Net.receive(
+    mut self,
+    take queue: u16,
+    take max: u32,
+    mut env: NetEnv,
+    mut cx: sys::Cx[NetDevice],
+    ) -> mem::List[Untrusted[mem::Bytes]] fails devices::DeviceError {
+    let pair = usize.widen(queue)
+    if pair >= self.tracks.len() or max == 0 {
+        fail devices::DeviceError.OutOfRange
+    }
+    if self.lost {
+        fail devices::DeviceError.Reset
+    }
+    let account = os::Header.current().account
+    if self.tracks[pair].receiving.len() == 0 {
+        let taken = mut self.take_frames(pair, max, account, mut env)
+        if taken.len() > 0 {
+            return taken
+        }
+    }
+    let Some(request) = mut cx.postpone() else {
+        fail devices::DeviceError.Io
+    }
+    mut self.tracks[pair].receiving.push(Receiving(request: request, account: account, max: max))
+    if unmute(mut env.pairs.at_mut(pair).rx_queue, seen: self.tracks[pair].rx_used, event_idx: (env.features & EVENT_FEATURE) != 0) {
+        mut cx.send(NetDevice.polled(pair: queue))
+    }
+    return mem::List.empty(env.alloc)
+} Net.receive
+
+/// Receives the multicast groups `multicast` beside the device's address and broadcast, and every frame when `promiscuous`, through the control queue.
+pub fn Net.filter(
+    mut self,
+    take multicast: mem::List[mem::Bytes],
+    take promiscuous: bool,
+    mut env: NetEnv,
+    mut cx: sys::Cx[NetDevice],
+    ) fails devices::DeviceError {
+    if (env.features & CONTROL_RX) == 0 {
+        fail devices::DeviceError.Unsupported
+    }
+    if multicast.len() > MOST_MULTICAST {
+        fail devices::DeviceError.TooLarge
+    }
+    var table = mem::Bytes.empty(env.alloc)
+    mut table.append(Array[u8, 4].filled(0).view())
+    mut table.push(u8.truncate(multicast.len()))
+    mut table.append(Array[u8, 3].filled(0).view())
+    for group in multicast {
+        if group.len() != 6 {
+            fail devices::DeviceError.OutOfRange
+        }
+        mut table.append(group.view())
+    }
+    var mode = mem::Bytes.empty(env.alloc)
+    mut mode.push(match promiscuous {
+        true => 1u8
+        false => 0u8
+    })
+    if not mut env.command(class: CLASS_MAC, command: MAC_TABLE_SET, data: table.view()) or not mut env.command(class: CLASS_RX, command: RX_PROMISC, data: mode.view()) {
+        fail devices::DeviceError.Io
+    }
+} Net.filter
+
+/// Polls the pair's queues after its interrupt: answers the receives waiting while frames arrived and the sends waiting while transmit buffers freed, its receive queue's notifications muted until it is empty with a receive waiting; raises the alarm instead when its interrupt storms.
+fn Net.polled(mut self, take pair: u16, mut env: NetEnv, mut cx: sys::Cx[NetDevice]) {
+    let index = usize.widen(pair)
+    if index >= self.tracks.len() {
+        return
+    }
+    if env.pairs[index].irq.storming() {
+        env.alarm.raise(mut cx, key: PAIR_RELAYS + u64.widen(pair), vector: pair + 1)
+        return
+    }
+    mute(mut env.pairs.at_mut(index).rx_queue)
+    while self.tracks[index].receiving.len() > 0 {
+        let waiting = self.tracks[index].receiving[0]
+        let taken = mut self.take_frames(index, max: waiting.max, account: waiting.account, mut env)
+        if taken.len() == 0 {
+            break
+        }
+        discard mut self.tracks[index].receiving.remove(0)
+        let answered: Result[mem::List[Untrusted[mem::Bytes]], devices::DeviceError] = Ok(take taken)
+        reply_to(waiting.request, result: take answered, alloc: env.alloc, mut cx)
+    }
+    if self.tracks[index].receiving.len() > 0 and unmute(mut env.pairs.at_mut(index).rx_queue, seen: self.tracks[index].rx_used, event_idx: (env.features & EVENT_FEATURE) != 0) {
+        mut cx.send(NetDevice.polled(pair: pair))
+    }
+    mut self.reclaim(index, mut env)
+    while self.tracks[index].sending.len() > 0 and self.tracks[index].free.len() >= self.tracks[index].sending[0].frames.len() {
+        let Sending(request: request, account: account, frames: frames) = mut self.tracks[index].sending.remove(0)
+        mut self.transmit(index, account, take frames, mut env)
+        let answered: Result[Unit, devices::DeviceError] = Ok(Unit)
+        reply_to(request, result: answered, alloc: env.alloc, mut cx)
+    }
+    if self.tracks[index].sending.len() == 0 {
+        mute(mut env.pairs.at_mut(index).tx_queue)
+    }
+} Net.polled
+
+/// Reads the link after a configuration change, answering the `link` requests it no longer matches.
+fn Net.changed(mut self, mut env: NetEnv, mut cx: sys::Cx[NetDevice]) {
+    if env.changes.len() == 0 {
+        return
+    }
+    if env.changes[0].storming() {
+        env.alarm.raise(mut cx, key: CHANGE_RELAY, vector: 0)
+        return
+    }
+    self.current = mut env.link_now()
+    var at: usize = 0
+    while at < self.watching.len() {
+        if self.watching[at].known == self.current {
+            at += 1
+            continue
+        }
+        let watched = mut self.watching.remove(at)
+        let answered: Result[devices::LinkState, devices::DeviceError] = Ok(self.current)
+        reply_to(watched.request, result: answered, alloc: env.alloc, mut cx)
+    }
+} Net.changed
+
+/// Up to `max` frames the pair's receive queue holds, each buffer handed back to the device once read, charged to the account `account`.
+fn Net.take_frames(mut self, index: usize, max: u32, account: u32, mut env: NetEnv) -> mem::List[Untrusted[mem::Bytes]] {
+    var taken = mem::List[Untrusted[mem::Bytes]].empty(env.alloc)
+    var bytes: u64 = 0
+    while taken.len() < usize.widen(max) {
+        let size = env.pairs[index].rx_ring.size
+        let Some(entry) = next_used(mut env.pairs.at_mut(index).rx_queue, seen: self.tracks[index].rx_used, size) else {
+            break
+        }
+        self.tracks[index].rx_used = self.tracks[index].rx_used.wrapping_add(1)
+        let slot = u16.truncate(entry.id)
+        if slot < size and entry.len > u32.fit(HEADER_BYTES) and entry.len <= 2_048 {
+            let frame = mut env.pairs.at_mut(index).read_frame(slot, length: usize.widen(entry.len), alloc: env.alloc)
+            bytes += u64.widen(frame.byte_len())
+            mut taken.push(take frame)
+        }
+        let address = env.pairs[index].received.at(usize.widen(slot % size)).bus_addr().value
+        mut env.pairs.at_mut(index).rx_queue.write_release_at(Queue.descriptors, index: usize.widen(slot % size), value: Descriptor(addr: address, len: 2_048, flags: WRITE, next: 0))
+        self.tracks[index].rx_available = offer(mut env.pairs.at_mut(index).rx_queue, head: slot % size, index: self.tracks[index].rx_available, size)
+    }
+    if taken.len() > 0 {
+        mut env.pairs.at_mut(index).rx_notify.write(Notify.queue, value: u16.fit(index * 2))
+        discard env.meter.charge(account, bytes, written: false)
+    }
+    return taken
+} Net.take_frames
+
+/// The frame receive buffer `slot` holds, after the device's header, its whole length `length`.
+fn Pair.read_frame(mut self, slot: u16, length: usize, alloc: mem::Alloc) -> Untrusted[mem::Bytes] {
+    var frame = mem::Bytes.empty(alloc)
+    var at = HEADER_BYTES
+    while at < length {
+        let word = mut self.received.at_mut(usize.widen(slot)).read_acquire_at(Frame.words, index: at / 8)
+        let shift = u32.truncate(at % 8) * 8
+        mut frame.push(u8.truncate(word >> shift))
+        at += 1
+    }
+    return Untrusted.of(take frame)
+} Pair.read_frame
+
+/// Takes back the transmit buffers the device used.
+fn Net.reclaim(mut self, index: usize, mut env: NetEnv) {
+    let size = env.pairs[index].tx_ring.size
+    loop {
+        let Some(entry) = next_used(mut env.pairs.at_mut(index).tx_queue, seen: self.tracks[index].tx_used, size) else {
+            return
+        }
+        self.tracks[index].tx_used = self.tracks[index].tx_used.wrapping_add(1)
+        let slot = u16.truncate(entry.id)
+        if slot < size and self.tracks[index].free.position(fn(each: u16) => each == slot).is_none() {
+            mut self.tracks[index].free.push(slot)
+        }
+    }
+} Net.reclaim
+
+/// Writes `frames` to free transmit buffers of pair `index` behind a zero header and hands them to the device, charged to the account `account`.
+fn Net.transmit(mut self, index: usize, account: u32, take frames: mem::List[mem::Bytes], mut env: NetEnv) {
+    var bytes: u64 = 0
+    for frame in take frames {
+        let slot = mut self.tracks[index].free.remove(0)
+        mut env.pairs.at_mut(index).write_frame(slot, frame: frame.view())
+        let address = env.pairs[index].sent.at(usize.widen(slot)).bus_addr().value
+        mut env.pairs.at_mut(index).tx_queue.write_release_at(Queue.descriptors, index: usize.widen(slot), value: Descriptor(addr: address, len: u32.fit(frame.len() + HEADER_BYTES), flags: 0, next: 0))
+        self.tracks[index].tx_available = offer(mut env.pairs.at_mut(index).tx_queue, head: slot, index: self.tracks[index].tx_available, size: env.pairs[index].tx_ring.size)
+        bytes += u64.widen(frame.len())
+    }
+    mut env.pairs.at_mut(index).tx_notify.write(Notify.queue, value: u16.fit(index * 2 + 1))
+    discard env.meter.charge(account, bytes, written: true)
+} Net.transmit
+
+/// Writes `frame` to transmit buffer `slot` after a zero header, a word at a time.
+fn Pair.write_frame(mut self, slot: u16, frame: Slice[u8]) {
+    let length = frame.len() + HEADER_BYTES
+    var word: u64 = 0
+    var at: usize = 0
+    while at < length {
+        if at >= HEADER_BYTES {
+            word = word | (u64.widen(frame[at - HEADER_BYTES]) << (u32.truncate(at % 8) * 8))
+        }
+        if at % 8 == 7 or at + 1 == length {
+            mut self.sent.at_mut(usize.widen(slot)).write_release_at(Frame.words, index: at / 8, value: word)
+            word = 0
+        }
+        at += 1
+    }
+} Pair.write_frame
+
+/// Asks the device for an interrupt once it uses a transmit buffer after `seen`, while sends wait for some.
+fn unmute_transmit(mut env: NetEnv, pair: usize, seen: u16) {
+    discard unmute(mut env.pairs.at_mut(pair).tx_queue, seen, event_idx: (env.features & EVENT_FEATURE) != 0)
+} unmute_transmit
+
+/// Answers the request `request` with `result`.
+fn reply_to[R: Encode](request: u64, take result: Result[R, devices::DeviceError], alloc: mem::Alloc, mut cx: sys::Cx[NetDevice]) {
+    var reply = sys::Encoded.empty(alloc)
+    mem::wire::Codec[Result[R, devices::DeviceError]].encode(result, out: mut reply.bytes)
+    discard attempt mut cx.reply(request, reply)
+} reply_to

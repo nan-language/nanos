@@ -1,0 +1,589 @@
+//! IPv4 on an interface: ARP with the address conflict detection of RFC 5227, the DHCPv4 client of RFC 2131 with the choices of chapter 16, IPv4 packets in and out, and ICMPv4.
+
+/// RFC 5227's probes: their count, the gap between them, the wait after the last before the address is used.
+const PROBES: u32 = 3
+
+const PROBE_GAP_MS: u64 = 1_000
+
+const ANNOUNCE_WAIT_MS: u64 = 2_000
+
+/// DHCP's retransmission backoff from 4 s to 64 s, the attempts before the interface fails, the retry after that, and the wait after a conflict.
+const FIRST_BACKOFF_MS: u64 = 4_000
+
+const LAST_BACKOFF_MS: u64 = 64_000
+
+const DHCP_ATTEMPTS: u32 = 5
+
+const NO_LEASE_RETRY_MS: u64 = 600_000
+
+const CONFLICT_WAIT_MS: u64 = 10_000
+
+/// The least interface MTU DHCP option 26 sets.
+const LEAST_MTU: u32 = 576
+
+/// A DHCP client's phase.
+pub closed enum Phase derives Copy, Eq, Encode {
+    Off
+    Discovering
+    Requesting(offered: frames::Address, server: frames::Address)
+    Rebooting(requested: frames::Address)
+    Probing
+    Bound
+    Renewing
+    Rebinding
+    Declined
+    Failed
+} Phase
+
+/// A lease: its address and prefix, the server granting it, when it was obtained, its lifetime and renewal and rebinding times in seconds, and the MTU it sets.
+pub closed struct Lease derives Copy, Eq, Encode {
+    pub address: frames::Prefix
+    pub server: frames::Address
+    pub obtained_ms: u64
+    pub lease_s: u32
+    pub renewal_s: u32
+    pub rebinding_s: u32
+    pub mtu: Option[u32]
+} Lease
+
+/// A DHCP client: its phase, transaction, attempts in the phase and when the exchange began, when it next acts, its lease, and the routes and servers its last acknowledgement gave.
+pub closed struct Dhcp derives Encode {
+    pub phase: Phase
+    pub transaction: u32
+    pub attempts: u32
+    pub began_ms: u64
+    pub due_ms: Option[u64]
+    pub lease: Option[Lease]
+    pub routes: mem::List[frames::ClasslessRoute]
+    pub servers: mem::List[frames::Address]
+} Dhcp
+
+/// A client holding no exchange, with the lease kept from before, when there is one.
+pub fn Dhcp.fresh(lease: Option[Lease], alloc: mem::Alloc) -> Dhcp {
+    return Dhcp(phase: Phase.Off, transaction: 0, attempts: 0, began_ms: 0, due_ms: None, lease: lease, routes: mem::List.empty(alloc), servers: mem::List.empty(alloc))
+} Dhcp.fresh
+
+pub fn Dhcp.deadline(self) -> Option[u64] = self.due_ms
+
+/// Stops the exchange, keeping the lease to request again.
+pub fn Dhcp.stop(mut self) {
+    self.phase = Phase.Off
+    self.due_ms = None
+    self.attempts = 0
+} Dhcp.stop
+
+/// The lease the interface `name` held last, which a restarted stack requests again.
+pub fn Stack.kept_lease(self, name: Str) -> Option[Lease] {
+    for held_interface in self.interfaces {
+        if held_interface.name.as_str() == name {
+            return held_interface.dhcp.lease
+        }
+    }
+    return None
+} Stack.kept_lease
+
+/// Starts DHCP on the interface: a request for the address of the lease it kept, else discovery.
+pub fn Stack.start_dhcp(mut self, index: usize, now: u64, random: sys::Random, alloc: mem::Alloc) {
+    self.interfaces[index].dhcp.transaction = u32.truncate(drawn(random))
+    self.interfaces[index].dhcp.attempts = 0
+    self.interfaces[index].dhcp.began_ms = now
+    self.interfaces[index].dhcp.phase = match self.interfaces[index].dhcp.lease {
+        Some(kept) => Phase.Rebooting(requested: kept.address.address)
+        None => Phase.Discovering
+    }
+    mut self.dhcp_send(index, now, random, alloc)
+} Stack.start_dhcp
+
+/// Sends the message of the client's phase and arms its retransmission, the backoff doubling from 4 s to 64 s with a second of jitter; past `DHCP_ATTEMPTS` unanswered, the interface fails with `net.no-lease` and retries after 10 min.
+fn Stack.dhcp_send(mut self, index: usize, now: u64, random: sys::Random, alloc: mem::Alloc) {
+    let phase = self.interfaces[index].dhcp.phase
+    let attempts = self.interfaces[index].dhcp.attempts
+    let exchanging = match phase {
+        Phase.Discovering or Phase.Requesting(offered: _, server: _) or Phase.Rebooting(requested: _) => true
+        else => false
+    }
+    if exchanging and attempts >= DHCP_ATTEMPTS {
+        self.interfaces[index].dhcp.phase = Phase.Failed
+        self.interfaces[index].dhcp.due_ms = Some(now + NO_LEASE_RETRY_MS)
+        self.interfaces[index].failure = Some(text::String.of("net.no-lease", alloc))
+        return
+    }
+    let mac = self.interfaces[index].mac
+    let seconds = u16.saturate((now - self.interfaces[index].dhcp.began_ms) / 1_000)
+    let zero = frames::v4(a: 0, b: 0, c: 0, d: 0)
+    var request = frames::DhcpRequest(kind: frames::DHCP_DISCOVER, transaction: self.interfaces[index].dhcp.transaction, seconds: seconds, client_address: zero, mac: mac, requested: None, server: None)
+    var unicast: Option[frames::Address] = None
+    match phase {
+        Phase.Requesting(offered: offered, server: server) => {
+            request.kind = frames::DHCP_REQUEST
+            request.requested = Some(offered)
+            request.server = Some(server)
+        }
+        Phase.Rebooting(requested: requested) => {
+            request.kind = frames::DHCP_REQUEST
+            request.requested = Some(requested)
+        }
+        Phase.Renewing or Phase.Rebinding => {
+            let Some(held) = self.interfaces[index].dhcp.lease else {
+                return
+            }
+            request.kind = frames::DHCP_REQUEST
+            request.client_address = held.address.address
+            if phase == Phase.Renewing {
+                unicast = Some(held.server)
+            }
+        }
+        Phase.Discovering => {
+        }
+        else => return
+    }
+    let backoff = (FIRST_BACKOFF_MS << attempts.min(4)).min(LAST_BACKOFF_MS)
+    self.interfaces[index].dhcp.attempts = attempts + 1
+    self.interfaces[index].dhcp.due_ms = Some(now + backoff + drawn(random) % 1_000)
+    let message = frames::client_message(request, alloc)
+    match unicast {
+        Some(server) => mut self.send_udp(source: request.client_address, destination: server, source_port: frames::CLIENT_PORT, destination_port: frames::SERVER_PORT, payload: message.view(), now, alloc)
+        None => mut self.broadcast_dhcp(index, source: request.client_address, message: message.view(), alloc)
+    }
+} Stack.dhcp_send
+
+/// Broadcasts the DHCP message `message` on the interface from `source`, `0.0.0.0` before a lease.
+fn Stack.broadcast_dhcp(mut self, index: usize, source: frames::Address, message: Slice[u8], alloc: mem::Alloc) {
+    let destination = frames::v4(a: 255, b: 255, c: 255, d: 255)
+    let pseudo = frames::Pseudo.of(source, destination, protocol: frames::UDP_PROTOCOL, length: message.len() + frames::UDP_HEADER_BYTES, alloc)
+    let datagram = frames::udp_datagram(source_port: frames::CLIENT_PORT, destination_port: frames::SERVER_PORT, payload: message, pseudo, alloc)
+    let packet = frames::ip_packet(frames::Sending(source: source, destination: destination, protocol: frames::UDP_PROTOCOL, hop_limit: frames::HOP_LIMIT, identification: mut self.next_identification(), fragmentable: false, router_alert: false), payload: datagram.view(), fragment: None, alloc)
+    let id = self.interfaces[index].id
+    let mac = self.interfaces[index].mac
+    mut self.transmit(id, queue: 0, frame: frames::ethernet_frame(destination: frames::Mac.broadcast(), source: mac, ethertype: frames::IPV4_TYPE, payload: packet.view(), alloc), alloc)
+} Stack.broadcast_dhcp
+
+/// The identification of the next IPv4 packet.
+pub fn Stack.next_identification(mut self) -> u16 {
+    let given = self.identification
+    self.identification = self.identification.wrapping_add(1)
+    return given
+} Stack.next_identification
+
+/// Takes a server's reply `message` on the interface: an offer while discovering moves to requesting it; an acknowledgement takes the lease, the address probed before its first use; a refusal restarts discovery.
+pub fn Stack.dhcp_in(mut self, index: usize, message: Untrusted[Slice[u8]], now: u64, random: sys::Random, alloc: mem::Alloc) {
+    let Ok(reply) = attempt frames::dhcp_reply(message, alloc) else {
+        return
+    }
+    let dhcp = self.interfaces[index].dhcp
+    if reply.transaction != dhcp.transaction or reply.client != self.interfaces[index].mac {
+        return
+    }
+    if reply.kind == frames::DHCP_OFFER and dhcp.phase == Phase.Discovering {
+        let Some(server) = reply.server else {
+            return
+        }
+        self.interfaces[index].dhcp.phase = Phase.Requesting(offered: reply.address, server: server)
+        self.interfaces[index].dhcp.attempts = 0
+        mut self.dhcp_send(index, now, random, alloc)
+        return
+    }
+    if reply.kind == frames::DHCP_NAK {
+        mut self.drop_lease(index, now, alloc)
+        mut self.start_dhcp(index, now, random, alloc)
+        return
+    }
+    if reply.kind != frames::DHCP_ACK {
+        return
+    }
+    let expecting = match dhcp.phase {
+        Phase.Requesting(offered: _, server: _) or Phase.Rebooting(requested: _) or Phase.Renewing or Phase.Rebinding => true
+        else => false
+    }
+    if expecting {
+        mut self.take_lease(index, reply, now, alloc)
+    }
+} Stack.dhcp_in
+
+/// Takes the lease `reply` acknowledges: its timers from now, its routes, servers and MTU, and its address probed when it is new.
+fn Stack.take_lease(mut self, index: usize, reply: frames::DhcpReply, now: u64, alloc: mem::Alloc) {
+    let length = match reply.mask {
+        Some(mask) => frames::mask_length(mask).value_or(24)
+        None => 24
+    }
+    let lease_s = reply.lease_s.value_or(3_600)
+    let server = reply.server.value_or(frames::v4(a: 0, b: 0, c: 0, d: 0))
+    var mtu: Option[u32] = None
+    match reply.mtu {
+        Some(given) => {
+            let wanted = u32.widen(given)
+            if wanted >= LEAST_MTU and wanted <= self.interfaces[index].device_mtu {
+                mtu = Some(wanted)
+            }
+        }
+        None => {
+        }
+    }
+    let lease = Lease(address: frames::Prefix(address: reply.address, length: length), server: server, obtained_ms: now, lease_s: lease_s, renewal_s: reply.renewal_s.value_or(lease_s / 2), rebinding_s: reply.rebinding_s.value_or(lease_s / 8 * 7), mtu: mtu)
+    var routes = mem::List[frames::ClasslessRoute].empty(alloc)
+    if reply.classless.len() > 0 {
+        for route in reply.classless {
+            mut routes.push(route)
+        }
+    } else if reply.routers.len() > 0 {
+        mut routes.push(frames::ClasslessRoute(destination: frames::Prefix(address: frames::v4(a: 0, b: 0, c: 0, d: 0), length: 0), router: reply.routers[0]))
+    }
+    var servers = mem::List[frames::Address].empty(alloc)
+    for each in reply.servers {
+        mut servers.push(each)
+    }
+    let same = match self.interfaces[index].dhcp.lease {
+        Some(held) => held.address == lease.address and self.interfaces[index].owns(lease.address.address)
+        None => false
+    }
+    self.interfaces[index].dhcp.lease = Some(lease)
+    self.interfaces[index].dhcp.routes = routes
+    self.interfaces[index].dhcp.servers = servers
+    self.interfaces[index].dhcp.attempts = 0
+    if same {
+        mut self.bind(index, now, alloc)
+        return
+    }
+    self.interfaces[index].dhcp.phase = Phase.Probing
+    self.interfaces[index].dhcp.due_ms = None
+    mut self.assign(index, prefix: lease.address, origin: Origin.Dhcp, gateway: None, now, alloc)
+} Stack.take_lease
+
+/// Binds the lease once its address passed its probes: its routes, servers and MTU apply, and renewal falls due at T1.
+fn Stack.bind(mut self, index: usize, now: u64, alloc: mem::Alloc) {
+    let Some(lease) = self.interfaces[index].dhcp.lease else {
+        return
+    }
+    self.interfaces[index].dhcp.phase = Phase.Bound
+    self.interfaces[index].dhcp.due_ms = Some(lease.obtained_ms + u64.widen(lease.renewal_s) * 1_000)
+    mut self.interfaces[index].routes.retain(fn(route: Learned) => route.origin != Origin.Dhcp)
+    let until = Some(lease.obtained_ms + u64.widen(lease.lease_s) * 1_000)
+    var learned = mem::List[Learned].empty(alloc)
+    for route in self.interfaces[index].dhcp.routes {
+        mut learned.push(Learned(destination: route.destination, gateway: route.router, origin: Origin.Dhcp, until: until))
+    }
+    var given = mem::List[Server].empty(alloc)
+    for server in self.interfaces[index].dhcp.servers {
+        mut given.push(Server(address: server, until: until))
+    }
+    for route in take learned {
+        mut self.interfaces[index].routes.push(route)
+    }
+    mut self.interfaces[index].servers.retain(fn(held: Server) => not held.address.is_v4())
+    for server in take given {
+        mut self.interfaces[index].servers.push(server)
+    }
+    match lease.mtu {
+        Some(mtu) => {
+            self.interfaces[index].mtu = mtu
+        }
+        None => {
+        }
+    }
+    let valid = lease.obtained_ms + u64.widen(lease.lease_s) * 1_000
+    for at in 0..<self.interfaces[index].addresses.len() {
+        if self.interfaces[index].addresses[at].prefix.address == lease.address.address {
+            self.interfaces[index].addresses[at].valid_until = Some(valid)
+        }
+    }
+} Stack.bind
+
+/// Drops the lease and its address, routes and servers.
+fn Stack.drop_lease(mut self, index: usize, now: u64, alloc: mem::Alloc) {
+    let Some(lease) = self.interfaces[index].dhcp.lease else {
+        return
+    }
+    self.interfaces[index].dhcp.lease = None
+    mut self.unassign(index, address: lease.address.address, now, alloc)
+    mut self.interfaces[index].routes.retain(fn(route: Learned) => route.origin != Origin.Dhcp)
+} Stack.drop_lease
+
+/// Runs the DHCP client's timer: retransmission while exchanging, renewal at T1, rebinding at T2, the address removed and discovery restarted at expiry, discovery again after a conflict or the 10 min after a failure.
+pub fn Stack.dhcp_timers(mut self, index: usize, now: u64, random: sys::Random, alloc: mem::Alloc) {
+    let dhcp = self.interfaces[index].dhcp
+    if not reached(dhcp.due_ms, now) {
+        return
+    }
+    match dhcp.phase {
+        Phase.Discovering or Phase.Requesting(offered: _, server: _) or Phase.Rebooting(requested: _) => mut self.dhcp_send(index, now, random, alloc)
+        Phase.Declined or Phase.Failed => {
+            self.interfaces[index].failure = None
+            self.interfaces[index].dhcp.lease = None
+            mut self.start_dhcp(index, now, random, alloc)
+        }
+        Phase.Bound or Phase.Renewing or Phase.Rebinding => mut self.renew(index, now, random, alloc)
+        Phase.Probing or Phase.Off => {
+            self.interfaces[index].dhcp.due_ms = None
+        }
+    }
+} Stack.dhcp_timers
+
+/// Renews the bound lease: unicast to its server from T1, broadcast from T2, each retried halfway to the next time; past expiry the address goes and discovery restarts.
+fn Stack.renew(mut self, index: usize, now: u64, random: sys::Random, alloc: mem::Alloc) {
+    let Some(lease) = self.interfaces[index].dhcp.lease else {
+        return
+    }
+    let rebinding = lease.obtained_ms + u64.widen(lease.rebinding_s) * 1_000
+    let expiry = lease.obtained_ms + u64.widen(lease.lease_s) * 1_000
+    if now >= expiry {
+        mut self.drop_lease(index, now, alloc)
+        mut self.start_dhcp(index, now, random, alloc)
+        return
+    }
+    let phase = match now >= rebinding {
+        true => Phase.Rebinding
+        false => Phase.Renewing
+    }
+    if phase != self.interfaces[index].dhcp.phase {
+        self.interfaces[index].dhcp.transaction = u32.truncate(drawn(random))
+        self.interfaces[index].dhcp.began_ms = now
+    }
+    self.interfaces[index].dhcp.phase = phase
+    self.interfaces[index].dhcp.attempts = 0
+    mut self.dhcp_send(index, now, random, alloc)
+    let next = match phase {
+        Phase.Renewing => rebinding
+        else => expiry
+    }
+    self.interfaces[index].dhcp.due_ms = Some(now + ((next - now) / 2).max(60_000).min(next - now))
+} Stack.renew
+
+/// Releases the interface's lease with DHCPRELEASE, its address and routes going.
+pub fn Stack.release_lease(mut self, index: usize, now: u64, random: sys::Random, alloc: mem::Alloc) {
+    let Some(lease) = self.interfaces[index].dhcp.lease else {
+        return
+    }
+    let request = frames::DhcpRequest(kind: frames::DHCP_RELEASE, transaction: u32.truncate(drawn(random)), seconds: 0, client_address: lease.address.address, mac: self.interfaces[index].mac, requested: None, server: Some(lease.server))
+    let message = frames::client_message(request, alloc)
+    mut self.send_udp(source: lease.address.address, destination: lease.server, source_port: frames::CLIENT_PORT, destination_port: frames::SERVER_PORT, payload: message.view(), now, alloc)
+    mut self.drop_lease(index, now, alloc)
+    mut self.interfaces[index].dhcp.stop()
+} Stack.release_lease
+
+/// Sends the next probe of the tentative IPv4 address at `at`: three ARP probes from `0.0.0.0` a second apart, then, 2 s after the last unanswered, an announcement and the address preferred.
+pub fn Stack.probe_v4(mut self, index: usize, at: usize, now: u64, alloc: mem::Alloc) {
+    let assigned = self.interfaces[index].addresses[at]
+    let candidate = assigned.prefix.address
+    if assigned.probes < PROBES {
+        mut self.arp_send(index, operation: frames::ARP_REQUEST, sender: frames::v4(a: 0, b: 0, c: 0, d: 0), target_mac: frames::Mac(bytes: Array[u8, 6].filled(0)), target: candidate, destination: frames::Mac.broadcast(), alloc)
+        self.interfaces[index].addresses[at].probes += 1
+        self.interfaces[index].addresses[at].probe_due = Some(now + match assigned.probes + 1 == PROBES {
+            true => ANNOUNCE_WAIT_MS
+            false => PROBE_GAP_MS
+        })
+        return
+    }
+    mut self.arp_send(index, operation: frames::ARP_REQUEST, sender: candidate, target_mac: frames::Mac(bytes: Array[u8, 6].filled(0)), target: candidate, destination: frames::Mac.broadcast(), alloc)
+    mut self.prefer(index, at, alloc)
+    if assigned.origin == Origin.Dhcp {
+        mut self.bind(index, now, alloc)
+    }
+    let gateway = match self.interfaces[index].settings.ipv4 {
+        Mode.Fixed(address: _, gateway: gateway) => gateway
+        else => None
+    }
+    if assigned.origin == Origin.Static {
+        match gateway {
+            Some(router) => mut self.learn_route(index, route: Learned(destination: frames::Prefix(address: frames::v4(a: 0, b: 0, c: 0, d: 0), length: 0), gateway: router, origin: Origin.Static, until: None))
+            None => {
+            }
+        }
+    }
+} Stack.probe_v4
+
+/// Sends an ARP message from the interface.
+fn Stack.arp_send(
+    mut self,
+    index: usize,
+    operation: u16,
+    sender: frames::Address,
+    target_mac: frames::Mac,
+    target: frames::Address,
+    destination: frames::Mac,
+    alloc: mem::Alloc,
+    ) {
+    let mac = self.interfaces[index].mac
+    let message = frames::arp_message(operation, sender_mac: mac, sender, target_mac, target, alloc)
+    let id = self.interfaces[index].id
+    mut self.transmit(id, queue: 0, frame: frames::ethernet_frame(destination, source: mac, ethertype: frames::ARP_TYPE, payload: message.view(), alloc), alloc)
+} Stack.arp_send
+
+/// Asks for the link-layer address of `target` from the interface's preferred address.
+pub fn Stack.arp_request(mut self, index: usize, target: frames::Address, alloc: mem::Alloc) {
+    let Some(source) = self.interfaces[index].source_for(target) else {
+        return
+    }
+    mut self.arp_send(index, operation: frames::ARP_REQUEST, sender: source, target_mac: frames::Mac(bytes: Array[u8, 6].filled(0)), target, destination: frames::Mac.broadcast(), alloc)
+} Stack.arp_request
+
+/// Takes an ARP message: a sender claiming an address of the interface is a conflict; otherwise its address is learned, created when the message targets the interface, and a request for one of its preferred addresses is answered.
+pub fn Stack.arp_in(mut self, index: usize, payload: Untrusted[Slice[u8]], now: u64, random: sys::Random, alloc: mem::Alloc) {
+    let Ok(message) = attempt frames::arp(payload) else {
+        return
+    }
+    let mac = self.interfaces[index].mac
+    if message.sender_mac == mac {
+        return
+    }
+    for at in 0..<self.interfaces[index].addresses.len() {
+        let assigned = self.interfaces[index].addresses[at]
+        let claimed = assigned.prefix.address == message.sender
+        let probed = assigned.state == AddressState.Tentative and message.sender.is_unspecified() and message.target == assigned.prefix.address
+        if assigned.prefix.address.is_v4() and (claimed or probed) {
+            mut self.conflict(index, at, other: message.sender_mac, now, random, alloc)
+            return
+        }
+    }
+    if message.sender.is_unspecified() {
+        return
+    }
+    let for_us = self.interfaces[index].addresses.position(fn(assigned: Assigned) => assigned.prefix.address == message.target and assigned.state != AddressState.Tentative and assigned.state != AddressState.Failed).is_some()
+    mut self.learn_neighbour(index, address: message.sender, mac: message.sender_mac, create: for_us, now, alloc)
+    if for_us and message.operation == frames::ARP_REQUEST {
+        mut self.arp_send(index, operation: frames::ARP_REPLY, sender: message.target, target_mac: message.sender_mac, target: message.sender, destination: message.sender_mac, alloc)
+    }
+} Stack.arp_in
+
+/// Takes a conflict on the address at `at` with the host at `other`: `net.address-conflict`; a DHCP address is declined and discovery restarts after 10 s, a static one fails the interface with `net.duplicate-address`, a SLAAC one regenerates its identifier.
+pub fn Stack.conflict(mut self, index: usize, at: usize, other: frames::Mac, now: u64, random: sys::Random, alloc: mem::Alloc) {
+    let assigned = self.interfaces[index].addresses[at]
+    var other_bytes = mem::Bytes.empty(alloc)
+    mut other_bytes.append(other.bytes.view())
+    mut self.notices.push(Notice.AddressConflict(nic: text::String.of(self.interfaces[index].name.as_str(), alloc), address: assigned.prefix.address, other: take other_bytes))
+    match assigned.origin {
+        Origin.Dhcp => {
+            match self.interfaces[index].dhcp.lease {
+                Some(lease) => {
+                    let request = frames::DhcpRequest(kind: frames::DHCP_DECLINE, transaction: self.interfaces[index].dhcp.transaction, seconds: 0, client_address: frames::v4(a: 0, b: 0, c: 0, d: 0), mac: self.interfaces[index].mac, requested: Some(lease.address.address), server: Some(lease.server))
+                    let message = frames::client_message(request, alloc)
+                    mut self.broadcast_dhcp(index, source: frames::v4(a: 0, b: 0, c: 0, d: 0), message: message.view(), alloc)
+                }
+                None => {
+                }
+            }
+            self.interfaces[index].dhcp.lease = None
+            mut self.unassign(index, address: assigned.prefix.address, now, alloc)
+            self.interfaces[index].dhcp.phase = Phase.Declined
+            self.interfaces[index].dhcp.due_ms = Some(now + CONFLICT_WAIT_MS)
+        }
+        Origin.Static => {
+            self.interfaces[index].addresses[at].state = AddressState.Failed
+            self.interfaces[index].addresses[at].probe_due = None
+            self.interfaces[index].failure = Some(text::String.of("net.duplicate-address", alloc))
+        }
+        Origin.Slaac => mut self.regenerate(index, at, now, random, alloc)
+        Origin.LinkLocal => {
+            self.interfaces[index].addresses[at].state = AddressState.Failed
+            self.interfaces[index].addresses[at].probe_due = None
+        }
+    }
+} Stack.conflict
+
+/// Whether the IPv4 address `destination` reaches the interface: one of its usable addresses, the limited broadcast, its subnets' broadcasts, or the all-hosts group.
+fn Interface.accepts_v4(self, destination: frames::Address) -> bool {
+    let value = destination.v4_value()
+    if value == 0xFFFF_FFFF or value == 0xE000_0001 {
+        return true
+    }
+    for assigned in self.addresses {
+        if not assigned.prefix.address.is_v4() or assigned.state == AddressState.Tentative or assigned.state == AddressState.Failed {
+            continue
+        }
+        if assigned.prefix.address == destination {
+            return true
+        }
+        let host_bits = 32 - u32.widen(assigned.prefix.length)
+        if host_bits > 0 and host_bits < 32 and assigned.prefix.holds(destination) and (value & ((1u32 << host_bits) - 1)) == (1u32 << host_bits) - 1 {
+            return true
+        }
+    }
+    return false
+} Interface.accepts_v4
+
+/// Takes an IPv4 packet the interface received: one addressed to it, reassembled when fragmented, goes to ICMP, UDP or TCP; a DHCP reply reaches the client whatever its destination.
+pub fn Stack.ipv4_in(mut self, index: usize, packet: Untrusted[Slice[u8]], now: u64, random: sys::Random, alloc: mem::Alloc) {
+    let Ok(header) = attempt frames::ipv4(packet) else {
+        return
+    }
+    let Some(whole) = packet.prefix(header.end) else {
+        return
+    }
+    let Some(parts) = whole.split_at(header.payload_at) else {
+        return
+    }
+    let dhcp = header.protocol == frames::UDP_PROTOCOL and self.interfaces[index].dhcp.phase != Phase.Off
+    if not self.interfaces[index].accepts_v4(header.destination) and not dhcp {
+        return
+    }
+    match header.fragment {
+        Some(fragment) => {
+            let Some(body) = mut self.reassemble(header, fragment, data: parts.tail, now, alloc) else {
+                return
+            }
+            mut self.deliver_ip(index, header, body: body.view(), now, random, alloc)
+        }
+        None => mut self.deliver_ip(index, header, body: parts.tail, now, random, alloc)
+    }
+} Stack.ipv4_in
+
+/// Hands the upper-layer payload `body` of a packet of `header` to its protocol.
+pub fn Stack.deliver_ip(mut self, index: usize, header: frames::IpHeader, body: Untrusted[Slice[u8]], now: u64, random: sys::Random, alloc: mem::Alloc) {
+    match header.protocol {
+        frames::ICMP_PROTOCOL => {
+            if header.source.is_v4() {
+                mut self.icmpv4_in(index, header, body, now, alloc)
+            }
+        }
+        frames::ICMPV6_PROTOCOL => {
+            if not header.source.is_v4() {
+                mut self.icmpv6_in(index, header, body, now, random, alloc)
+            }
+        }
+        frames::UDP_PROTOCOL => mut self.udp_in(index, header, body, now, random, alloc)
+        frames::TCP_PROTOCOL => mut self.tcp_in(index, header, body, now, random, alloc)
+        else => {
+        }
+    }
+} Stack.deliver_ip
+
+/// Takes an ICMPv4 message: an echo request is answered within the rate limit, an error goes to the flow of the packet it quotes.
+fn Stack.icmpv4_in(mut self, index: usize, header: frames::IpHeader, body: Untrusted[Slice[u8]], now: u64, alloc: mem::Alloc) {
+    let Ok(message) = attempt frames::icmpv4(body) else {
+        return
+    }
+    let Some(parts) = body.split_at(8) else {
+        return
+    }
+    if message.kind == frames::ECHO_REQUEST_V4 {
+        if header.destination.v4_value() == 0xFFFF_FFFF or not mut self.icmp_allowed(index, now) {
+            return
+        }
+        let reply = frames::icmp_message(kind: frames::ECHO_REPLY_V4, code: 0, rest: message.rest, body: parts.tail.copy_prefix(parts.tail.byte_len(), alloc).into_cleared().view(), source: header.destination, destination: header.source, alloc)
+        discard mut self.send_ip(source: header.destination, destination: header.source, protocol: frames::ICMP_PROTOCOL, payload: reply.view(), queue: 0, now, alloc)
+        return
+    }
+    if message.kind == frames::UNREACHABLE_V4 or message.kind == frames::TIME_EXCEEDED_V4 {
+        let Ok(quoted) = attempt frames::quoted(parts.tail, from_v4: true) else {
+            return
+        }
+        var mtu: Option[u32] = None
+        if message.kind == frames::UNREACHABLE_V4 and message.code == frames::FRAGMENTATION_NEEDED {
+            mtu = Some(message.rest & 0xFFFF)
+        }
+        mut self.icmp_error(quoted, mtu, now, alloc)
+    }
+} Stack.icmpv4_in
+
+/// Whether the interface may send another ICMP error or echo reply this second, within 100.
+pub fn Stack.icmp_allowed(mut self, index: usize, now: u64) -> bool {
+    let second = now / 1_000
+    if self.interfaces[index].slaac.icmp_second != second {
+        self.interfaces[index].slaac.icmp_second = second
+        self.interfaces[index].slaac.icmp_sent = 0
+    }
+    if self.interfaces[index].slaac.icmp_sent >= 100 {
+        return false
+    }
+    self.interfaces[index].slaac.icmp_sent += 1
+    return true
+} Stack.icmp_allowed

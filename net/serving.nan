@@ -1,0 +1,721 @@
+//! The operations of the egress gate's capabilities: each checked against the gate it arrives with, the flows it opens held by that gate's grant and charged to the caller's account, bytes sent counted against the grant's daily budget, and requests that wait on a flow answered once it can.
+
+/// The most flows an account holds.
+const MOST_FLOWS: usize = 1_024
+
+/// The largest datagram.
+const MOST_DATAGRAM: usize = 65_507
+
+/// How long a connect may take, and the delay between attempts to the addresses a name resolves to, as RFC 8305 spaces them.
+const CONNECT_MS: u64 = 15_000
+
+const ATTEMPT_DELAY_MS: u64 = 250
+
+/// The nanoseconds of a UTC day.
+const DAY_NS: i64 = 86_400_000_000_000
+
+/// Who holds a flow: its number, the grant and principal of the gate it opened through, the account and calling instance's slot it is charged to, the name it was opened with, when it opened, and whether its record is published.
+pub closed struct Holding derives Encode {
+    pub flow: u64
+    pub grant: u64
+    pub holder: ident::Principal
+    pub account: u32
+    pub caller: u32
+    pub name: Option[text::String]
+    pub opened: ident::WallTime
+    pub opened_ms: u64
+    pub published: bool
+} Holding
+
+/// A live grant of the gate: its number, its daily budget of bytes sent when it has one, the UTC day it counts and the bytes sent then.
+pub closed struct Budgeted derives Copy, Eq, Encode {
+    pub grant: u64
+    pub budget: Option[u64]
+    pub day: i64
+    pub sent: u64
+} Budgeted
+
+/// The account of an open session, its principal, and the bytes its principal's sessions may send together, unlimited when `None`.
+pub closed struct SessionEgress derives Eq, Encode {
+    pub account: u32
+    pub principal: ident::Principal
+    pub egress_bytes: Option[u64]
+} SessionEgress
+
+/// What the sessions of a principal sent: in all since `link` last reopened their accounts, and on the UTC day `day`.
+pub closed struct Sent derives Eq, Encode {
+    pub principal: ident::Principal
+    pub total: u64
+    pub day: i64
+    pub today: u64
+} Sent
+
+/// A connect in progress: the request, the attempts running, the addresses not yet tried, the port, when the next attempt starts, its deadline, the name resolving or resolved, and the resolution in flight.
+pub closed struct Dial derives Encode {
+    pub request: u64
+    pub attempts: mem::List[u64]
+    pub rest: mem::List[frames::Address]
+    pub port: u16
+    pub next_ms: u64
+    pub deadline_ms: u64
+    pub name: Option[text::String]
+    pub resolution: Option[u64]
+    pub udp: bool
+    pub grant: u64
+    pub holder: ident::Principal
+    pub account: u32
+    pub caller: u32
+    pub failure: NetFailure
+} Dial
+
+/// A request waiting on the stack.
+pub closed enum Waiting derives Encode {
+    Dialing(Dial)
+    Reading(request: u64, flow: u64, max: u32)
+    Writing(request: u64, flow: u64, grant: u64, data: mem::Bytes)
+    Accepting(request: u64, port: u16, grant: u64, holder: ident::Principal, account: u32, caller: u32)
+    Receiving(request: u64, flow: u64)
+    ReceivingAt(request: u64, port: u16)
+} Waiting
+
+/// Answers the request `request` with `result`.
+fn answer[R: Encode](request: u64, take result: Result[R, NetFailure], alloc: mem::Alloc, mut cx: sys::Cx[Network]) {
+    var reply = sys::Encoded.empty(alloc)
+    mem::wire::Codec[Result[R, NetFailure]].encode(result, out: mut reply.bytes)
+    discard attempt mut cx.reply(request, reply)
+} answer
+
+/// What the gate opens, `Revoked` once it is stale.
+fn opening_of(gate: Gate, alloc: mem::Alloc) -> Opening fails NetFailure {
+    let Some(opening) = gate.opening(alloc) else {
+        fail NetFailure.Revoked
+    }
+    return opening
+} opening_of
+
+/// The flow `flow` when the gate's grant holds it, `Revoked` otherwise.
+fn Networking.held_through(self, gate: Gate, flow: u64, alloc: mem::Alloc) -> usize fails NetFailure {
+    let opening = try opening_of(gate, alloc)
+    let Some(at) = self.holders.position(fn(each: Holding) => each.flow == flow) else {
+        fail NetFailure.Revoked
+    }
+    if self.holders[at].grant != opening.grant {
+        fail NetFailure.Revoked
+    }
+    return at
+} Networking.held_through
+
+/// The flows the account `account` holds.
+fn Networking.flows_of(self, account: u32) -> usize {
+    var count: usize = 0
+    for each in self.holders {
+        if each.account == account {
+            count += 1
+        }
+    }
+    return count
+} Networking.flows_of
+
+pub fn Networking.connect(mut self, take gate: Gate, take host: text::String, take port: u16, mut env: Env, mut cx: sys::Cx[Network]) -> u64 fails NetFailure {
+    try mut self.open(gate, host: host.as_str(), port, udp: false, mut env, mut cx)
+    return 0
+} Networking.connect
+
+pub fn Networking.open_udp(mut self, take gate: Gate, take host: text::String, take port: u16, mut env: Env, mut cx: sys::Cx[Network]) -> u64 fails NetFailure {
+    try mut self.open(gate, host: host.as_str(), port, udp: true, mut env, mut cx)
+    return 0
+} Networking.open_udp
+
+/// Whether the pattern `pattern` with the ports from `low` to `high` covers the host `parsed` on `port`, none for a host that did not parse.
+fn allowed_host(pattern: Str, parsed: Option[Host], port: u16, low: u16, high: u16) -> bool {
+    return match parsed {
+        Some(target) => covers(pattern, host: target, port, low, high)
+        None => false
+    }
+} allowed_host
+
+/// Opens a flow to `host` and `port` through the `Egress` gate `gate`: its destination must cover them, else `net.denied` and `net.egress-denied`; the caller's account must hold fewer than 1,024 flows; a name is resolved first; the request is answered once the flow opens or fails.
+fn Networking.open(mut self, gate: Gate, host: Str, port: u16, udp: bool, mut env: Env, mut cx: sys::Cx[Network]) fails NetFailure {
+    let alloc = env.alloc
+    let opening = try opening_of(gate, alloc)
+    let header = os::Header.current()
+    let Allowed.Egress(destination: destination, low: low, high: high) = opening.allows else {
+        fail NetFailure.Denied
+    }
+    let parsed = Host.parse(host, alloc)
+    let allowed = allowed_host(destination.as_str(), parsed, port, low, high)
+    if not allowed {
+        mut self.notices.push(Notice.EgressDenied(account: header.account, principal: ident::Principal(text: opening.holder.text), host: text::String.of(host, alloc), port: port))
+        mut self.notify(mut env, mut cx)
+        fail NetFailure.Denied
+    }
+    if self.flows_of(header.account) >= MOST_FLOWS {
+        fail NetFailure.FlowLimit
+    }
+    let Some(request) = mut cx.postpone() else {
+        fail NetFailure.Unreachable
+    }
+    let now = now_ms(env.clock)
+    var deadline = now + CONNECT_MS
+    if header.deadline != os::NO_DEADLINE {
+        deadline = deadline.min(header.deadline / 1_000_000)
+    }
+    var dial = Dial(request: request, attempts: mem::List.empty(alloc), rest: mem::List.empty(alloc), port: port, next_ms: now, deadline_ms: deadline, name: None, resolution: None, udp: udp, grant: opening.grant, holder: ident::Principal(text: opening.holder.text), account: header.account, caller: header.caller, failure: NetFailure.Unreachable)
+    match parsed {
+        Some(Host.Address(address)) => mut dial.rest.push(address)
+        Some(Host.Name(name)) => {
+            dial.resolution = Some(mut self.network.resolve(name.as_str(), now, random: env.random, alloc))
+            dial.name = Some(take name)
+        }
+        None => {
+        }
+    }
+    mut self.waiting.push(Waiting.Dialing(take dial))
+    mut self.after_event(mut env, mut cx)
+} Networking.open
+
+pub fn Networking.read(mut self, take gate: Gate, take flow: u64, take max: u32, mut env: Env, mut cx: sys::Cx[Network]) -> Untrusted[mem::Bytes] fails NetFailure {
+    discard try self.held_through(gate, flow, alloc: env.alloc)
+    let Some(request) = mut cx.postpone() else {
+        fail NetFailure.Reset
+    }
+    mut self.waiting.push(Waiting.Reading(request: request, flow: flow, max: max.max(1)))
+    mut self.after_event(mut env, mut cx)
+    return Untrusted.of(mem::Bytes.empty(env.alloc))
+} Networking.read
+
+pub fn Networking.write(mut self, take gate: Gate, take flow: u64, take data: mem::Bytes, mut env: Env, mut cx: sys::Cx[Network]) -> u32 fails NetFailure {
+    let at = try self.held_through(gate, flow, alloc: env.alloc)
+    let grant = self.holders[at].grant
+    let Some(request) = mut cx.postpone() else {
+        fail NetFailure.Reset
+    }
+    mut self.waiting.push(Waiting.Writing(request: request, flow: flow, grant: grant, data: take data))
+    mut self.after_event(mut env, mut cx)
+    return 0
+} Networking.write
+
+pub fn Networking.close(mut self, take gate: Gate, take flow: u64, mut env: Env, mut cx: sys::Cx[Network]) fails NetFailure {
+    discard try self.held_through(gate, flow, alloc: env.alloc)
+    mut self.network.close(flow, now: now_ms(env.clock), alloc: env.alloc)
+    mut self.after_event(mut env, mut cx)
+} Networking.close
+
+pub fn Networking.reset(mut self, take gate: Gate, take flow: u64, mut env: Env, mut cx: sys::Cx[Network]) fails NetFailure {
+    discard try self.held_through(gate, flow, alloc: env.alloc)
+    mut self.network.cut(flow, now: now_ms(env.clock), alloc: env.alloc)
+    mut self.after_event(mut env, mut cx)
+} Networking.reset
+
+pub fn Networking.send(mut self, take gate: Gate, take flow: u64, take data: mem::Bytes, mut env: Env, mut cx: sys::Cx[Network]) fails NetFailure {
+    let at = try self.held_through(gate, flow, alloc: env.alloc)
+    if data.len() > MOST_DATAGRAM {
+        fail NetFailure.TooLarge
+    }
+    let grant = self.holders[at].grant
+    if self.session_allowance(account: self.holders[at].account) < u64.widen(data.len()) {
+        fail NetFailure.BudgetExhausted
+    }
+    try mut self.spend(grant, bytes: u64.widen(data.len()), wall: env.wall, clock: env.clock)
+    mut self.count_sent(account: self.holders[at].account, bytes: u64.widen(data.len()), wall: env.wall, clock: env.clock)
+    let sent = mut self.network.send_datagram(flow, data: data.view(), now: now_ms(env.clock), alloc: env.alloc)
+    mut self.after_event(mut env, mut cx)
+    if not sent {
+        fail NetFailure.Unreachable
+    }
+} Networking.send
+
+pub fn Networking.receive(mut self, take gate: Gate, take flow: u64, mut env: Env, mut cx: sys::Cx[Network]) -> Untrusted[mem::Bytes] fails NetFailure {
+    discard try self.held_through(gate, flow, alloc: env.alloc)
+    let Some(request) = mut cx.postpone() else {
+        fail NetFailure.Reset
+    }
+    mut self.waiting.push(Waiting.Receiving(request: request, flow: flow))
+    mut self.after_event(mut env, mut cx)
+    return Untrusted.of(mem::Bytes.empty(env.alloc))
+} Networking.receive
+
+/// The port the `Listen` gate `gate` receives at, opened at its first operation; `net.port-in-use` when another grant holds it.
+fn Networking.listened(mut self, gate: Gate, alloc: mem::Alloc) -> Opening fails NetFailure {
+    let opening = try opening_of(gate, alloc)
+    let Allowed.Listen(port: port) = opening.allows else {
+        fail NetFailure.Denied
+    }
+    if not mut self.network.open_port(port, grant: opening.grant, alloc) {
+        fail NetFailure.PortInUse
+    }
+    return opening
+} Networking.listened
+
+pub fn Networking.accept(mut self, take gate: Gate, mut env: Env, mut cx: sys::Cx[Network]) -> Accepted fails NetFailure {
+    let opening = try mut self.listened(gate, alloc: env.alloc)
+    let Allowed.Listen(port: port) = opening.allows else {
+        fail NetFailure.Denied
+    }
+    let header = os::Header.current()
+    let Some(request) = mut cx.postpone() else {
+        fail NetFailure.Reset
+    }
+    mut self.waiting.push(Waiting.Accepting(request: request, port: port, grant: opening.grant, holder: ident::Principal(text: opening.holder.text), account: header.account, caller: header.caller))
+    mut self.after_event(mut env, mut cx)
+    return Accepted(flow: 0, peer: SocketAddr(address: text::String.empty(env.alloc), port: 0), transport: FlowTransport.Tcp, driver: None)
+} Networking.accept
+
+pub fn Networking.receive_at(mut self, take gate: Gate, mut env: Env, mut cx: sys::Cx[Network]) -> Datagram fails NetFailure {
+    let opening = try mut self.listened(gate, alloc: env.alloc)
+    let Allowed.Listen(port: port) = opening.allows else {
+        fail NetFailure.Denied
+    }
+    let Some(request) = mut cx.postpone() else {
+        fail NetFailure.Reset
+    }
+    mut self.waiting.push(Waiting.ReceivingAt(request: request, port: port))
+    mut self.after_event(mut env, mut cx)
+    return Datagram(peer: SocketAddr(address: text::String.empty(env.alloc), port: 0), data: Untrusted.of(mem::Bytes.empty(env.alloc)))
+} Networking.receive_at
+
+pub fn Networking.reply_at(mut self, take gate: Gate, take peer: SocketAddr, take data: mem::Bytes, mut env: Env, mut cx: sys::Cx[Network]) fails NetFailure {
+    let opening = try mut self.listened(gate, alloc: env.alloc)
+    let Allowed.Listen(port: port) = opening.allows else {
+        fail NetFailure.Denied
+    }
+    if data.len() > MOST_DATAGRAM {
+        fail NetFailure.TooLarge
+    }
+    let Some(address) = frames::Address.parse(peer.address.as_str()) else {
+        fail NetFailure.Unreachable
+    }
+    let to = stack::Endpoint(address: address, port: u32.widen(peer.port), cid: 0)
+    let sent = mut self.network.port_reply(port, peer: to, data: data.view(), now: now_ms(env.clock), alloc: env.alloc)
+    mut self.after_event(mut env, mut cx)
+    if not sent {
+        fail NetFailure.Unreachable
+    }
+} Networking.reply_at
+
+/// Counts `bytes` sent against the daily budget of the grant `grant`; `auth.budget-spent` once it would pass it.
+fn Networking.spend(mut self, grant: u64, bytes: u64, wall: ident::Wall, clock: sys::Clock) fails NetFailure {
+    let Some(at) = self.budgets.position(fn(each: Budgeted) => each.grant == grant) else {
+        return
+    }
+    let day = wall.now(clock).utc_ns.div_floor(DAY_NS)
+    if self.budgets[at].day != day {
+        self.budgets[at].day = day
+        self.budgets[at].sent = 0
+    }
+    match self.budgets[at].budget {
+        Some(limit) => {
+            if self.budgets[at].sent.saturating_add(bytes) > limit {
+                fail NetFailure.BudgetSpent
+            }
+        }
+        None => {
+        }
+    }
+    self.budgets[at].sent = self.budgets[at].sent.saturating_add(bytes)
+} Networking.spend
+
+/// The bytes the grant's daily budget still allows today, all when it has none.
+fn Networking.allowance(mut self, grant: u64, wall: ident::Wall, clock: sys::Clock) -> u64 {
+    let Some(at) = self.budgets.position(fn(each: Budgeted) => each.grant == grant) else {
+        return 0xFFFF_FFFF_FFFF_FFFF
+    }
+    let day = wall.now(clock).utc_ns.div_floor(DAY_NS)
+    if self.budgets[at].day != day {
+        self.budgets[at].day = day
+        self.budgets[at].sent = 0
+    }
+    return match self.budgets[at].budget {
+        Some(limit) => limit.saturating_sub(self.budgets[at].sent)
+        None => 0xFFFF_FFFF_FFFF_FFFF
+    }
+} Networking.allowance
+
+pub fn Networking.sessions(mut self, take sessions: mem::List[SessionEgress], take reset: bool, mut env: Env, mut cx: sys::Cx[Network]) {
+    self.accounts = sessions
+    if reset {
+        for at in 0..<self.sent.len() {
+            self.sent[at].total = 0
+        }
+    }
+} Networking.sessions
+
+pub fn Networking.sent_today(mut self, mut env: Env, mut cx: sys::Cx[Network]) -> mem::List[Sent] {
+    let day = env.wall.now(env.clock).utc_ns.div_floor(DAY_NS)
+    var today = mem::List[Sent].empty(env.alloc)
+    for each in self.sent {
+        if each.day == day {
+            mut today.push(Sent(principal: ident::Principal(text: each.principal.text), total: each.total, day: each.day, today: each.today))
+        }
+    }
+    return today
+} Networking.sent_today
+
+/// The bytes the sessions of the principal of the session account `account` may still send, all for an account of no session or a principal without `egress_bytes`.
+fn Networking.session_allowance(self, account: u32) -> u64 {
+    let Some(at) = self.accounts.position(fn(each: SessionEgress) => each.account == account) else {
+        return 0xFFFF_FFFF_FFFF_FFFF
+    }
+    let Some(limit) = self.accounts[at].egress_bytes else {
+        return 0xFFFF_FFFF_FFFF_FFFF
+    }
+    let principal = ident::Principal(text: self.accounts[at].principal.text)
+    return match self.sent.position(fn(each: Sent) => each.principal == principal) {
+        Some(found) => limit.saturating_sub(self.sent[found].total)
+        None => limit
+    }
+} Networking.session_allowance
+
+/// Counts `bytes` sent for the session account `account` against its principal's sessions, in all and today.
+fn Networking.count_sent(mut self, account: u32, bytes: u64, wall: ident::Wall, clock: sys::Clock) {
+    let Some(at) = self.accounts.position(fn(each: SessionEgress) => each.account == account) else {
+        return
+    }
+    let principal = ident::Principal(text: self.accounts[at].principal.text)
+    let day = wall.now(clock).utc_ns.div_floor(DAY_NS)
+    let Some(found) = self.sent.position(fn(each: Sent) => each.principal == principal) else {
+        mut self.sent.push(Sent(principal: take principal, total: bytes, day: day, today: bytes))
+        return
+    }
+    if self.sent[found].day != day {
+        self.sent[found].day = day
+        self.sent[found].today = 0
+    }
+    self.sent[found].total = self.sent[found].total.saturating_add(bytes)
+    self.sent[found].today = self.sent[found].today.saturating_add(bytes)
+} Networking.count_sent
+
+/// Answers every waiting request the stack can now answer, keeping the others.
+fn Networking.settle(mut self, mut env: Env, mut cx: sys::Cx[Network]) {
+    var kept = mem::List[Waiting].empty(env.alloc)
+    while self.waiting.len() > 0 {
+        let held = mut self.waiting.remove(0)
+        match mut self.answer_if(take held, mut env, mut cx) {
+            Some(still) => mut kept.push(take still)
+            None => {
+            }
+        }
+    }
+    self.waiting = kept
+} Networking.settle
+
+/// Answers `held` when the stack can, else gives it back to wait.
+fn Networking.answer_if(mut self, take held: Waiting, mut env: Env, mut cx: sys::Cx[Network]) -> Option[Waiting] {
+    let alloc = env.alloc
+    let now = now_ms(env.clock)
+    match held {
+        Waiting.Dialing(dial) => return mut self.dial_on(take dial, mut env, mut cx)
+        Waiting.Reading(request: request, flow: flow, max: max) => {
+            match mut self.network.read(flow, max, alloc) {
+                Some(bytes) => {
+                    if bytes.byte_len() == 0 {
+                        match self.failure_of(flow) {
+                            Some(failure) => {
+                                let failed: Result[Untrusted[mem::Bytes], NetFailure] = Err(failure)
+                                answer(request, result: take failed, alloc, mut cx)
+                                return None
+                            }
+                            None => {
+                            }
+                        }
+                    }
+                    let given: Result[Untrusted[mem::Bytes], NetFailure] = Ok(take bytes)
+                    answer(request, result: take given, alloc, mut cx)
+                    mut self.after_reading(flow)
+                    return None
+                }
+                None => return Some(Waiting.Reading(request: request, flow: flow, max: max))
+            }
+        }
+        Waiting.Writing(request: request, flow: flow, grant: grant, data: data) => return mut self.write_on(request, flow, grant, take data, mut env, mut cx)
+        Waiting.Accepting(request: request, port: port, grant: grant, holder: holder, account: account, caller: caller) => {
+            let Some(flow) = mut self.network.accept(port) else {
+                return Some(Waiting.Accepting(request: request, port: port, grant: grant, holder: take holder, account: account, caller: caller))
+            }
+            var peer = stack::Endpoint(address: frames::v4(a: 0, b: 0, c: 0, d: 0), port: 0, cid: 0)
+            var transport = FlowTransport.Tcp
+            var driver: Option[ident::Moniker] = None
+            match self.network.flow_at(flow) {
+                Some(at) => {
+                    peer = self.network.flows[at].peer
+                    transport = transport_of(self.network.flows[at].kind)
+                    let nic = self.network.flows[at].nic
+                    match self.attachments.position(fn(each: Attachment) => each.interface_id == nic) {
+                        Some(attached) => {
+                            driver = Some(ident::Moniker(text: self.attachments[attached].driver.text))
+                        }
+                        None => {
+                        }
+                    }
+                }
+                None => {
+                }
+            }
+            mut self.holders.push(Holding(flow: flow, grant: grant, holder: take holder, account: account, caller: caller, name: None, opened: env.wall.now(env.clock), opened_ms: now, published: false))
+            self.changed_live = true
+            let accepted: Result[Accepted, NetFailure] = Ok(Accepted(flow: flow, peer: socket_of(peer, transport, alloc), transport: transport, driver: take driver))
+            answer(request, result: take accepted, alloc, mut cx)
+            return None
+        }
+        Waiting.Receiving(request: request, flow: flow) => {
+            match mut self.network.read(flow, max: 0xFFFF_FFFF, alloc) {
+                Some(bytes) => {
+                    let given: Result[Untrusted[mem::Bytes], NetFailure] = Ok(take bytes)
+                    answer(request, result: take given, alloc, mut cx)
+                    return None
+                }
+                None => return Some(Waiting.Receiving(request: request, flow: flow))
+            }
+        }
+        Waiting.ReceivingAt(request: request, port: port) => {
+            let Some(datagram) = mut self.network.port_receive(port) else {
+                return Some(Waiting.ReceivingAt(request: request, port: port))
+            }
+            let stack::Received(peer: peer, data: data) = datagram
+            let given: Result[Datagram, NetFailure] = Ok(Datagram(peer: socket_of(peer, transport: FlowTransport.Udp, alloc), data: take data))
+            answer(request, result: take given, alloc, mut cx)
+            return None
+        }
+    }
+} Networking.answer_if
+
+pub fn Networking.cuts(mut self, take config: NetConfig, mut env: Env, mut cx: sys::Cx[Network]) -> mem::List[u64] fails NetFailure {
+    let alloc = env.alloc
+    let Some(settings) = config.settings(alloc) else {
+        fail NetFailure.Invalid
+    }
+    return self.network.cut_by(take settings, now: now_ms(env.clock), random: env.random, alloc)
+} Networking.cuts
+
+/// The text form of an end: its address, or the context id of a vsock end.
+fn socket_of(end: stack::Endpoint, transport: FlowTransport, alloc: mem::Alloc) -> SocketAddr {
+    if transport == FlowTransport.Vsock {
+        var cid = text::String.empty(alloc)
+        frames::push_decimal(mut cid, value: end.cid)
+        return SocketAddr(address: take cid, port: u16.truncate(end.port))
+    }
+    return SocketAddr(address: end.address.text(alloc), port: u16.truncate(end.port))
+} socket_of
+
+/// The failure reads of the flow give once its bytes are drained: `net.reset` for a flow its peer reset or the machine cut, none for one that closed.
+fn Networking.failure_of(self, flow: u64) -> Option[NetFailure] {
+    let Some(at) = self.network.flow_at(flow) else {
+        return Some(NetFailure.Reset)
+    }
+    return match self.network.flows[at].ending {
+        Some(stack::FlowEnding.Closed) or None => None
+        Some(stack::FlowEnding.Revoked) => Some(NetFailure.Revoked)
+        else => Some(NetFailure.Reset)
+    }
+} Networking.failure_of
+
+/// Marks the flow's record for publishing again with its new counts.
+fn Networking.after_reading(mut self, flow: u64) {
+    match self.holders.position(fn(each: Holding) => each.flow == flow) {
+        Some(at) => {
+            self.holders[at].published = false
+            self.changed_live = true
+        }
+        None => {
+        }
+    }
+} Networking.after_reading
+
+/// Writes what the flow and the grant's budget take of `data`, answering the request once some went, else keeps it waiting.
+fn Networking.write_on(mut self, request: u64, flow: u64, grant: u64, take data: mem::Bytes, mut env: Env, mut cx: sys::Cx[Network]) -> Option[Waiting] {
+    let alloc = env.alloc
+    match self.failure_of(flow) {
+        Some(failure) => {
+            let failed: Result[u32, NetFailure] = Err(failure)
+            answer(request, result: failed, alloc, mut cx)
+            return None
+        }
+        None => {
+        }
+    }
+    let room = u64.widen(self.network.room(flow))
+    if room == 0 {
+        return Some(Waiting.Writing(request: request, flow: flow, grant: grant, data: take data))
+    }
+    let allowed = mut self.allowance(grant, wall: env.wall, clock: env.clock)
+    if allowed == 0 {
+        let spent: Result[u32, NetFailure] = Err(NetFailure.BudgetSpent)
+        answer(request, result: spent, alloc, mut cx)
+        return None
+    }
+    let account = match self.holders.position(fn(each: Holding) => each.flow == flow) {
+        Some(at) => self.holders[at].account
+        None => 0
+    }
+    let left = self.session_allowance(account)
+    if left == 0 {
+        let exhausted: Result[u32, NetFailure] = Err(NetFailure.BudgetExhausted)
+        answer(request, result: exhausted, alloc, mut cx)
+        return None
+    }
+    let wanted = usize.widen(u64.widen(data.len()).min(allowed).min(room).min(left))
+    let Some(piece) = data.view().prefix(wanted) else {
+        return None
+    }
+    let taken = mut self.network.write(flow, data: piece, now: now_ms(env.clock), alloc)
+    discard attempt mut self.spend(grant, bytes: u64.widen(taken), wall: env.wall, clock: env.clock)
+    mut self.count_sent(account, bytes: u64.widen(taken), wall: env.wall, clock: env.clock)
+    mut self.after_reading(flow)
+    let given: Result[u32, NetFailure] = Ok(taken)
+    answer(request, result: given, alloc, mut cx)
+    return None
+} Networking.write_on
+
+/// Moves a connect on: once its name resolved, its addresses become attempts started `ATTEMPT_DELAY_MS` apart; the first attempt established wins, the others reset; past its deadline or with every attempt failed it fails.
+fn Networking.dial_on(mut self, take held: Dial, mut env: Env, mut cx: sys::Cx[Network]) -> Option[Waiting] {
+    let alloc = env.alloc
+    let now = now_ms(env.clock)
+    var dial = held
+    match dial.resolution {
+        Some(id) => {
+            let Some(outcome) = mut self.network.take_resolution(id) else {
+                return Some(Waiting.Dialing(take dial))
+            }
+            dial.resolution = None
+            match outcome {
+                stack::Outcome.Resolved(addresses) => {
+                    for address in interleaved(take addresses, alloc) {
+                        mut dial.rest.push(address)
+                    }
+                }
+                stack::Outcome.Unresolved => {
+                    dial.failure = NetFailure.Unresolved
+                }
+            }
+        }
+        None => {
+        }
+    }
+    if dial.udp {
+        return mut self.open_datagrams(take dial, mut env, mut cx)
+    }
+    var index: usize = 0
+    while index < dial.attempts.len() {
+        let attempt_flow = dial.attempts[index]
+        let Some(at) = self.network.flow_at(attempt_flow) else {
+            discard mut dial.attempts.remove(index)
+            continue
+        }
+        if self.network.flows[at].established() {
+            mut self.won(take dial, flow: attempt_flow, mut env, mut cx)
+            return None
+        }
+        match self.network.flows[at].ending {
+            Some(ending) => {
+                dial.failure = failure_of_ending(ending)
+                self.network.flows[at].released = true
+                discard mut dial.attempts.remove(index)
+            }
+            None => {
+                index += 1
+            }
+        }
+    }
+    mut self.network.collect(alloc)
+    if now >= dial.deadline_ms {
+        mut self.lose_dial(take dial, failure: NetFailure.Timeout, mut env, mut cx)
+        return None
+    }
+    if dial.rest.len() > 0 and (dial.attempts.len() == 0 or now >= dial.next_ms) {
+        let address = mut dial.rest.remove(0)
+        match mut self.network.connect(peer: address, port: dial.port, now, deadline: dial.deadline_ms, random: env.random, alloc) {
+            Ok(flow) => mut dial.attempts.push(flow)
+            Err(_) => {
+                dial.failure = NetFailure.Unreachable
+            }
+        }
+        dial.next_ms = now + ATTEMPT_DELAY_MS
+    }
+    if dial.attempts.len() == 0 and dial.rest.len() == 0 and dial.resolution.is_none() {
+        let failure = dial.failure
+        mut self.lose_dial(take dial, failure, mut env, mut cx)
+        return None
+    }
+    return Some(Waiting.Dialing(take dial))
+} Networking.dial_on
+
+/// The addresses with IPv6 and IPv4 interleaved, IPv6 first, as RFC 8305 orders attempts.
+fn interleaved(take addresses: mem::List[frames::Address], alloc: mem::Alloc) -> mem::List[frames::Address] {
+    var six = mem::List[frames::Address].empty(alloc)
+    var four = mem::List[frames::Address].empty(alloc)
+    for address in take addresses {
+        if address.is_v4() {
+            mut four.push(address)
+        } else {
+            mut six.push(address)
+        }
+    }
+    var ordered = mem::List[frames::Address].empty(alloc)
+    var at: usize = 0
+    while at < six.len() or at < four.len() {
+        if at < six.len() {
+            mut ordered.push(six[at])
+        }
+        if at < four.len() {
+            mut ordered.push(four[at])
+        }
+        at += 1
+    }
+    return ordered
+} interleaved
+
+/// The gate's failure a flow's ending gives.
+fn failure_of_ending(ending: stack::FlowEnding) -> NetFailure {
+    return match ending {
+        stack::FlowEnding.Refused => NetFailure.Refused
+        stack::FlowEnding.TimedOut => NetFailure.Timeout
+        stack::FlowEnding.Unreachable => NetFailure.Unreachable
+        stack::FlowEnding.Revoked => NetFailure.Revoked
+        else => NetFailure.Reset
+    }
+} failure_of_ending
+
+/// Ends the connect with the established flow `flow`: the other attempts reset, the flow held by the gate's grant, and the request answered.
+fn Networking.won(mut self, take dial: Dial, flow: u64, mut env: Env, mut cx: sys::Cx[Network]) {
+    let alloc = env.alloc
+    let now = now_ms(env.clock)
+    for other in dial.attempts {
+        if other != flow {
+            mut self.network.cut(id: other, now, alloc)
+        }
+    }
+    let Dial(request: request, attempts: _, rest: _, port: _, next_ms: _, deadline_ms: _, name: name, resolution: _, udp: _, grant: grant, holder: holder, account: account, caller: caller, failure: _) = dial
+    mut self.holders.push(Holding(flow: flow, grant: grant, holder: take holder, account: account, caller: caller, name: take name, opened: env.wall.now(env.clock), opened_ms: now, published: false))
+    self.changed_live = true
+    let opened: Result[u64, NetFailure] = Ok(flow)
+    answer(request, result: opened, alloc, mut cx)
+} Networking.won
+
+/// Fails the connect with `failure`, its attempts reset.
+fn Networking.lose_dial(mut self, take dial: Dial, failure: NetFailure, mut env: Env, mut cx: sys::Cx[Network]) {
+    let now = now_ms(env.clock)
+    for other in dial.attempts {
+        mut self.network.cut(id: other, now, alloc: env.alloc)
+    }
+    let failed: Result[u64, NetFailure] = Err(failure)
+    answer(dial.request, result: failed, alloc: env.alloc, mut cx)
+} Networking.lose_dial
+
+/// Opens the UDP association a resolved or given address allows, answering the request.
+fn Networking.open_datagrams(mut self, take dial: Dial, mut env: Env, mut cx: sys::Cx[Network]) -> Option[Waiting] {
+    if dial.resolution.is_some() {
+        return Some(Waiting.Dialing(take dial))
+    }
+    var held = dial
+    if held.rest.len() == 0 {
+        let failure = held.failure
+        mut self.lose_dial(take held, failure, mut env, mut cx)
+        return None
+    }
+    let address = mut held.rest.remove(0)
+    match mut self.network.open_udp(peer: address, port: held.port, random: env.random, alloc: env.alloc) {
+        Ok(flow) => mut self.won(take held, flow, mut env, mut cx)
+        Err(_) => mut self.lose_dial(take held, failure: NetFailure.Unreachable, mut env, mut cx)
+    }
+    return None
+} Networking.open_datagrams

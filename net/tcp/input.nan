@@ -1,0 +1,472 @@
+//! What a connection does with each segment it receives, in the order of RFC 9293 §3.10.7: its sequence, timestamp, reset and SYN checks, then its acknowledgement, data and FIN.
+
+/// What a segment's arrival asks beyond the connection's own state: whether it became established, and the reset to send in answer, when one is due.
+pub closed struct Arrival derives Copy, Eq {
+    pub established: bool
+    pub reset: Option[Reset]
+} Arrival
+
+/// A reset to send: its sequence number and, for a segment without acknowledgement, the acknowledgement of the segment it answers.
+pub closed struct Reset derives Copy, Eq {
+    pub seq: u32
+    pub ack: Option[u32]
+} Reset
+
+/// Nothing beyond the connection.
+pub fn Arrival.quiet() -> Arrival = Arrival(established: false, reset: None)
+
+/// Takes the segment `segment` whose data `data` holds, at the monotonic time `now`.
+pub fn Connection.arrived(
+    mut self,
+    segment: frames::Segment,
+    data: Untrusted[Slice[u8]],
+    now: u64,
+    alloc: mem::Alloc,
+    ) -> Arrival {
+    if self.state == State.Closed {
+        return Arrival.quiet()
+    }
+    if self.state == State.SynSent {
+        return mut self.arrived_opening(segment, now)
+    }
+    let flags = segment.flags
+    var length = u32.truncate(data.byte_len())
+    if (flags & frames::FIN) != 0 {
+        length += 1
+    }
+    if not self.acceptable(segment.seq, length) or self.stale_stamp(segment) {
+        if (flags & frames::RST) == 0 {
+            self.ack_now = true
+        }
+        return Arrival.quiet()
+    }
+    if (flags & frames::RST) != 0 {
+        mut self.end(Ending.Reset)
+        return Arrival.quiet()
+    }
+    if (flags & frames::SYN) != 0 {
+        self.ack_now = true
+        return Arrival.quiet()
+    }
+    if (flags & frames::ACK) == 0 {
+        return Arrival.quiet()
+    }
+    var established = false
+    if self.state == State.SynReceived {
+        if not (before(self.una, than: segment.ack) and at_or_after(self.sent_max, than: segment.ack)) {
+            return Arrival(established: false, reset: Some(Reset(seq: segment.ack, ack: None)))
+        }
+        self.state = State.Established
+        self.connect_by = None
+        self.peer_window = u32.widen(segment.window) << u32.widen(self.send_scale)
+        self.window_seq = segment.seq
+        self.window_ack = segment.ack
+        established = true
+    }
+    mut self.take_stamp(segment)
+    mut self.take_ack(segment, data_bytes: u32.truncate(data.byte_len()), now)
+    if self.state == State.Closed {
+        return Arrival(established: established, reset: None)
+    }
+    if data.byte_len() > 0 and (self.state == State.Established or self.state == State.FinWait1 or self.state == State.FinWait2) {
+        mut self.take_data(seq: segment.seq, data, now, alloc)
+    }
+    if (flags & frames::FIN) != 0 {
+        mut self.take_fin(at: segment.seq.wrapping_add(u32.truncate(data.byte_len())), now)
+    }
+    return Arrival(established: established, reset: None)
+} Connection.arrived
+
+/// Takes a segment in `SYN-SENT`: a reset for an acknowledgement of something not sent, a refusal for a reset acknowledging the SYN, an establishment for a SYN acknowledging it, and a simultaneous open for a SYN alone.
+fn Connection.arrived_opening(mut self, segment: frames::Segment, now: u64) -> Arrival {
+    let flags = segment.flags
+    let acks = (flags & frames::ACK) != 0
+    if acks and (at_or_after(self.initial_send, than: segment.ack) or before(self.sent_max, than: segment.ack)) {
+        if (flags & frames::RST) != 0 {
+            return Arrival.quiet()
+        }
+        return Arrival(established: false, reset: Some(Reset(seq: segment.ack, ack: None)))
+    }
+    if (flags & frames::RST) != 0 {
+        if acks {
+            mut self.end(Ending.Refused)
+        }
+        return Arrival.quiet()
+    }
+    if (flags & frames::SYN) == 0 {
+        return Arrival.quiet()
+    }
+    mut self.take_syn(segment)
+    if not acks {
+        self.state = State.SynReceived
+        self.syn_out = false
+        self.next = self.initial_send
+        return Arrival.quiet()
+    }
+    mut self.sample(segment, now)
+    self.una = segment.ack
+    self.hole_from = segment.ack
+    self.state = State.Established
+    self.connect_by = None
+    self.retransmit_at = None
+    self.retransmitting_since = None
+    self.rto_ms = self.rto_ms.max(MIN_RTO_MS)
+    self.window_ack = segment.ack
+    self.ack_now = true
+    return Arrival(established: true, reset: None)
+} Connection.arrived_opening
+
+/// Whether a segment of `length` sequence numbers from `seq` falls in the receive window, as RFC 9293's acceptability test reads.
+fn Connection.acceptable(self, seq: u32, length: u32) -> bool {
+    let window = self.receive_room()
+    let end = self.received.wrapping_add(window)
+    let starts_inside = at_or_after(seq, than: self.received) and before(seq, than: end)
+    if length == 0 {
+        if window == 0 {
+            return seq == self.received
+        }
+        return starts_inside
+    }
+    if window == 0 {
+        return false
+    }
+    let last = seq.wrapping_add(length - 1)
+    return starts_inside or (at_or_after(last, than: self.received) and before(last, than: end))
+} Connection.acceptable
+
+/// Whether the segment's timestamp falls before the most recent one taken, which PAWS of RFC 7323 drops unless it resets.
+fn Connection.stale_stamp(self, segment: frames::Segment) -> bool {
+    if not self.stamps or (segment.flags & frames::RST) != 0 {
+        return false
+    }
+    let Some(stamps) = segment.options.timestamp else {
+        return false
+    }
+    return before(stamps.value, than: self.recent_stamp)
+} Connection.stale_stamp
+
+/// Takes the segment's timestamp as the most recent when it does not fall before it and the segment starts at or before the next byte expected.
+fn Connection.take_stamp(mut self, segment: frames::Segment) {
+    let Some(stamps) = segment.options.timestamp else {
+        return
+    }
+    if self.stamps and at_or_after(stamps.value, than: self.recent_stamp) and at_or_after(self.received, than: segment.seq) {
+        self.recent_stamp = stamps.value
+    }
+} Connection.take_stamp
+
+/// Takes the acknowledgement of `segment`, carrying `data_bytes`: the peer's window, its SACK blocks, the bytes and FIN it newly acknowledges with the round-trip sample, congestion control and timers they bring, or a duplicate, then the loss they show.
+fn Connection.take_ack(mut self, segment: frames::Segment, data_bytes: u32, now: u64) {
+    let ack = segment.ack
+    if before(self.sent_max, than: ack) {
+        self.ack_now = true
+        return
+    }
+    if before(ack, than: self.una) {
+        return
+    }
+    let window = u32.widen(segment.window) << u32.widen(self.send_scale)
+    let moved = window != self.peer_window
+    if before(self.window_seq, than: segment.seq) or (self.window_seq == segment.seq and at_or_after(ack, than: self.window_ack)) {
+        self.peer_window = window
+        self.window_seq = segment.seq
+        self.window_ack = ack
+        if window > 0 {
+            self.persist_at = None
+        }
+    }
+    mut self.take_blocks(segment.options)
+    if ack == self.una {
+        if data_bytes == 0 and not moved and self.next != self.una {
+            self.dup_acks += 1
+        }
+    } else {
+        mut self.advance(ack, segment, now)
+    }
+    mut self.detect_loss()
+} Connection.take_ack
+
+/// Starts recovery with fast retransmit at the third duplicate acknowledgement, or once SACK blocks cover three segments past the first unacknowledged byte, as RFC 6675 infers a loss.
+fn Connection.detect_loss(mut self) {
+    if self.recovery.is_some() or self.state == State.Closed or self.una == self.next {
+        return
+    }
+    if self.dup_acks >= DUPLICATE_THRESHOLD or self.sacked_bytes() >= 3 * self.mss {
+        self.recovery = Some(self.next)
+        self.hole_from = self.una
+        mut self.congestion.lost()
+        self.timing = None
+    }
+} Connection.detect_loss
+
+/// Takes an acknowledgement of new sequence numbers up to `ack`.
+fn Connection.advance(mut self, ack: u32, segment: frames::Segment, now: u64) {
+    var units = ack.wrapping_sub(self.una)
+    if self.una == self.initial_send {
+        units -= 1
+    }
+    let acked = units.min(self.sending.length)
+    mut self.sending.drop_front(acked)
+    self.una = ack
+    if before(self.next, than: ack) {
+        self.next = ack
+    }
+    let fin_acked = self.fin_acked()
+    if before(self.hole_from, than: ack) {
+        self.hole_from = ack
+    }
+    mut self.sacked.retain(fn(block: frames::Block) => before(ack, than: block.right))
+    mut self.sample(segment, now)
+    match self.recovery {
+        Some(point) => {
+            if at_or_after(ack, than: point) {
+                self.recovery = None
+                self.dup_acks = 0
+            } else {
+                self.hole_from = ack
+            }
+        }
+        None => {
+            self.dup_acks = 0
+            mut self.congestion.acked(bytes: acked, now, rtt_ms: self.srtt_ms)
+        }
+    }
+    if self.una == self.sent_max {
+        self.retransmit_at = None
+        self.retransmitting_since = None
+    } else {
+        self.retransmit_at = Some(now + self.rto_ms)
+        self.retransmitting_since = Some(now)
+    }
+    if fin_acked {
+        mut self.fin_acknowledged(now)
+    }
+} Connection.advance
+
+/// Moves on once the peer acknowledged the FIN: `FIN-WAIT-2` from `FIN-WAIT-1`, `TIME-WAIT` from `CLOSING`, `CLOSED` from `LAST-ACK`.
+fn Connection.fin_acknowledged(mut self, now: u64) {
+    match self.state {
+        State.FinWait1 => {
+            self.state = State.FinWait2
+        }
+        State.Closing => {
+            self.state = State.TimeWait
+            self.time_wait_until = Some(now + TIME_WAIT_MS)
+        }
+        State.LastAck => mut self.end(Ending.Closed)
+        else => {
+        }
+    }
+} Connection.fin_acknowledged
+
+/// Takes a round-trip sample from the segment's timestamp echo, else from the segment being timed once acknowledged, and recomputes the retransmission timeout as RFC 6298 does.
+fn Connection.sample(mut self, segment: frames::Segment, now: u64) {
+    var rtt: Option[u64] = None
+    match segment.options.timestamp {
+        Some(stamps) => {
+            if self.stamps and stamps.echo != 0 {
+                rtt = Some(u64.widen(u32.truncate(now).wrapping_sub(stamps.echo)))
+            }
+        }
+        None => {
+        }
+    }
+    match self.timing {
+        Some(timed) => {
+            if at_or_after(segment.ack, than: timed.seq) {
+                if rtt.is_none() {
+                    rtt = Some(now.saturating_sub(timed.sent_ms))
+                }
+                self.timing = None
+            }
+        }
+        None => {
+        }
+    }
+    let Some(measured) = rtt else {
+        return
+    }
+    if measured > MAX_RTO_MS {
+        return
+    }
+    if self.srtt_ms == 0 {
+        self.srtt_ms = measured.max(1)
+        self.rttvar_ms = measured / 2
+    } else {
+        let deviation = match measured > self.srtt_ms {
+            true => measured - self.srtt_ms
+            false => self.srtt_ms - measured
+        }
+        self.rttvar_ms = (self.rttvar_ms * 3 + deviation) / 4
+        self.srtt_ms = (self.srtt_ms * 7 + measured) / 8
+    }
+    self.rto_ms = (self.srtt_ms + (4 * self.rttvar_ms).max(1)).max(MIN_RTO_MS).min(MAX_RTO_MS)
+} Connection.sample
+
+/// Takes the SACK blocks of `options` into the scoreboard, merging overlapping ones, when SACK was agreed.
+fn Connection.take_blocks(mut self, options: frames::Options) {
+    if not self.sack {
+        return
+    }
+    for index in 0..<usize.widen(options.block_count) {
+        let block = options.blocks[index]
+        if before(block.left, than: self.una) or at_or_after(block.left, than: block.right) or before(self.sent_max, than: block.right) {
+            continue
+        }
+        mut self.merge_block(block)
+    }
+} Connection.take_blocks
+
+fn Connection.merge_block(mut self, block: frames::Block) {
+    var merged = block
+    var at: usize = 0
+    while at < self.sacked.len() {
+        let held = self.sacked[at]
+        if before(merged.right, than: held.left) or before(held.right, than: merged.left) {
+            at += 1
+            continue
+        }
+        if before(held.left, than: merged.left) {
+            merged.left = held.left
+        }
+        if before(merged.right, than: held.right) {
+            merged.right = held.right
+        }
+        discard mut self.sacked.remove(at)
+    }
+    var place: usize = 0
+    while place < self.sacked.len() and before(self.sacked[place].left, than: merged.left) {
+        place += 1
+    }
+    mut self.sacked.insert(place, value: merged)
+} Connection.merge_block
+
+/// Whether the peer acknowledged the FIN.
+fn Connection.fin_acked(self) -> bool {
+    return match self.fin_at {
+        Some(at) => at_or_after(self.una, than: at.wrapping_add(1))
+        None => false
+    }
+} Connection.fin_acked
+
+/// The bytes the scoreboard holds as SACKed.
+pub fn Connection.sacked_bytes(self) -> u32 {
+    var total: u32 = 0
+    for block in self.sacked {
+        total += block.right.wrapping_sub(block.left)
+    }
+    return total
+} Connection.sacked_bytes
+
+/// Takes data from `seq` within the receive window: in order onto the readable bytes, acknowledged after a second segment or `DELAYED_ACK_MS`, and at once when it fills a gap; ahead of the next byte expected, held and acknowledged at once.
+fn Connection.take_data(mut self, seq: u32, data: Untrusted[Slice[u8]], now: u64, alloc: mem::Alloc) {
+    let length = u32.truncate(data.byte_len())
+    var skip: u32 = 0
+    var start = seq
+    if before(seq, than: self.received) {
+        skip = self.received.wrapping_sub(seq)
+        if skip >= length {
+            self.ack_now = true
+            return
+        }
+        start = self.received
+    }
+    let room = self.receive_room()
+    let offset = start.wrapping_sub(self.received)
+    if offset >= room {
+        self.ack_now = true
+        return
+    }
+    let count = (length - skip).min(room - offset)
+    let Some(from) = data.split_at(usize.widen(skip)) else {
+        return
+    }
+    let piece = from.tail.copy_prefix(usize.widen(count), alloc)
+    if offset > 0 {
+        mut self.hold_ahead(Ahead(seq: start, data: take piece))
+        self.ack_now = true
+        return
+    }
+    let filled = self.ahead.len() > 0
+    mut self.readable.push(take piece)
+    self.readable_bytes += count
+    self.received = self.received.wrapping_add(count)
+    mut self.merge_ahead(alloc)
+    self.unacked_segments += 1
+    if filled or self.unacked_segments >= 2 {
+        self.ack_now = true
+    } else if self.ack_due.is_none() {
+        self.ack_due = Some(now + DELAYED_ACK_MS)
+    }
+} Connection.take_data
+
+/// Holds data received ahead of the next byte expected, in sequence order, unless data from the same byte is held.
+fn Connection.hold_ahead(mut self, take ahead: Ahead) {
+    var place: usize = 0
+    while place < self.ahead.len() and before(self.ahead[place].seq, than: ahead.seq) {
+        place += 1
+    }
+    if place < self.ahead.len() and self.ahead[place].seq == ahead.seq {
+        return
+    }
+    self.ahead_bytes += u32.truncate(ahead.data.byte_len())
+    mut self.ahead.insert(place, value: take ahead)
+} Connection.hold_ahead
+
+/// Moves the data held ahead that the next byte expected now reaches onto the readable bytes.
+fn Connection.merge_ahead(mut self, alloc: mem::Alloc) {
+    while self.ahead.len() > 0 and at_or_after(self.received, than: self.ahead[0].seq) {
+        let Ahead(seq: seq, data: data) = mut self.ahead.remove(0)
+        let length = u32.truncate(data.byte_len())
+        self.ahead_bytes -= length
+        let end = seq.wrapping_add(length)
+        if at_or_after(self.received, than: end) {
+            continue
+        }
+        let skip = self.received.wrapping_sub(seq)
+        let Some(parts) = data.view().split_at(usize.widen(skip)) else {
+            continue
+        }
+        var rest = Untrusted.of(mem::Bytes.empty(alloc))
+        mut rest.append(parts.tail)
+        self.readable_bytes += length - skip
+        mut self.readable.push(take rest)
+        self.received = end
+    }
+} Connection.merge_ahead
+
+/// Takes a FIN at `at`, once every byte before it arrived: the peer's side closes, acknowledged at once, `CLOSE-WAIT` from `ESTABLISHED`, `CLOSING` or `TIME-WAIT` from `FIN-WAIT-1`, `TIME-WAIT` from `FIN-WAIT-2`; a FIN again is acknowledged again.
+fn Connection.take_fin(mut self, at: u32, now: u64) {
+    if self.fin_received {
+        self.ack_now = true
+        if self.state == State.TimeWait {
+            self.time_wait_until = Some(now + TIME_WAIT_MS)
+        }
+        return
+    }
+    if at != self.received {
+        return
+    }
+    self.received = self.received.wrapping_add(1)
+    self.fin_received = true
+    self.ack_now = true
+    match self.state {
+        State.Established => {
+            self.state = State.CloseWait
+        }
+        State.FinWait1 => {
+            if self.fin_acked() {
+                self.state = State.TimeWait
+                self.time_wait_until = Some(now + TIME_WAIT_MS)
+            } else {
+                self.state = State.Closing
+            }
+        }
+        State.FinWait2 => {
+            self.state = State.TimeWait
+            self.time_wait_until = Some(now + TIME_WAIT_MS)
+        }
+        else => {
+        }
+    }
+} Connection.take_fin

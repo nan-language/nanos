@@ -6,8 +6,13 @@ const PRINCIPAL_RECORD_TYPE: Str = "os::PrincipalRecord"
 /// The type of the records of `/sys/grants`.
 const GRANT_TYPE: Str = "os::Grant"
 
-/// The grants a scan of `/sys/grants` reads at once.
+/// The grants a scan of `/sys/grants` reads at once, and the principal records a scan of `/sys/principals` does.
 const GRANTS_SCANNED: u32 = 256
+
+const PRINCIPALS_SCANNED: u32 = 256
+
+/// The prologue of the link's Noise handshakes.
+pub const LINK_PROLOGUE: Str = "nanos link 1"
 
 /// What `keys` serves.
 pub protocol Keys {
@@ -41,6 +46,8 @@ pub protocol Keys {
     pub fn set_pin(principal: ident::Principal, pin: text::String) fails KeysFailure limits restorable
     /// Checks the console PIN `pin` of `principal` against its tag in constant time; 5 wrong ones in a row lock it for 10 min.
     pub fn check_pin(principal: ident::Principal, pin: text::String) fails KeysFailure limits traceless
+    /// Answers message 1 `message` of a Noise_IK handshake of the link with the link key: message 2, its payload the identity key's `handshake` signature of the handshake hash before it, with the initiator's static key, the final handshake hash and the keys of the transport messages; `net.unknown-key` on a claimed machine when the initiator's key is the X25519 form of no principal's key, `request.invalid-operand` when the message does not decrypt.
+    pub fn handshake(message: mem::Bytes) -> Handshake fails KeysFailure limits traceless
     /// The public half of the audit key.
     pub fn audit_key() -> Array[u8, 32] fails KeysFailure limits traceless
     /// The `anchor` signature by the audit key of the anchor covering the audit entry `seq`, whose hash is `head`, taken at `time` in the boot `boot`, with the public half of the key that signed it.
@@ -66,6 +73,7 @@ pub closed enum KeysFailure derives Eq, Render, Encode {
     PinWrong
     PinLocked
     Claimed
+    UnknownKey
     Store(store::service::Failure)
 } KeysFailure
 
@@ -90,6 +98,15 @@ pub closed struct Anchored derives Copy, Eq, Encode {
     pub boot: u64
     pub key: Array[u8, 32]
 } Anchored
+
+/// What `handshake` gives: message 2, the initiator's static key, the final handshake hash, and the keys of the transport messages the link receives and sends.
+pub closed struct Handshake derives Eq, Encode {
+    pub message: mem::Bytes
+    pub initiator: Array[u8, 32]
+    pub hash: Array[u8, 32]
+    pub receiving: Array[u8, 32]
+    pub sending: Array[u8, 32]
+} Handshake
 
 /// The signature of an anchor and the public half of the audit key that made it.
 pub closed struct AnchorSignature derives Copy, Eq, Encode {
@@ -135,6 +152,7 @@ pub fn KeysFailure.code(self) -> text::Fixed[32] {
         KeysFailure.PinWrong => text::Fixed[32].of("policy.pin-wrong")
         KeysFailure.PinLocked => text::Fixed[32].of("policy.pin-locked")
         KeysFailure.Claimed => text::Fixed[32].of("policy.already-claimed")
+        KeysFailure.UnknownKey => text::Fixed[32].of("net.unknown-key")
         KeysFailure.Store(failure) => failure.code()
     }
 } KeysFailure.code
@@ -271,6 +289,82 @@ pub fn verify(
     }
     return Err(KeysFailure.BadSignature)
 } verify
+
+/// Answers the handshake's message 1 `message` with the machine's keys `held` and the ephemeral key `ephemeral`, as the operation `handshake` states.
+pub fn handshake(
+    principals: store::service::View,
+    held: Held,
+    ephemeral: Array[u8, 32],
+    message: Slice[u8],
+    alloc: mem::Alloc,
+    ) -> Result[Handshake, KeysFailure] fails task::Cancelled uses wait {
+    let Some(responder) = crypto::Responder.read(local: crypto::Key.of(held.link_static), prologue: LINK_PROLOGUE.as_bytes(), message, alloc) else {
+        return Err(KeysFailure.InvalidOperand)
+    }
+    let initiator = responder.initiator
+    match first try await known_initiator(principals, initiator, alloc) {
+        Ok(true) => {
+        }
+        Ok(false) => return Err(KeysFailure.UnknownKey)
+        Err(failure) => return Err(take failure)
+    }
+    let Some(replying) = take responder.reply(ephemeral: crypto::Key.of(ephemeral), alloc) else {
+        return Err(KeysFailure.InvalidOperand)
+    }
+    let object = ident::HashValue.of_object(ident::Kind.Handshake, bytes: replying.hash.view())
+    let signature = core::crypto::SecretKey.of_seed(held.link_identity).sign(object.bytes.view())
+    let responded = take replying.finish(payload: signature.bytes.view(), alloc)
+    let crypto::Responded(message: reply, hash: hash, receiving: receiving, sending: sending) = responded
+    return Ok(Handshake(message: take reply, initiator: initiator, hash: hash, receiving: receiving.key_bytes(), sending: sending.key_bytes()))
+} handshake
+
+/// Whether the X25519 key `initiator` may open a handshake: on an unclaimed machine any may, on a claimed one only the X25519 form of a principal's current key.
+fn known_initiator(principals: store::service::View, initiator: Array[u8, 32], alloc: mem::Alloc) -> Result[bool, KeysFailure] fails task::Cancelled uses wait {
+    let claimed = match first try await record_of(principals, principal: ident::Principal(text: text::Fixed[64].of("owner")), alloc) {
+        Ok(record) => record.key.is_some()
+        Err(KeysFailure.UnknownName) => false
+        Err(failure) => return Err(take failure)
+    }
+    if not claimed {
+        return Ok(true)
+    }
+    var from = text::String.empty(alloc)
+    loop {
+        let listed = match first attempt await principals.scan(ident::Path(text: text::String.of("/", alloc)), from: text::String.of(from.as_str(), alloc), to: text::String.empty(alloc), limit: PRINCIPALS_SCANNED, alloc) {
+            Ok(found) => found
+            Err(store::service::ViewError.Cancelled(cancelled)) => fail cancelled
+            Err(store::service::ViewError.Failed(failure)) => return Err(KeysFailure.Store(take failure))
+            Err(_) => return Err(KeysFailure.Unavailable)
+        }
+        var read: u32 = 0
+        for child in take listed {
+            let path = child.path.text.as_str()
+            let Some(name) = path.slice_bytes(last_slash(path) + 1, end: path.byte_len()) else {
+                continue
+            }
+            if name == from.as_str() {
+                continue
+            }
+            read += 1
+            from = text::String.of(name, alloc)
+            let Some(value) = child.value else {
+                continue
+            }
+            match attempt mem::wire::Codec[os::PrincipalRecord].decode(value.view(), alloc) {
+                Ok(record) => match first record.key {
+                    Some(key) if crypto::montgomery_of(key) == initiator => return Ok(true)
+                    else => {
+                    }
+                }
+                Err(_) => {
+                }
+            }
+        }
+        if read == 0 {
+            return Ok(false)
+        }
+    }
+} known_initiator
 
 /// Verifies that `key` is a key of `principal` for NaN's signatures of the purpose `kind`, as the operation `verify_key` states.
 pub fn verify_key(

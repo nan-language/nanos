@@ -1,0 +1,486 @@
+//! Interfaces: each `Nic` device the stack runs on, with its link, its addresses and the probes before their use, its neighbours, the routers and DNS servers it learned, and its configuration protocols.
+
+/// How long a resolved neighbour stays reachable, how long an unresolved one is tried, how often, and the packets it holds meanwhile.
+const REACHABLE_MS: u64 = 30_000
+
+const RESOLVE_TRIES: u32 = 3
+
+const RESOLVE_MS: u64 = 1_000
+
+const HELD_PACKETS: usize = 4
+
+/// A neighbour's state: resolving with its tries, or reachable until a time.
+pub closed enum Resolving derives Copy, Eq, Encode {
+    Incomplete(tries: u32)
+    Reachable
+} Resolving
+
+/// A neighbour: its address, its link-layer address once known, its state, when it next needs attention, and the packets waiting for its resolution.
+pub closed struct Neighbour derives Encode {
+    pub address: frames::Address
+    pub mac: Option[frames::Mac]
+    pub state: Resolving
+    pub due_ms: u64
+    pub held: mem::List[mem::Bytes]
+} Neighbour
+
+/// An address of the interface: its prefix, origin and state, when it stops being preferred and valid, the probes sent before its use and when the next is due, and the identifier generation of a SLAAC address.
+pub closed struct Assigned derives Copy, Eq, Encode {
+    pub prefix: frames::Prefix
+    pub origin: Origin
+    pub state: AddressState
+    pub preferred_until: Option[u64]
+    pub valid_until: Option[u64]
+    pub probes: u32
+    pub probe_due: Option[u64]
+    pub counter: u8
+} Assigned
+
+/// A route the interface learned: its destination, its gateway, `::` or `0.0.0.0` for one on the link, its origin, and when it expires.
+pub closed struct Learned derives Copy, Eq, Encode {
+    pub destination: frames::Prefix
+    pub gateway: frames::Address
+    pub origin: Origin
+    pub until: Option[u64]
+} Learned
+
+/// A DNS server the interface learned, from DHCP or router advertisements, and when it expires.
+pub closed struct Server derives Copy, Eq, Encode {
+    pub address: frames::Address
+    pub until: Option[u64]
+} Server
+
+/// An interface: its number and name, its medium, link-layer address, guest context id on vsock, device MTU, the MTU in use and its queues, its settings, its link, its addresses, neighbours, learned routes and servers, its DHCP and SLAAC state, the multicast groups it joined, and the code of its failure.
+pub closed struct Interface derives Encode {
+    pub id: u32
+    pub name: text::String
+    pub medium: devices::Medium
+    pub mac: frames::Mac
+    pub cid: u64
+    pub device_mtu: u32
+    pub mtu: u32
+    pub queues: u16
+    pub settings: InterfaceSettings
+    pub link: devices::LinkState
+    pub addresses: mem::List[Assigned]
+    pub neighbours: mem::List[Neighbour]
+    pub routes: mem::List[Learned]
+    pub servers: mem::List[Server]
+    pub dhcp: Dhcp
+    pub slaac: Slaac
+    pub groups: mem::List[frames::Address]
+    pub failure: Option[text::String]
+} Interface
+
+/// Whether the interface carries traffic: enabled with its link up.
+pub fn Interface.running(self) -> bool = self.settings.enabled and self.link.up
+
+/// The earliest deadline of the interface's timers.
+pub fn Interface.deadline(self) -> Option[u64] {
+    var earliest = sooner(self.dhcp.deadline(), right: self.slaac.deadline())
+    for assigned in self.addresses {
+        earliest = sooner(earliest, right: sooner(assigned.probe_due, right: sooner(assigned.preferred_until, right: assigned.valid_until)))
+    }
+    for neighbour in self.neighbours {
+        earliest = sooner(earliest, right: Some(neighbour.due_ms))
+    }
+    for route in self.routes {
+        earliest = sooner(earliest, right: route.until)
+    }
+    for server in self.servers {
+        earliest = sooner(earliest, right: server.until)
+    }
+    return earliest
+} Interface.deadline
+
+/// The interface's usable address of the family of `toward` for traffic to it: a preferred one on its prefix, else a preferred one of its scope, link-local for a link-local destination; `None` when none is usable.
+pub fn Interface.source_for(self, toward: frames::Address) -> Option[frames::Address] {
+    var chosen: Option[frames::Address] = None
+    for assigned in self.addresses {
+        if assigned.state != AddressState.Preferred or assigned.prefix.address.is_v4() != toward.is_v4() {
+            continue
+        }
+        if assigned.prefix.address.is_link_local() != toward.is_link_local() {
+            continue
+        }
+        if assigned.prefix.holds(toward) {
+            return Some(assigned.prefix.address)
+        }
+        if chosen.is_none() {
+            chosen = Some(assigned.prefix.address)
+        }
+    }
+    return chosen
+} Interface.source_for
+
+/// Whether `address` is one of the interface's addresses not failed.
+pub fn Interface.owns(self, address: frames::Address) -> bool {
+    return self.addresses.position(fn(assigned: Assigned) => assigned.prefix.address == address and assigned.state != AddressState.Failed).is_some()
+} Interface.owns
+
+/// The interface at `id`'s place among the stack's interfaces.
+pub fn Stack.interface_at(self, id: u32) -> Option[usize] {
+    return self.interfaces.position(fn(each: Interface) => each.id == id)
+} Stack.interface_at
+
+/// Takes the `Nic` device `name` describes by `info` as an interface, its link down until told otherwise; gives its number.
+pub fn Stack.attach(mut self, name: Str, info: devices::NicInfo, now: u64, alloc: mem::Alloc) -> u32 {
+    let id = self.next_interface
+    self.next_interface += 1
+    let settings = self.settings.of(name)
+    var cid: u64 = 0
+    if info.medium == devices::Medium.Vsock and info.address.len() == 8 {
+        cid = info.address.view().u64_le(0)
+    }
+    var mtu = info.mtu_bytes
+    match settings.mtu {
+        Some(wanted) => {
+            if wanted >= 576 and wanted < mtu {
+                mtu = wanted
+            }
+        }
+        None => {
+        }
+    }
+    let lease = self.kept_lease(name)
+    mut self.interfaces.push(Interface(id: id, name: text::String.of(name, alloc), medium: info.medium, mac: frames::Mac.of(info.address.view()), cid: cid, device_mtu: info.mtu_bytes, mtu: mtu, queues: info.queues.max(1), settings: settings, link: devices::LinkState(up: false, full_duplex: true), addresses: mem::List.empty(alloc), neighbours: mem::List.empty(alloc), routes: mem::List.empty(alloc), servers: mem::List.empty(alloc), dhcp: Dhcp.fresh(lease, alloc), slaac: Slaac.fresh(), groups: mem::List.empty(alloc), failure: None))
+    return id
+} Stack.attach
+
+/// Takes the interface `id` away: its flows lose their interface, ending as unreachable, and its addresses go.
+pub fn Stack.detach(mut self, id: u32, now: u64, alloc: mem::Alloc) {
+    let Some(index) = self.interface_at(id) else {
+        return
+    }
+    mut self.take_down(index, now, alloc)
+    let gone = mut self.interfaces.remove(index)
+    mut self.lose_interface(gone.id, now, alloc)
+} Stack.detach
+
+/// Takes the interface's new link state `state`: up, it starts its address configuration; down, it drops its addresses but its static ones' records, its neighbours and the leases' use.
+pub fn Stack.link_changed(mut self, id: u32, state: devices::LinkState, now: u64, random: sys::Random, alloc: mem::Alloc) {
+    let Some(index) = self.interface_at(id) else {
+        return
+    }
+    if self.interfaces[index].link == state {
+        return
+    }
+    let was = self.interfaces[index].running()
+    self.interfaces[index].link = state
+    mut self.notices.push(Notice.LinkChanged(nic: text::String.of(self.interfaces[index].name.as_str(), alloc), state: state))
+    if self.interfaces[index].running() and not was {
+        mut self.bring_up(index, now, random, alloc)
+    } else if was and not self.interfaces[index].running() {
+        mut self.take_down(index, now, alloc)
+    }
+} Stack.link_changed
+
+/// Starts the interface's address configuration as its settings ask: static addresses probed, DHCP from its kept lease, SLAAC from its link-local address; a vsock interface needs none.
+pub fn Stack.bring_up(mut self, index: usize, now: u64, random: sys::Random, alloc: mem::Alloc) {
+    self.interfaces[index].failure = None
+    if self.interfaces[index].medium == devices::Medium.Vsock {
+        return
+    }
+    let settings = self.interfaces[index].settings
+    match settings.ipv4 {
+        Mode.Fixed(address: address, gateway: gateway) => mut self.assign(index, prefix: address, origin: Origin.Static, gateway, now, alloc)
+        Mode.Learned => mut self.start_dhcp(index, now, random, alloc)
+        Mode.Off => {
+        }
+    }
+    match settings.ipv6 {
+        Mode.Off => {
+        }
+        else => mut self.start_ipv6(index, now, random, alloc)
+    }
+} Stack.bring_up
+
+/// Moves the running interface's family, IPv4 when `v4`, from the mode `held` to `wanted`: a static address whose gateway alone changes stays with its new default route; otherwise the family's addresses, but a link-local one IPv6 keeps unless turned off, go with their routes and servers, its DHCP lease released or its SLAAC state cleared, and the family starts in its new mode.
+fn Stack.change_mode(
+    mut self,
+    index: usize,
+    v4: bool,
+    held: Mode,
+    wanted: Mode,
+    now: u64,
+    random: sys::Random,
+    alloc: mem::Alloc,
+    ) {
+    match held {
+        Mode.Fixed(address: was, gateway: _) => match first wanted {
+            Mode.Fixed(address: address, gateway: gateway) if address == was => {
+                mut self.interfaces[index].routes.retain(fn(route: Learned) => route.origin != Origin.Static or route.destination.address.is_v4() != v4 or route.destination.length != 0)
+                match gateway {
+                    Some(router) => mut self.learn_route(index, route: Learned(destination: frames::Prefix(address: any_address(v4), length: 0), gateway: router, origin: Origin.Static, until: None))
+                    None => {
+                    }
+                }
+                return
+            }
+            else => {
+            }
+        }
+        else => {
+        }
+    }
+    if v4 and held == Mode.Learned {
+        mut self.release_lease(index, now, random, alloc)
+    }
+    let keep_link_local = not v4 and wanted != Mode.Off
+    var at: usize = 0
+    while at < self.interfaces[index].addresses.len() {
+        let address = self.interfaces[index].addresses[at].prefix.address
+        if address.is_v4() != v4 or (keep_link_local and address.is_link_local()) {
+            at += 1
+            continue
+        }
+        mut self.unassign(index, address, now, alloc)
+    }
+    mut self.interfaces[index].routes.retain(fn(route: Learned) => route.destination.address.is_v4() != v4)
+    mut self.interfaces[index].servers.retain(fn(server: Server) => server.address.is_v4() != v4)
+    if v4 {
+        mut self.interfaces[index].dhcp.stop()
+        match wanted {
+            Mode.Fixed(address: address, gateway: gateway) => mut self.assign(index, prefix: address, origin: Origin.Static, gateway, now, alloc)
+            Mode.Learned => mut self.start_dhcp(index, now, random, alloc)
+            Mode.Off => {
+            }
+        }
+        return
+    }
+    self.interfaces[index].slaac = Slaac.fresh()
+    if wanted != Mode.Off {
+        mut self.start_ipv6(index, now, random, alloc)
+    }
+} Stack.change_mode
+
+/// The unspecified address of the family, IPv4 when `v4`.
+fn any_address(v4: bool) -> frames::Address {
+    if v4 {
+        return frames::v4(a: 0, b: 0, c: 0, d: 0)
+    }
+    return frames::Address.Ipv6(Array[u8, 16].filled(0))
+} any_address
+
+/// Stops the interface's address configuration: its addresses go with their routes, its neighbours and learned servers, the flows through them ending as unreachable.
+pub fn Stack.take_down(mut self, index: usize, now: u64, alloc: mem::Alloc) {
+    while self.interfaces[index].addresses.len() > 0 {
+        let assigned = self.interfaces[index].addresses[0]
+        mut self.unassign(index, address: assigned.prefix.address, now, alloc)
+    }
+    mut self.interfaces[index].neighbours.truncate(0)
+    mut self.interfaces[index].routes.truncate(0)
+    mut self.interfaces[index].servers.truncate(0)
+    mut self.interfaces[index].groups.truncate(0)
+    mut self.interfaces[index].dhcp.stop()
+    self.interfaces[index].slaac = Slaac.fresh()
+} Stack.take_down
+
+/// Adds `prefix` as an address of `origin`, tentative while it is probed, with `gateway` as its default route once it is preferred.
+pub fn Stack.assign(
+    mut self,
+    index: usize,
+    prefix: frames::Prefix,
+    origin: Origin,
+    gateway: Option[frames::Address],
+    now: u64,
+    alloc: mem::Alloc,
+    ) {
+    if self.interfaces[index].owns(prefix.address) {
+        return
+    }
+    mut self.interfaces[index].addresses.push(Assigned(prefix: prefix, origin: origin, state: AddressState.Tentative, preferred_until: None, valid_until: None, probes: 0, probe_due: Some(now), counter: 0))
+    match gateway {
+        Some(router) => {
+            var any = frames::v4(a: 0, b: 0, c: 0, d: 0)
+            if not prefix.address.is_v4() {
+                any = frames::Address.Ipv6(Array[u8, 16].filled(0))
+            }
+            mut self.learn_route(index, route: Learned(destination: frames::Prefix(address: any, length: 0), gateway: router, origin: origin, until: None))
+        }
+        None => {
+        }
+    }
+} Stack.assign
+
+/// Removes the address `address` of the interface with the routes through it, ending the flows from it as unreachable.
+pub fn Stack.unassign(mut self, index: usize, address: frames::Address, now: u64, alloc: mem::Alloc) {
+    let Some(at) = self.interfaces[index].addresses.position(fn(assigned: Assigned) => assigned.prefix.address == address) else {
+        return
+    }
+    let gone = mut self.interfaces[index].addresses.remove(at)
+    if gone.state != AddressState.Tentative and gone.state != AddressState.Failed {
+        mut self.notices.push(Notice.AddressRemoved(nic: text::String.of(self.interfaces[index].name.as_str(), alloc), address: gone.prefix, origin: gone.origin))
+    }
+    mut self.interfaces[index].routes.retain(fn(route: Learned) => route.origin != gone.origin or route.gateway.is_v4() != address.is_v4())
+    mut self.lose_address(address, now, alloc)
+} Stack.unassign
+
+/// Makes the probed address preferred, telling it added.
+pub fn Stack.prefer(mut self, index: usize, at: usize, alloc: mem::Alloc) {
+    self.interfaces[index].addresses[at].state = AddressState.Preferred
+    self.interfaces[index].addresses[at].probe_due = None
+    let assigned = self.interfaces[index].addresses[at]
+    mut self.notices.push(Notice.AddressAdded(nic: text::String.of(self.interfaces[index].name.as_str(), alloc), address: assigned.prefix, origin: assigned.origin))
+} Stack.prefer
+
+/// Records the route `route`, replacing one of the same destination, gateway and origin.
+pub fn Stack.learn_route(mut self, index: usize, route: Learned) {
+    mut self.interfaces[index].routes.retain(fn(held: Learned) => not (held.destination == route.destination and held.gateway == route.gateway and held.origin == route.origin))
+    mut self.interfaces[index].routes.push(route)
+} Stack.learn_route
+
+/// The neighbour `address` of the interface, its link-layer address once known.
+pub fn Interface.neighbour_mac(self, address: frames::Address) -> Option[frames::Mac] {
+    for neighbour in self.neighbours {
+        if neighbour.address == address {
+            return neighbour.mac
+        }
+    }
+    return None
+} Interface.neighbour_mac
+
+/// Records that `address` is at `mac`, sending the packets it held; `create` adds it when it is unknown.
+pub fn Stack.learn_neighbour(mut self, index: usize, address: frames::Address, mac: frames::Mac, create: bool, now: u64, alloc: mem::Alloc) {
+    let found = self.interfaces[index].neighbours.position(fn(neighbour: Neighbour) => neighbour.address == address)
+    let Some(at) = found else {
+        if create {
+            mut self.interfaces[index].neighbours.push(Neighbour(address: address, mac: Some(mac), state: Resolving.Reachable, due_ms: now + REACHABLE_MS, held: mem::List.empty(alloc)))
+        }
+        return
+    }
+    self.interfaces[index].neighbours[at].mac = Some(mac)
+    self.interfaces[index].neighbours[at].state = Resolving.Reachable
+    self.interfaces[index].neighbours[at].due_ms = now + REACHABLE_MS
+    let id = self.interfaces[index].id
+    let source = self.interfaces[index].mac
+    let ethertype = match address.is_v4() {
+        true => frames::IPV4_TYPE
+        false => frames::IPV6_TYPE
+    }
+    while self.interfaces[index].neighbours[at].held.len() > 0 {
+        let packet = mut self.interfaces[index].neighbours[at].held.remove(0)
+        mut self.transmit(id, queue: 0, frame: frames::ethernet_frame(destination: mac, source, ethertype, payload: packet.view(), alloc), alloc)
+    }
+} Stack.learn_neighbour
+
+/// Sends the IP packet `packet` to the neighbour `next_hop` on the interface at `index`, through queue `queue`: at once when its link-layer address is known, else held while it is resolved, the first packet starting the resolution.
+pub fn Stack.send_to_neighbour(mut self, index: usize, next_hop: frames::Address, queue: u16, take packet: mem::Bytes, now: u64, alloc: mem::Alloc) {
+    let id = self.interfaces[index].id
+    let source = self.interfaces[index].mac
+    let ethertype = match next_hop.is_v4() {
+        true => frames::IPV4_TYPE
+        false => frames::IPV6_TYPE
+    }
+    if next_hop.is_multicast() {
+        var destination = frames::Mac.broadcast()
+        if not next_hop.is_v4() {
+            destination = frames::multicast_mac(next_hop)
+        }
+        mut self.transmit(id, queue, frame: frames::ethernet_frame(destination, source, ethertype, payload: packet.view(), alloc), alloc)
+        return
+    }
+    match self.interfaces[index].neighbour_mac(next_hop) {
+        Some(mac) => {
+            mut self.transmit(id, queue, frame: frames::ethernet_frame(destination: mac, source, ethertype, payload: packet.view(), alloc), alloc)
+            return
+        }
+        None => {
+        }
+    }
+    let found = self.interfaces[index].neighbours.position(fn(neighbour: Neighbour) => neighbour.address == next_hop)
+    match found {
+        Some(at) => {
+            if self.interfaces[index].neighbours[at].held.len() < HELD_PACKETS {
+                mut self.interfaces[index].neighbours.at_mut(at).held.push(take packet)
+            }
+        }
+        None => {
+            var held = mem::List[mem::Bytes].empty(alloc)
+            mut held.push(take packet)
+            mut self.interfaces[index].neighbours.push(Neighbour(address: next_hop, mac: None, state: Resolving.Incomplete(tries: 1), due_ms: now + RESOLVE_MS, held: take held))
+            mut self.solicit(index, target: next_hop, alloc)
+        }
+    }
+} Stack.send_to_neighbour
+
+/// Asks for the link-layer address of `target`: an ARP request for IPv4, a neighbour solicitation for IPv6.
+fn Stack.solicit(mut self, index: usize, target: frames::Address, alloc: mem::Alloc) {
+    if target.is_v4() {
+        mut self.arp_request(index, target, alloc)
+    } else {
+        mut self.neighbour_solicitation(index, target, alloc)
+    }
+} Stack.solicit
+
+/// Runs the neighbours' timers: an unresolved one is asked again, up to `RESOLVE_TRIES`, then dropped with its packets, the flows waiting on it ending as unreachable; a reachable one is forgotten once its time ends.
+pub fn Stack.neighbour_timers(mut self, index: usize, now: u64, alloc: mem::Alloc) {
+    var at: usize = 0
+    while at < self.interfaces[index].neighbours.len() {
+        let neighbour_due = self.interfaces[index].neighbours[at].due_ms
+        if neighbour_due > now {
+            at += 1
+            continue
+        }
+        let address = self.interfaces[index].neighbours[at].address
+        match self.interfaces[index].neighbours[at].state {
+            Resolving.Incomplete(tries: tries) => {
+                if tries < RESOLVE_TRIES {
+                    self.interfaces[index].neighbours[at].state = Resolving.Incomplete(tries: tries + 1)
+                    self.interfaces[index].neighbours[at].due_ms = now + RESOLVE_MS
+                    mut self.solicit(index, target: address, alloc)
+                    at += 1
+                    continue
+                }
+                discard mut self.interfaces[index].neighbours.remove(at)
+                mut self.unreachable_through(address, now, alloc)
+            }
+            Resolving.Reachable => {
+                discard mut self.interfaces[index].neighbours.remove(at)
+            }
+        }
+    }
+} Stack.neighbour_timers
+
+/// Runs the timers of the interface at `index`: its neighbours', its addresses' probes and lifetimes, its routes' and servers' lifetimes, and its DHCP and SLAAC state.
+pub fn Stack.interface_timers(mut self, index: usize, now: u64, random: sys::Random, alloc: mem::Alloc) {
+    mut self.neighbour_timers(index, now, alloc)
+    mut self.probe_timers(index, now, alloc)
+    mut self.lifetime_timers(index, now, alloc)
+    mut self.dhcp_timers(index, now, random, alloc)
+    mut self.slaac_timers(index, now, random, alloc)
+} Stack.interface_timers
+
+/// Ends the addresses, routes and servers whose lifetime passed, and deprecates the addresses no longer preferred.
+fn Stack.lifetime_timers(mut self, index: usize, now: u64, alloc: mem::Alloc) {
+    var at: usize = 0
+    while at < self.interfaces[index].addresses.len() {
+        let assigned = self.interfaces[index].addresses[at]
+        if reached(assigned.valid_until, now) {
+            mut self.unassign(index, address: assigned.prefix.address, now, alloc)
+            continue
+        }
+        if reached(assigned.preferred_until, now) and assigned.state == AddressState.Preferred {
+            self.interfaces[index].addresses[at].state = AddressState.Deprecated
+            self.interfaces[index].addresses[at].preferred_until = None
+        }
+        at += 1
+    }
+    mut self.interfaces[index].routes.retain(fn(route: Learned) => not reached(route.until, now))
+    mut self.interfaces[index].servers.retain(fn(server: Server) => not reached(server.until, now))
+} Stack.lifetime_timers
+
+/// Runs the probes of the tentative addresses: ARP probes for IPv4 as RFC 5227 spaces them, one neighbour solicitation for IPv6, the address preferred once its probes passed unanswered.
+fn Stack.probe_timers(mut self, index: usize, now: u64, alloc: mem::Alloc) {
+    for at in 0..<self.interfaces[index].addresses.len() {
+        let assigned = self.interfaces[index].addresses[at]
+        if assigned.state != AddressState.Tentative or not reached(assigned.probe_due, now) {
+            continue
+        }
+        if assigned.prefix.address.is_v4() {
+            mut self.probe_v4(index, at, now, alloc)
+        } else {
+            mut self.probe_v6(index, at, now, alloc)
+        }
+    }
+} Stack.probe_timers

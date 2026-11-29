@@ -1,0 +1,262 @@
+//! virtio-vsock streams of Virtio 1.2 §5.10 on a vsock interface: connection requests to opened ports answered, data carried within the peer's credit, credit updates as the reader drains, shutdowns and resets.
+
+/// The receive buffer a stream offers its peer as credit.
+const STREAM_BUFFER: u32 = 4_194_304
+
+/// The drained bytes after which a stream tells its peer its credit again.
+const CREDIT_STEP: u32 = 65_536
+
+/// A vsock stream: the bytes received for reads, the bytes waiting for the peer's credit, the bytes sent and the peer's buffer and forwarded count it last stated, the bytes the reader drained and the count last told, and the shutdowns of each side.
+pub closed struct Stream derives Encode {
+    pub readable: mem::List[Untrusted[mem::Bytes]]
+    pub readable_bytes: u32
+    pub sending: tcp::Queue
+    pub sent: u32
+    pub peer_buffer: u32
+    pub peer_forwarded: u32
+    pub forwarded: u32
+    pub told: u32
+    pub peer_done: bool
+    pub done: bool
+} Stream
+
+/// The bytes a write may add: the buffer's room.
+pub fn Stream.room(self) -> u32 {
+    if self.done {
+        return 0
+    }
+    return STREAM_BUFFER - self.sending.length
+} Stream.room
+
+/// The header of a stream packet of `operation` from the flow's local end to its peer.
+fn Stream.header(self, flow: Flow, operation: u16, flags: u32) -> frames::VsockHeader {
+    return frames::VsockHeader(source_cid: flow.local.cid, destination_cid: flow.peer.cid, source_port: flow.local.port, destination_port: flow.peer.port, length: 0, kind: frames::STREAM, operation: operation, flags: flags, buffer: STREAM_BUFFER, forwarded: self.forwarded)
+} Stream.header
+
+/// Takes a packet the vsock interface at `index` received: a request to an opened port opens a stream answered with a response, waiting for `accept`; a packet of a stream goes to it; anything else for the guest gets a reset.
+pub fn Stack.vsock_in(mut self, index: usize, packet: Untrusted[Slice[u8]], now: u64, alloc: mem::Alloc) {
+    let Ok(header) = attempt frames::vsock_header(packet) else {
+        return
+    }
+    let cid = self.interfaces[index].cid
+    if header.destination_cid != cid or header.kind != frames::STREAM {
+        return
+    }
+    let Some(parts) = packet.split_at(frames::VSOCK_HEADER_BYTES) else {
+        return
+    }
+    let Some(payload) = parts.tail.prefix(usize.widen(header.length)) else {
+        return
+    }
+    let local = Endpoint(address: frames::v4(a: 0, b: 0, c: 0, d: 0), port: header.destination_port, cid: cid)
+    let peer = Endpoint(address: frames::v4(a: 0, b: 0, c: 0, d: 0), port: header.source_port, cid: header.source_cid)
+    match self.flows.position(fn(flow: Flow) => flow.kind == Kind.Vsock and flow.local == local and flow.peer == peer and flow.ending.is_none()) {
+        Some(at) => mut self.stream_packet(at, header, payload, now, alloc)
+        None => {
+            if header.operation == frames::VSOCK_REQUEST {
+                mut self.stream_requested(index, local, peer, header, alloc)
+            } else if header.operation != frames::VSOCK_RST {
+                mut self.vsock_reset_to(index, local, peer, alloc)
+            }
+        }
+    }
+} Stack.vsock_in
+
+/// Opens the stream a request asks of an opened port, answered with a response and waiting for `accept`; a request to a closed port or past the backlog gets a reset.
+fn Stack.stream_requested(mut self, index: usize, local: Endpoint, peer: Endpoint, header: frames::VsockHeader, alloc: mem::Alloc) {
+    let held_interface = self.interfaces[index].id
+    let opened = self.ports.position(fn(each: Opened) => u32.widen(each.port) == local.port)
+    let Some(port) = opened else {
+        mut self.vsock_reset_to(index, local, peer, alloc)
+        return
+    }
+    if self.ports[port].waiting.len() >= BACKLOG {
+        mut self.vsock_reset_to(index, local, peer, alloc)
+        return
+    }
+    var flow = mut self.new_flow(kind: Kind.Vsock, nic: held_interface, queue: 0, local, peer, alloc)
+    flow.inbound = Some(self.ports[port].port)
+    flow.waiting = true
+    flow.stream = Some(Stream(readable: mem::List.empty(alloc), readable_bytes: 0, sending: tcp::Queue.empty(alloc), sent: 0, peer_buffer: header.buffer, peer_forwarded: header.forwarded, forwarded: 0, told: 0, peer_done: false, done: false))
+    let id = flow.id
+    mut self.flows.push(take flow)
+    mut self.ports.at_mut(port).waiting.push(id)
+    mut self.stream_send(at: self.flows.len() - 1, operation: frames::VSOCK_RESPONSE, flags: 0, payload: b"", alloc)
+} Stack.stream_requested
+
+/// Sends a reset from `local` to `peer` on the vsock interface at `index`.
+fn Stack.vsock_reset_to(mut self, index: usize, local: Endpoint, peer: Endpoint, alloc: mem::Alloc) {
+    let header = frames::VsockHeader(source_cid: local.cid, destination_cid: peer.cid, source_port: local.port, destination_port: peer.port, length: 0, kind: frames::STREAM, operation: frames::VSOCK_RST, flags: 0, buffer: 0, forwarded: 0)
+    let id = self.interfaces[index].id
+    mut self.transmit(id, queue: 0, frame: frames::vsock_packet(header, payload: b"", alloc), alloc)
+} Stack.vsock_reset_to
+
+/// Sends a packet of `operation` and `flags` carrying `payload` on the stream of the flow at `at`.
+fn Stack.stream_send(mut self, at: usize, operation: u16, flags: u32, payload: Slice[u8], alloc: mem::Alloc) {
+    let flow_interface = self.flows[at].nic
+    let Some(stream) = self.flows[at].stream else {
+        return
+    }
+    let header = stream.header(self.flows[at], operation, flags)
+    if operation == frames::VSOCK_RW or operation == frames::VSOCK_CREDIT_UPDATE or operation == frames::VSOCK_RESPONSE {
+        mut self.told_credit(at)
+    }
+    mut self.transmit(flow_interface, queue: 0, frame: frames::vsock_packet(header, payload, alloc), alloc)
+} Stack.stream_send
+
+/// The stream of the flow at `at`, taken out to work on; `None` for a flow without one.
+fn Stack.taken_stream(mut self, at: usize) -> Option[Stream] {
+    return mut self.flows.at_mut(at).stream.extract()
+} Stack.taken_stream
+
+/// Records that the stream told its peer its forwarded count.
+fn Stack.told_credit(mut self, at: usize) {
+    let Some(held) = mut self.taken_stream(at) else {
+        return
+    }
+    var stream = held
+    stream.told = stream.forwarded
+    self.flows[at].stream = Some(take stream)
+} Stack.told_credit
+
+/// Takes a packet of the stream of the flow at `at`: data for reads, the peer's credit, a credit request answered, a shutdown or a reset.
+fn Stack.stream_packet(mut self, at: usize, header: frames::VsockHeader, payload: Untrusted[Slice[u8]], now: u64, alloc: mem::Alloc) {
+    let Some(held) = mut self.taken_stream(at) else {
+        return
+    }
+    var stream = held
+    stream.peer_buffer = header.buffer
+    stream.peer_forwarded = header.forwarded
+    if header.operation == frames::VSOCK_RW and not stream.peer_done and payload.byte_len() > 0 {
+        mut stream.readable.push(payload.copy_prefix(payload.byte_len(), alloc))
+        stream.readable_bytes += u32.truncate(payload.byte_len())
+    }
+    if header.operation == frames::VSOCK_SHUTDOWN and (header.flags & frames::SHUTDOWN_SEND) != 0 {
+        stream.peer_done = true
+    }
+    self.flows[at].stream = Some(take stream)
+    if header.operation == frames::VSOCK_RW {
+        self.flows[at].received_bytes += u64.widen(payload.byte_len())
+    }
+    if header.operation == frames::VSOCK_RST {
+        mut self.end_flow(at, ending: FlowEnding.Reset, alloc)
+        mut self.collect(alloc)
+        return
+    }
+    if header.operation == frames::VSOCK_CREDIT_REQUEST {
+        mut self.stream_send(at, operation: frames::VSOCK_CREDIT_UPDATE, flags: 0, payload: b"", alloc)
+    }
+    mut self.stream_flush(at, alloc)
+    mut self.stream_finish(at, alloc)
+} Stack.stream_packet
+
+/// Sends the stream's waiting bytes within the peer's credit, packets of at most the interface's MTU.
+fn Stack.stream_flush(mut self, at: usize, alloc: mem::Alloc) {
+    let mtu = match self.interface_at(self.flows[at].nic) {
+        Some(index) => self.interfaces[index].mtu
+        None => return
+    }
+    loop {
+        let Some(stream) = self.flows[at].stream else {
+            return
+        }
+        let in_flight = stream.sent.wrapping_sub(stream.peer_forwarded)
+        let credit = stream.peer_buffer.saturating_sub(in_flight)
+        let size = stream.sending.length.min(credit).min(mtu)
+        if size == 0 {
+            return
+        }
+        let data = stream.sending.copy(start: 0, count: size, alloc)
+        let Some(taken) = mut self.taken_stream(at) else {
+            return
+        }
+        var moved = taken
+        mut moved.sending.drop_front(size)
+        moved.sent = moved.sent.wrapping_add(size)
+        self.flows[at].stream = Some(take moved)
+        mut self.stream_send(at, operation: frames::VSOCK_RW, flags: 0, payload: data.view(), alloc)
+    }
+} Stack.stream_flush
+
+/// Ends the stream once both sides shut down and no byte waits: a reset closes it on the peer's side too.
+fn Stack.stream_finish(mut self, at: usize, alloc: mem::Alloc) {
+    let Some(stream) = self.flows[at].stream else {
+        return
+    }
+    if stream.done and stream.peer_done and stream.sending.length == 0 {
+        mut self.stream_send(at, operation: frames::VSOCK_RST, flags: 0, payload: b"", alloc)
+        mut self.end_flow(at, ending: FlowEnding.Closed, alloc)
+        mut self.collect(alloc)
+    }
+} Stack.stream_finish
+
+/// Up to `max` bytes the stream received, the peer told its credit again once `CREDIT_STEP` bytes drained; `None` while none waits and the peer did not shut down.
+pub fn Stack.stream_read(mut self, at: usize, max: u32, alloc: mem::Alloc) -> Option[Untrusted[mem::Bytes]] {
+    var taken = Untrusted.of(mem::Bytes.empty(alloc))
+    let Some(held) = mut self.taken_stream(at) else {
+        return Some(take taken)
+    }
+    var stream = held
+    if stream.readable_bytes == 0 and not stream.peer_done {
+        self.flows[at].stream = Some(take stream)
+        return None
+    }
+    while stream.readable.len() > 0 and u32.truncate(taken.byte_len()) < max {
+        let left = usize.widen(max) - taken.byte_len()
+        let chunk = mut stream.readable.remove(0)
+        if chunk.byte_len() <= left {
+            mut taken.append(chunk.view())
+            continue
+        }
+        let Some(parts) = chunk.view().split_at(left) else {
+            break
+        }
+        mut taken.append(parts.head)
+        var rest = Untrusted.of(mem::Bytes.empty(alloc))
+        mut rest.append(parts.tail)
+        mut stream.readable.insert(0, value: take rest)
+    }
+    let count = u32.truncate(taken.byte_len())
+    stream.readable_bytes -= count
+    stream.forwarded = stream.forwarded.wrapping_add(count)
+    let tell = stream.forwarded.wrapping_sub(stream.told) >= CREDIT_STEP
+    self.flows[at].stream = Some(take stream)
+    if tell {
+        mut self.stream_send(at, operation: frames::VSOCK_CREDIT_UPDATE, flags: 0, payload: b"", alloc)
+    }
+    return Some(take taken)
+} Stack.stream_read
+
+/// The bytes of `data` the stream takes, sent within the peer's credit.
+pub fn Stack.stream_write(mut self, at: usize, data: Slice[u8], alloc: mem::Alloc) -> u32 {
+    let Some(held) = mut self.taken_stream(at) else {
+        return 0
+    }
+    var stream = held
+    let taken = u32.truncate(data.len()).min(stream.room())
+    match data.prefix(usize.widen(taken)) {
+        Some(accepted) => mut stream.sending.push(accepted, alloc)
+        None => {
+        }
+    }
+    self.flows[at].stream = Some(take stream)
+    mut self.stream_flush(at, alloc)
+    return taken
+} Stack.stream_write
+
+/// Shuts the stream's sending side down once its bytes went, as `close` asks.
+pub fn Stack.stream_shutdown(mut self, at: usize, alloc: mem::Alloc) {
+    let Some(held) = mut self.taken_stream(at) else {
+        return
+    }
+    var stream = held
+    stream.done = true
+    self.flows[at].stream = Some(take stream)
+    mut self.stream_send(at, operation: frames::VSOCK_SHUTDOWN, flags: frames::SHUTDOWN_SEND | frames::SHUTDOWN_RECEIVE, payload: b"", alloc)
+    mut self.stream_finish(at, alloc)
+} Stack.stream_shutdown
+
+/// Resets the stream.
+pub fn Stack.stream_reset(mut self, at: usize, alloc: mem::Alloc) {
+    mut self.stream_send(at, operation: frames::VSOCK_RST, flags: 0, payload: b"", alloc)
+} Stack.stream_reset

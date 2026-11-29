@@ -1,0 +1,862 @@
+//! Flows: TCP connections, UDP associations with one peer and vsock streams, the ports `Listen` capabilities open with the connections waiting there to be accepted and the datagrams they receive, SYN cookies beyond a full backlog, ICMP errors reaching the flow of the packet they quote, and the operations the component carries out on flows.
+
+/// The connections that wait at a port for `accept`; beyond them, SYN cookies answer.
+pub const BACKLOG: usize = 128
+
+/// The bytes of datagrams a flow or port holds for its receives.
+const DATAGRAM_BYTES: u32 = 4_194_304
+
+/// The span of a SYN cookie's time slot.
+const COOKIE_SLOT_MS: u64 = 64_000
+
+/// The ephemeral ports of active opens.
+const FIRST_EPHEMERAL: u32 = 49_152
+
+const EPHEMERAL_PORTS: u32 = 16_384
+
+/// What a flow carries.
+pub closed enum Kind derives Copy, Eq, Encode {
+    Tcp
+    Udp
+    Vsock
+} Kind
+
+/// An end of a flow: its IP address and port, or for vsock its context id and port.
+pub closed struct Endpoint derives Copy, Eq, Encode {
+    pub address: frames::Address
+    pub port: u32
+    pub cid: u64
+} Endpoint
+
+/// A datagram received at a port, with the peer that sent it.
+pub closed struct Received derives Encode {
+    pub peer: Endpoint
+    pub data: Untrusted[mem::Bytes]
+} Received
+
+/// A flow: its number and kind, the interface and queue it runs on, its ends, the port it arrived at for an inbound one and whether it still waits there for `accept`, its TCP connection, the datagrams it holds, its vsock stream, the bytes it sent and received, how it ended, and whether its holder let it go.
+pub closed struct Flow derives Encode {
+    pub id: u64
+    pub kind: Kind
+    pub nic: u32
+    pub queue: u16
+    pub local: Endpoint
+    pub peer: Endpoint
+    pub inbound: Option[u16]
+    pub waiting: bool
+    pub connection: Option[tcp::Connection]
+    pub datagrams: mem::List[Untrusted[mem::Bytes]]
+    pub datagram_bytes: u32
+    pub stream: Option[Stream]
+    pub sent_bytes: u64
+    pub received_bytes: u64
+    pub ending: Option[FlowEnding]
+    pub released: bool
+} Flow
+
+/// A port a `Listen` capability opened: its number, the grant behind it, the inbound connections waiting for `accept`, and the datagrams waiting for `receive`.
+pub closed struct Opened derives Encode {
+    pub port: u16
+    pub grant: u64
+    pub waiting: mem::List[u64]
+    pub datagrams: mem::List[Received]
+    pub datagram_bytes: u32
+} Opened
+
+/// The earliest deadline of the flow's timers.
+pub fn Flow.deadline(self) -> Option[u64] {
+    return match self.connection {
+        Some(connection) => connection.deadline()
+        None => None
+    }
+} Flow.deadline
+
+/// Whether the flow is established and carries data.
+pub fn Flow.established(self) -> bool {
+    return match self.kind {
+        Kind.Tcp => match self.connection {
+            Some(connection) => connection.state != tcp::State.SynSent and connection.state != tcp::State.SynReceived and connection.state != tcp::State.Closed
+            None => false
+        }
+        Kind.Udp => self.ending.is_none()
+        Kind.Vsock => self.ending.is_none()
+    }
+} Flow.established
+
+/// The connection of the flow at `at`, taken out to work on; `None` for a flow without one.
+fn Stack.taken_connection(mut self, at: usize) -> Option[tcp::Connection] {
+    return mut self.flows.at_mut(at).connection.extract()
+} Stack.taken_connection
+
+/// Whether the flow's TCP connection, if any, reached `CLOSED`.
+fn Flow.connection_closed(self) -> bool {
+    return match self.connection {
+        Some(held) => held.state == tcp::State.Closed
+        None => true
+    }
+} Flow.connection_closed
+
+/// The flow at `id`'s place among the stack's flows.
+pub fn Stack.flow_at(self, id: u64) -> Option[usize] {
+    return self.flows.position(fn(each: Flow) => each.id == id)
+} Stack.flow_at
+
+/// A fresh flow numbered after the others.
+fn Stack.new_flow(mut self, kind: Kind, nic: u32, queue: u16, local: Endpoint, peer: Endpoint, alloc: mem::Alloc) -> Flow {
+    let id = self.next_flow
+    self.next_flow += 1
+    return Flow(id: id, kind: kind, nic: nic, queue: queue, local: local, peer: peer, inbound: None, waiting: false, connection: None, datagrams: mem::List.empty(alloc), datagram_bytes: 0, stream: None, sent_bytes: 0, received_bytes: 0, ending: None, released: false)
+} Stack.new_flow
+
+/// The first 32 bits of the keyed BLAKE3 derivation of the stack's secret and `material` under `context`.
+pub fn Stack.keyed(self, context: Str, material: Slice[u8], alloc: mem::Alloc) -> u32 {
+    var held = mem::List[core::Secret[u8]].empty(alloc)
+    for byte in self.secret {
+        mut held.push(core::Secret.of(byte))
+    }
+    for byte in material {
+        mut held.push(core::Secret.of(byte))
+    }
+    let key = crypto::derive_key(context, material: held.view(), alloc)
+    var value: u32 = 0
+    for at in 0..<4usize {
+        value = (value << 8) | u32.widen(key.bytes[at].reveal())
+    }
+    return value
+} Stack.keyed
+
+/// The bytes naming a connection: its ends' addresses and ports.
+fn named_connection(local: Endpoint, peer: Endpoint, alloc: mem::Alloc) -> mem::Bytes {
+    var bytes = local.address.bytes(alloc)
+    mut bytes.append(peer.address.bytes(alloc).view())
+    frames::put_u32(mut bytes, value: local.port)
+    frames::put_u32(mut bytes, value: peer.port)
+    return bytes
+} named_connection
+
+/// The initial sequence number of a connection between `local` and `peer` at `now`, as RFC 6528 forms it: a clock of 4 µs ticks plus a keyed hash of the connection.
+fn Stack.initial_sequence(self, local: Endpoint, peer: Endpoint, now: u64, alloc: mem::Alloc) -> u32 {
+    let named = named_connection(local, peer, alloc)
+    return u32.truncate(now * 250).wrapping_add(self.keyed(context: "NaN OS net initial sequence 1", material: named.view(), alloc))
+} Stack.initial_sequence
+
+/// The queue a flow between `local` and `peer` runs on among `queues`, by the hash of its ends.
+fn queue_of(local: Endpoint, peer: Endpoint, queues: u16) -> u16 {
+    var hash: u32 = local.port.wrapping_mul(31).wrapping_add(peer.port)
+    for at in 0..<16usize {
+        hash = hash.wrapping_mul(31).wrapping_add(u32.widen(peer.address.byte(at)))
+    }
+    return u16.truncate(hash % u32.widen(queues.max(1)))
+} queue_of
+
+/// A local port no flow of `kind` from `local` to `peer` uses, drawn among the ephemeral ports.
+fn Stack.ephemeral_port(self, kind: Kind, local: frames::Address, random: sys::Random) -> u32 {
+    let start = u32.truncate(drawn(random)) % EPHEMERAL_PORTS
+    for step in 0..<EPHEMERAL_PORTS {
+        let port = FIRST_EPHEMERAL + (start + step) % EPHEMERAL_PORTS
+        let used = self.flows.position(fn(flow: Flow) => flow.kind == kind and flow.local.port == port and flow.local.address == local).is_some()
+        if not used {
+            return port
+        }
+    }
+    return FIRST_EPHEMERAL + start
+} Stack.ephemeral_port
+
+/// Opens a TCP connection to `peer` and `port` through its route, connecting by `deadline`; gives its flow, or `Unreachable` when no route leads there.
+pub fn Stack.connect(mut self, peer: frames::Address, port: u16, now: u64, deadline: u64, random: sys::Random, alloc: mem::Alloc) -> Result[u64, FlowEnding] {
+    let Some(hop) = self.route(destination: peer, source: None) else {
+        return Err(FlowEnding.Unreachable)
+    }
+    let local = Endpoint(address: hop.source, port: self.ephemeral_port(kind: Kind.Tcp, local: hop.source, random), cid: 0)
+    let remote = Endpoint(address: peer, port: u32.widen(port), cid: 0)
+    let nic = self.interfaces[hop.index].id
+    let queues = self.interfaces[hop.index].queues
+    let mss = tcp::mss_of(mtu: self.interfaces[hop.index].mtu, v4: peer.is_v4())
+    var flow = mut self.new_flow(kind: Kind.Tcp, nic, queue: queue_of(local, peer: remote, queues), local, peer: remote, alloc)
+    flow.connection = Some(tcp::Connection.connect(initial: self.initial_sequence(local, peer: remote, now, alloc), mss, now, deadline, alloc))
+    let id = flow.id
+    mut self.flows.push(take flow)
+    mut self.flush(at: self.flows.len() - 1, now, alloc)
+    return Ok(id)
+} Stack.connect
+
+/// Opens a UDP association with `peer` and `port` through its route; gives its flow, or `Unreachable` when no route leads there.
+pub fn Stack.open_udp(mut self, peer: frames::Address, port: u16, random: sys::Random, alloc: mem::Alloc) -> Result[u64, FlowEnding] {
+    let Some(hop) = self.route(destination: peer, source: None) else {
+        return Err(FlowEnding.Unreachable)
+    }
+    let local = Endpoint(address: hop.source, port: self.ephemeral_port(kind: Kind.Udp, local: hop.source, random), cid: 0)
+    let nic = self.interfaces[hop.index].id
+    let flow = mut self.new_flow(kind: Kind.Udp, nic, queue: 0, local, peer: Endpoint(address: peer, port: u32.widen(port), cid: 0), alloc)
+    let id = flow.id
+    mut self.flows.push(take flow)
+    return Ok(id)
+} Stack.open_udp
+
+/// Opens `port` for the `Listen` grant `grant`; false when another grant holds it open.
+pub fn Stack.open_port(mut self, port: u16, grant: u64, alloc: mem::Alloc) -> bool {
+    match self.ports.position(fn(each: Opened) => each.port == port) {
+        Some(at) => return self.ports[at].grant == grant
+        None => {
+        }
+    }
+    mut self.ports.push(Opened(port: port, grant: grant, waiting: mem::List.empty(alloc), datagrams: mem::List.empty(alloc), datagram_bytes: 0))
+    return true
+} Stack.open_port
+
+/// Closes `port`, resetting the connections still waiting there.
+pub fn Stack.close_port(mut self, port: u16, now: u64, alloc: mem::Alloc) {
+    let Some(at) = self.ports.position(fn(each: Opened) => each.port == port) else {
+        return
+    }
+    let closed = mut self.ports.remove(at)
+    for flow in closed.waiting {
+        mut self.cut(id: flow, now, alloc)
+    }
+} Stack.close_port
+
+/// The first established connection waiting at `port`, taken off the backlog; `None` while none waits.
+pub fn Stack.accept(mut self, port: u16) -> Option[u64] {
+    let Some(at) = self.ports.position(fn(each: Opened) => each.port == port) else {
+        return None
+    }
+    var index: usize = 0
+    while index < self.ports[at].waiting.len() {
+        let id = self.ports[at].waiting[index]
+        let Some(flow) = self.flow_at(id) else {
+            discard mut self.ports[at].waiting.remove(index)
+            continue
+        }
+        if self.flows[flow].established() {
+            discard mut self.ports[at].waiting.remove(index)
+            self.flows[flow].waiting = false
+            return Some(id)
+        }
+        index += 1
+    }
+    return None
+} Stack.accept
+
+/// The first datagram waiting at `port`, taken.
+pub fn Stack.port_receive(mut self, port: u16) -> Option[Received] {
+    let Some(at) = self.ports.position(fn(each: Opened) => each.port == port) else {
+        return None
+    }
+    if self.ports[at].datagrams.len() == 0 {
+        return None
+    }
+    let taken = mut self.ports[at].datagrams.remove(0)
+    self.ports[at].datagram_bytes -= u32.truncate(taken.data.byte_len())
+    return Some(take taken)
+} Stack.port_receive
+
+/// Up to `max` bytes the flow received; `None` while none waits and it has not ended its input.
+pub fn Stack.read(mut self, id: u64, max: u32, alloc: mem::Alloc) -> Option[Untrusted[mem::Bytes]] {
+    let Some(at) = self.flow_at(id) else {
+        return Some(Untrusted.of(mem::Bytes.empty(alloc)))
+    }
+    match self.flows[at].kind {
+        Kind.Tcp => {
+            let Some(held) = mut self.taken_connection(at) else {
+                return Some(Untrusted.of(mem::Bytes.empty(alloc)))
+            }
+            var connection = held
+            if not connection.has_input() {
+                self.flows[at].connection = Some(take connection)
+                return None
+            }
+            let window_before = connection.window_field(syn: false)
+            let read = mut connection.read(max, alloc)
+            let grew = connection.window_field(syn: false) > window_before.saturating_add(u16.truncate(connection.mss >> u32.widen(connection.receive_scale)))
+            if grew {
+                connection.ack_now = true
+            }
+            self.flows[at].connection = Some(take connection)
+            if grew {
+                mut self.flush(at, now: 0, alloc)
+            }
+            return Some(take read)
+        }
+        Kind.Vsock => return mut self.stream_read(at, max, alloc)
+        Kind.Udp => {
+            if self.flows[at].datagrams.len() == 0 {
+                return None
+            }
+            let taken = mut self.flows[at].datagrams.remove(0)
+            self.flows[at].datagram_bytes -= u32.truncate(taken.byte_len())
+            return Some(take taken)
+        }
+    }
+} Stack.read
+
+/// The bytes of `data` the flow takes for its peer, sent as its windows allow.
+pub fn Stack.write(mut self, id: u64, data: Slice[u8], now: u64, alloc: mem::Alloc) -> u32 {
+    let Some(at) = self.flow_at(id) else {
+        return 0
+    }
+    var taken: u32 = 0
+    match self.flows[at].kind {
+        Kind.Tcp => {
+            let Some(held) = mut self.taken_connection(at) else {
+                return 0
+            }
+            var connection = held
+            taken = mut connection.write(data, alloc)
+            self.flows[at].connection = Some(take connection)
+        }
+        Kind.Vsock => {
+            taken = mut self.stream_write(at, data, alloc)
+        }
+        Kind.Udp => {
+        }
+    }
+    self.flows[at].sent_bytes += u64.widen(taken)
+    mut self.flush(at, now, alloc)
+    return taken
+} Stack.write
+
+/// The bytes a write to the flow may add now.
+pub fn Stack.room(self, id: u64) -> u32 {
+    let Some(at) = self.flow_at(id) else {
+        return 0
+    }
+    return match self.flows[at].kind {
+        Kind.Tcp => match self.flows[at].connection {
+            Some(connection) => connection.room()
+            None => 0
+        }
+        Kind.Vsock => match self.flows[at].stream {
+            Some(stream) => stream.room()
+            None => 0
+        }
+        Kind.Udp => 0
+    }
+} Stack.room
+
+/// Sends the datagram `data` on the UDP flow.
+pub fn Stack.send_datagram(mut self, id: u64, data: Slice[u8], now: u64, alloc: mem::Alloc) -> bool {
+    let Some(at) = self.flow_at(id) else {
+        return false
+    }
+    let local = self.flows[at].local
+    let peer = self.flows[at].peer
+    let queue = self.flows[at].queue
+    let pseudo = frames::Pseudo.of(local.address, destination: peer.address, protocol: frames::UDP_PROTOCOL, length: data.len() + frames::UDP_HEADER_BYTES, alloc)
+    let datagram = frames::udp_datagram(source_port: u16.truncate(local.port), destination_port: u16.truncate(peer.port), payload: data, pseudo, alloc)
+    self.flows[at].sent_bytes += u64.widen(data.len())
+    return mut self.send_ip(source: local.address, destination: peer.address, protocol: frames::UDP_PROTOCOL, payload: datagram.view(), queue, now, alloc)
+} Stack.send_datagram
+
+/// Sends the datagram `data` from `port` to `peer`, as `Listen.reply` does.
+pub fn Stack.port_reply(mut self, port: u16, peer: Endpoint, data: Slice[u8], now: u64, alloc: mem::Alloc) -> bool {
+    let Some(hop) = self.route(destination: peer.address, source: None) else {
+        return false
+    }
+    mut self.send_udp(source: hop.source, destination: peer.address, source_port: port, destination_port: u16.truncate(peer.port), payload: data, now, alloc)
+    return true
+} Stack.port_reply
+
+/// Ends the flow's sending side gracefully, its holder letting it go: a FIN after its data, a vsock shutdown.
+pub fn Stack.close(mut self, id: u64, now: u64, alloc: mem::Alloc) {
+    let Some(at) = self.flow_at(id) else {
+        return
+    }
+    self.flows[at].released = true
+    match self.flows[at].kind {
+        Kind.Tcp => {
+            let Some(held) = mut self.taken_connection(at) else {
+                return
+            }
+            var connection = held
+            mut connection.close()
+            self.flows[at].connection = Some(take connection)
+            mut self.flush(at, now, alloc)
+        }
+        Kind.Vsock => mut self.stream_shutdown(at, alloc)
+        Kind.Udp => mut self.end_flow(at, ending: FlowEnding.Closed, alloc)
+    }
+    mut self.collect(alloc)
+} Stack.close
+
+/// Resets the flow at once, its holder letting it go.
+pub fn Stack.cut(mut self, id: u64, now: u64, alloc: mem::Alloc) {
+    let Some(at) = self.flow_at(id) else {
+        return
+    }
+    self.flows[at].released = true
+    mut self.reset_flow(at, ending: FlowEnding.Abandoned, now, alloc)
+    mut self.collect(alloc)
+} Stack.cut
+
+/// Resets the flow at `at`: a RST to its TCP or vsock peer, and its end as `ending`.
+pub fn Stack.reset_flow(mut self, at: usize, ending: FlowEnding, now: u64, alloc: mem::Alloc) {
+    if self.flows[at].ending.is_some() {
+        return
+    }
+    match self.flows[at].kind {
+        Kind.Tcp => {
+            let local = self.flows[at].local
+            let peer = self.flows[at].peer
+            let queue = self.flows[at].queue
+            let Some(held) = mut self.taken_connection(at) else {
+                return
+            }
+            var connection = held
+            let resets = connection.state != tcp::State.Closed and connection.state != tcp::State.SynSent
+            let seq = connection.next
+            mut connection.end(tcp::Ending.Abandoned)
+            self.flows[at].connection = Some(take connection)
+            if resets {
+                mut self.send_reset(local, peer, seq, ack: None, queue, now, alloc)
+            }
+        }
+        Kind.Vsock => mut self.stream_reset(at, alloc)
+        Kind.Udp => {
+        }
+    }
+    mut self.end_flow(at, ending, alloc)
+} Stack.reset_flow
+
+/// Resets the flow `id` as its grant was revoked, its holder letting it go.
+pub fn Stack.revoke(mut self, id: u64, now: u64, alloc: mem::Alloc) {
+    let Some(at) = self.flow_at(id) else {
+        return
+    }
+    self.flows[at].released = true
+    mut self.reset_flow(at, ending: FlowEnding.Revoked, now, alloc)
+    mut self.collect(alloc)
+} Stack.revoke
+
+/// The opened ports whose grant is none of the grants `live` numbers.
+pub fn Stack.unheld_ports(self, live: Slice[u64], alloc: mem::Alloc) -> mem::List[u16] {
+    var unheld = mem::List[u16].empty(alloc)
+    for opened in self.ports {
+        if live.position(fn(each: u64) => each == opened.grant).is_none() {
+            mut unheld.push(opened.port)
+        }
+    }
+    return unheld
+} Stack.unheld_ports
+
+/// Records that the flow at `at` ended as `ending`, telling it once.
+pub fn Stack.end_flow(mut self, at: usize, ending: FlowEnding, alloc: mem::Alloc) {
+    if self.flows[at].ending.is_some() {
+        return
+    }
+    self.flows[at].ending = Some(ending)
+    mut self.notices.push(Notice.FlowEnded(flow: self.flows[at].id, ending: ending, kind: self.flows[at].kind, local: self.flows[at].local, peer: self.flows[at].peer, sent_bytes: self.flows[at].sent_bytes, received_bytes: self.flows[at].received_bytes))
+} Stack.end_flow
+
+/// Drops the flows whose holder let them go once they ended, a TCP connection once out of `TIME-WAIT`.
+pub fn Stack.collect(mut self, alloc: mem::Alloc) {
+    mut self.flows.retain(fn(each: Flow) => not (each.released and each.ending.is_some() and each.connection_closed()))
+} Stack.collect
+
+/// Ends every flow, as a restart of the stack does.
+pub fn Stack.reset_flows(mut self, alloc: mem::Alloc) {
+    mut self.flows.truncate(0)
+    mut self.ports.truncate(0)
+    mut self.resolutions.truncate(0)
+} Stack.reset_flows
+
+/// Sends what the TCP flow at `at` has to send at `now`, and records its end when it ended.
+pub fn Stack.flush(mut self, at: usize, now: u64, alloc: mem::Alloc) {
+    if self.flows[at].kind != Kind.Tcp {
+        return
+    }
+    let Some(held) = mut self.taken_connection(at) else {
+        return
+    }
+    var connection = held
+    let segments = mut connection.output(now, alloc)
+    let finished = connection.ending
+    self.flows[at].connection = Some(take connection)
+    let local = self.flows[at].local
+    let peer = self.flows[at].peer
+    let queue = self.flows[at].queue
+    for segment in take segments {
+        mut self.send_segment(local, peer, take segment, queue, now, alloc)
+    }
+    match finished {
+        Some(ended) => mut self.end_flow(at, ending: flow_ending(ended), alloc)
+        None => {
+        }
+    }
+} Stack.flush
+
+/// The flow's ending a TCP connection's ending gives.
+fn flow_ending(ending: tcp::Ending) -> FlowEnding {
+    return match ending {
+        tcp::Ending.Closed => FlowEnding.Closed
+        tcp::Ending.Reset => FlowEnding.Reset
+        tcp::Ending.Refused => FlowEnding.Refused
+        tcp::Ending.TimedOut => FlowEnding.TimedOut
+        tcp::Ending.Abandoned => FlowEnding.Abandoned
+    }
+} flow_ending
+
+/// Sends the segment `segment` from `local` to `peer`.
+fn Stack.send_segment(mut self, local: Endpoint, peer: Endpoint, take segment: tcp::Outgoing, queue: u16, now: u64, alloc: mem::Alloc) {
+    let header = frames::Segment(source_port: u16.truncate(local.port), destination_port: u16.truncate(peer.port), seq: segment.seq, ack: segment.ack, data_at: 0, flags: segment.flags, window: segment.window, options: segment.options)
+    let length = frames::TCP_HEADER_BYTES + frames::options_length(segment.options) + segment.data.len()
+    let pseudo = frames::Pseudo.of(local.address, destination: peer.address, protocol: frames::TCP_PROTOCOL, length, alloc)
+    let wire = frames::tcp_segment(header, data: segment.data.view(), pseudo, alloc)
+    discard mut self.send_ip(source: local.address, destination: peer.address, protocol: frames::TCP_PROTOCOL, payload: wire.view(), queue, now, alloc)
+} Stack.send_segment
+
+/// Sends a reset from `local` to `peer` of sequence `seq`, acknowledging `ack` when given.
+fn Stack.send_reset(mut self, local: Endpoint, peer: Endpoint, seq: u32, ack: Option[u32], queue: u16, now: u64, alloc: mem::Alloc) {
+    var flags = frames::RST
+    var acknowledged: u32 = 0
+    match ack {
+        Some(number) => {
+            flags = flags | frames::ACK
+            acknowledged = number
+        }
+        None => {
+        }
+    }
+    mut self.send_segment(local, peer, segment: tcp::Outgoing(seq: seq, ack: acknowledged, flags: flags, window: 0, options: frames::Options.none(), data: mem::Bytes.empty(alloc)), queue, now, alloc)
+} Stack.send_reset
+
+/// Takes a TCP segment the interface received: it goes to its connection; a SYN to an opened port opens one, waiting for `accept`, or beyond the backlog draws a SYN cookie; the ACK of a valid cookie opens one; anything else to a closed port gets a reset.
+pub fn Stack.tcp_in(mut self, index: usize, header: frames::IpHeader, body: Untrusted[Slice[u8]], now: u64, random: sys::Random, alloc: mem::Alloc) {
+    let pseudo = frames::Pseudo.of(header.source, destination: header.destination, protocol: frames::TCP_PROTOCOL, length: body.byte_len(), alloc)
+    let Ok(segment) = attempt frames::tcp(body, pseudo) else {
+        return
+    }
+    let Some(parts) = body.split_at(segment.data_at) else {
+        return
+    }
+    let local = Endpoint(address: header.destination, port: u32.widen(segment.destination_port), cid: 0)
+    let peer = Endpoint(address: header.source, port: u32.widen(segment.source_port), cid: 0)
+    match self.flows.position(fn(flow: Flow) => flow.kind == Kind.Tcp and flow.local == local and flow.peer == peer) {
+        Some(at) => mut self.segment_arrived(at, segment, data: parts.tail, now, alloc)
+        None => mut self.unmatched(index, local, peer, segment, data_bytes: parts.tail.byte_len(), now, alloc)
+    }
+} Stack.tcp_in
+
+/// Hands the segment to the connection of the flow at `at`, sending what it sends in answer.
+fn Stack.segment_arrived(mut self, at: usize, segment: frames::Segment, data: Untrusted[Slice[u8]], now: u64, alloc: mem::Alloc) {
+    let Some(held) = mut self.taken_connection(at) else {
+        return
+    }
+    var connection = held
+    let before = connection.readable_bytes
+    let arrival = mut connection.arrived(segment, data, now, alloc)
+    let gained = connection.readable_bytes.saturating_sub(before)
+    self.flows[at].connection = Some(take connection)
+    self.flows[at].received_bytes += u64.widen(gained)
+    match arrival.reset {
+        Some(reset) => {
+            let local = self.flows[at].local
+            let peer = self.flows[at].peer
+            let queue = self.flows[at].queue
+            mut self.send_reset(local, peer, seq: reset.seq, ack: reset.ack, queue, now, alloc)
+        }
+        None => {
+        }
+    }
+    mut self.flush(at, now, alloc)
+    mut self.collect(alloc)
+} Stack.segment_arrived
+
+/// Takes a segment no connection holds.
+fn Stack.unmatched(mut self, index: usize, local: Endpoint, peer: Endpoint, segment: frames::Segment, data_bytes: usize, now: u64, alloc: mem::Alloc) {
+    let flags = segment.flags
+    if (flags & frames::RST) != 0 {
+        return
+    }
+    let opened = self.ports.position(fn(each: Opened) => u32.widen(each.port) == local.port)
+    match opened {
+        Some(port) => {
+            if (flags & frames::SYN) != 0 and (flags & frames::ACK) == 0 {
+                mut self.open_inbound(index, port, local, peer, syn: segment, now, alloc)
+                return
+            }
+            if (flags & (frames::SYN | frames::ACK)) == frames::ACK {
+                match self.cookie_mss(local, peer, segment, now, alloc) {
+                    Some(mss) => {
+                        mut self.open_from_cookie(index, port, local, peer, segment, mss, now, alloc)
+                        return
+                    }
+                    None => {
+                    }
+                }
+            }
+        }
+        None => {
+        }
+    }
+    var length = u32.truncate(data_bytes)
+    if (flags & frames::SYN) != 0 {
+        length += 1
+    }
+    if (flags & frames::FIN) != 0 {
+        length += 1
+    }
+    if (flags & frames::ACK) != 0 {
+        mut self.send_reset(local, peer, seq: segment.ack, ack: None, queue: 0, now, alloc)
+    } else {
+        mut self.send_reset(local, peer, seq: 0, ack: Some(segment.seq.wrapping_add(length)), queue: 0, now, alloc)
+    }
+} Stack.unmatched
+
+/// Opens the inbound connection a SYN asks of the opened port at `port`, waiting for `accept`; beyond the backlog, answers with a SYN cookie instead.
+fn Stack.open_inbound(mut self, index: usize, port: usize, local: Endpoint, peer: Endpoint, syn: frames::Segment, now: u64, alloc: mem::Alloc) {
+    let nic = self.interfaces[index].id
+    let queues = self.interfaces[index].queues
+    let mss = tcp::mss_of(mtu: self.interfaces[index].mtu, v4: local.address.is_v4())
+    if self.ports[port].waiting.len() >= BACKLOG {
+        mut self.send_cookie(local, peer, syn, mss, now, alloc)
+        return
+    }
+    var flow = mut self.new_flow(kind: Kind.Tcp, nic, queue: queue_of(local, peer, queues), local, peer, alloc)
+    flow.inbound = Some(self.ports[port].port)
+    flow.waiting = true
+    flow.connection = Some(tcp::Connection.accept(syn, initial: self.initial_sequence(local, peer, now, alloc), mss, now, alloc))
+    let id = flow.id
+    mut self.flows.push(take flow)
+    mut self.ports.at_mut(port).waiting.push(id)
+    mut self.flush(at: self.flows.len() - 1, now, alloc)
+} Stack.open_inbound
+
+/// The MSS values a SYN cookie encodes by index.
+fn cookie_mss_value(index: u32) -> u32 {
+    return match index {
+        0 => 536
+        1 => 1_220
+        2 => 1_440
+        else => 1_460
+    }
+} cookie_mss_value
+
+/// The cookie of a connection between `local` and `peer` whose client began at `client`, in the time slot `slot`, for the MSS of index `index`: the slot in its top 5 bits, the index in the next 3, and 24 bits of a keyed hash of the connection, the slot and the client's sequence.
+fn Stack.cookie(self, local: Endpoint, peer: Endpoint, client: u32, slot: u32, index: u32, alloc: mem::Alloc) -> u32 {
+    var named = named_connection(local, peer, alloc)
+    frames::put_u32(mut named, value: client)
+    frames::put_u32(mut named, value: slot)
+    let hash = self.keyed(context: "NaN OS net SYN cookie 1", material: named.view(), alloc)
+    return (slot << 27) | (index << 24) | (hash & 0xFF_FFFF)
+} Stack.cookie
+
+/// Answers the SYN with a SYN-ACK whose initial sequence is its cookie, holding no state.
+fn Stack.send_cookie(mut self, local: Endpoint, peer: Endpoint, syn: frames::Segment, mss: u32, now: u64, alloc: mem::Alloc) {
+    var wanted = mss
+    match syn.options.mss {
+        Some(offered) => {
+            wanted = wanted.min(u32.widen(offered))
+        }
+        None => {
+            wanted = 536
+        }
+    }
+    var index: u32 = 0
+    for candidate in 1..<4u32 {
+        if cookie_mss_value(candidate) <= wanted {
+            index = candidate
+        }
+    }
+    let slot = u32.truncate(now / COOKIE_SLOT_MS) % 32
+    let cookie = self.cookie(local, peer, client: syn.seq, slot, index, alloc)
+    var options = frames::Options.none()
+    options.mss = Some(u16.truncate(cookie_mss_value(index)))
+    mut self.send_segment(local, peer, segment: tcp::Outgoing(seq: cookie, ack: syn.seq.wrapping_add(1), flags: frames::SYN | frames::ACK, window: 0xFFFF, options: options, data: mem::Bytes.empty(alloc)), queue: 0, now, alloc)
+} Stack.send_cookie
+
+/// The MSS the cookie the segment acknowledges encodes, when it is a valid cookie of this slot or the one before; `None` otherwise.
+fn Stack.cookie_mss(self, local: Endpoint, peer: Endpoint, segment: frames::Segment, now: u64, alloc: mem::Alloc) -> Option[u32] {
+    let cookie = segment.ack.wrapping_sub(1)
+    let slot = cookie >> 27
+    let index = (cookie >> 24) & 7
+    let current = u32.truncate(now / COOKIE_SLOT_MS) % 32
+    if index > 3 or (slot != current and slot != (current + 31) % 32) {
+        return None
+    }
+    if self.cookie(local, peer, client: segment.seq.wrapping_sub(1), slot, index, alloc) != cookie {
+        return None
+    }
+    return Some(cookie_mss_value(index))
+} Stack.cookie_mss
+
+/// Opens the established connection a valid cookie's ACK gives, waiting for `accept`.
+fn Stack.open_from_cookie(mut self, index: usize, port: usize, local: Endpoint, peer: Endpoint, segment: frames::Segment, mss: u32, now: u64, alloc: mem::Alloc) {
+    let nic = self.interfaces[index].id
+    let queues = self.interfaces[index].queues
+    var flow = mut self.new_flow(kind: Kind.Tcp, nic, queue: queue_of(local, peer, queues), local, peer, alloc)
+    flow.inbound = Some(self.ports[port].port)
+    flow.waiting = true
+    flow.connection = Some(tcp::Connection.of_cookie(segment, mss, now, alloc))
+    let id = flow.id
+    mut self.flows.push(take flow)
+    mut self.ports.at_mut(port).waiting.push(id)
+} Stack.open_from_cookie
+
+/// Takes a UDP datagram the interface received: a DHCP reply for its client, a DNS answer for a resolution in flight, a datagram for a flow or an opened port; any other to a unicast address gets an ICMP port unreachable within the rate limit.
+pub fn Stack.udp_in(mut self, index: usize, header: frames::IpHeader, body: Untrusted[Slice[u8]], now: u64, random: sys::Random, alloc: mem::Alloc) {
+    let pseudo = frames::Pseudo.of(header.source, destination: header.destination, protocol: frames::UDP_PROTOCOL, length: body.byte_len(), alloc)
+    let Ok(datagram) = attempt frames::udp(body, pseudo) else {
+        return
+    }
+    let Some(parts) = body.split_at(frames::UDP_HEADER_BYTES) else {
+        return
+    }
+    let Some(payload) = parts.tail.prefix(datagram.payload_bytes) else {
+        return
+    }
+    if datagram.destination_port == frames::CLIENT_PORT and datagram.source_port == frames::SERVER_PORT {
+        mut self.dhcp_in(index, message: payload, now, random, alloc)
+        return
+    }
+    let local = Endpoint(address: header.destination, port: u32.widen(datagram.destination_port), cid: 0)
+    let peer = Endpoint(address: header.source, port: u32.widen(datagram.source_port), cid: 0)
+    if datagram.source_port == frames::DNS_PORT and mut self.answered(local, peer, payload, now, random, alloc) {
+        return
+    }
+    match self.flows.position(fn(flow: Flow) => flow.kind == Kind.Udp and flow.local.port == local.port and flow.peer == peer and flow.ending.is_none()) {
+        Some(at) => {
+            if self.flows[at].datagram_bytes + u32.truncate(payload.byte_len()) <= DATAGRAM_BYTES {
+                mut self.flows.at_mut(at).datagrams.push(payload.copy_prefix(payload.byte_len(), alloc))
+                self.flows[at].datagram_bytes += u32.truncate(payload.byte_len())
+                self.flows[at].received_bytes += u64.widen(payload.byte_len())
+            }
+            return
+        }
+        None => {
+        }
+    }
+    match self.ports.position(fn(each: Opened) => u32.widen(each.port) == local.port) {
+        Some(at) => {
+            if self.ports[at].datagram_bytes + u32.truncate(payload.byte_len()) <= DATAGRAM_BYTES {
+                mut self.ports.at_mut(at).datagrams.push(Received(peer: peer, data: payload.copy_prefix(payload.byte_len(), alloc)))
+                self.ports[at].datagram_bytes += u32.truncate(payload.byte_len())
+            }
+            return
+        }
+        None => {
+        }
+    }
+    if header.destination.is_multicast() or not mut self.icmp_allowed(index, now) {
+        return
+    }
+    mut self.port_unreachable(header, body, now, alloc)
+} Stack.udp_in
+
+/// Answers a datagram to a closed port with ICMP port unreachable, quoting its packet's header and first 8 bytes.
+fn Stack.port_unreachable(mut self, header: frames::IpHeader, body: Untrusted[Slice[u8]], now: u64, alloc: mem::Alloc) {
+    let v4 = header.source.is_v4()
+    let quoted_header = frames::ip_packet(frames::Sending(source: header.source, destination: header.destination, protocol: header.protocol, hop_limit: header.hop_limit, identification: 0, fragmentable: true, router_alert: false), payload: b"", fragment: None, alloc)
+    var quoted = quoted_header
+    let Some(head) = body.prefix(body.byte_len().min(8)) else {
+        return
+    }
+    mut quoted.append(frames::echoed(head, alloc).view())
+    let kind = match v4 {
+        true => frames::UNREACHABLE_V4
+        false => frames::UNREACHABLE_V6
+    }
+    let code = match v4 {
+        true => frames::PORT_UNREACHABLE_V4
+        false => frames::PORT_UNREACHABLE_V6
+    }
+    let protocol = match v4 {
+        true => frames::ICMP_PROTOCOL
+        false => frames::ICMPV6_PROTOCOL
+    }
+    let message = frames::icmp_message(kind, code, rest: 0, body: quoted.view(), source: header.destination, destination: header.source, alloc)
+    discard mut self.send_ip(source: header.destination, destination: header.source, protocol, payload: message.view(), queue: 0, now, alloc)
+} Stack.port_unreachable
+
+/// Takes an ICMP error about a packet the stack sent: a smaller MTU lowers the MSS of the TCP flow it quotes, an unreachable peer ends a connection still opening.
+pub fn Stack.icmp_error(mut self, quoted: frames::Quoted, mtu: Option[u32], now: u64, alloc: mem::Alloc) {
+    if quoted.protocol != frames::TCP_PROTOCOL {
+        return
+    }
+    let local = Endpoint(address: quoted.source, port: u32.widen(quoted.source_port), cid: 0)
+    let peer = Endpoint(address: quoted.destination, port: u32.widen(quoted.destination_port), cid: 0)
+    let Some(at) = self.flows.position(fn(flow: Flow) => flow.kind == Kind.Tcp and flow.local == local and flow.peer == peer) else {
+        return
+    }
+    let Some(held) = mut self.taken_connection(at) else {
+        return
+    }
+    var connection = held
+    match mtu {
+        Some(size) => {
+            let lowered = tcp::mss_of(mtu: size.max(576), v4: local.address.is_v4())
+            if lowered < connection.mss {
+                connection.mss = lowered
+            }
+        }
+        None => {
+            if connection.state == tcp::State.SynSent {
+                mut connection.end(tcp::Ending.Refused)
+                self.flows[at].connection = Some(take connection)
+                mut self.end_flow(at, ending: FlowEnding.Unreachable, alloc)
+                return
+            }
+        }
+    }
+    self.flows[at].connection = Some(take connection)
+} Stack.icmp_error
+
+/// Ends the connections still opening toward `address`, whose resolution failed, as unreachable.
+pub fn Stack.unreachable_through(mut self, address: frames::Address, now: u64, alloc: mem::Alloc) {
+    for at in 0..<self.flows.len() {
+        let peer = self.flows[at].peer.address
+        let local = self.flows[at].local.address
+        let opening = match self.flows[at].connection {
+            Some(held) => held.state == tcp::State.SynSent
+            None => false
+        }
+        let through = match self.route(destination: peer, source: Some(local)) {
+            Some(hop) => hop.next_hop == address
+            None => true
+        }
+        if not opening or not (peer == address or through) {
+            continue
+        }
+        let Some(held) = mut self.taken_connection(at) else {
+            continue
+        }
+        var connection = held
+        mut connection.end(tcp::Ending.Refused)
+        self.flows[at].connection = Some(take connection)
+        mut self.end_flow(at, ending: FlowEnding.Unreachable, alloc)
+    }
+} Stack.unreachable_through
+
+/// Resets the flows from `address`, which the interface lost.
+pub fn Stack.lose_address(mut self, address: frames::Address, now: u64, alloc: mem::Alloc) {
+    for at in 0..<self.flows.len() {
+        if self.flows[at].local.address == address and self.flows[at].kind != Kind.Vsock {
+            mut self.reset_flow(at, ending: FlowEnding.Unreachable, now, alloc)
+        }
+    }
+} Stack.lose_address
+
+/// Resets the flows on the interface `id`, which went.
+pub fn Stack.lose_interface(mut self, id: u32, now: u64, alloc: mem::Alloc) {
+    for at in 0..<self.flows.len() {
+        if self.flows[at].nic == id {
+            mut self.reset_flow(at, ending: FlowEnding.Unreachable, now, alloc)
+        }
+    }
+} Stack.lose_interface
+
+/// Runs the flows' timers.
+pub fn Stack.flow_timers(mut self, now: u64, alloc: mem::Alloc) {
+    for at in 0..<self.flows.len() {
+        if not reached(self.flows[at].deadline(), now) {
+            continue
+        }
+        let Some(held) = mut self.taken_connection(at) else {
+            continue
+        }
+        var connection = held
+        mut connection.expire(now)
+        self.flows[at].connection = Some(take connection)
+        mut self.flush(at, now, alloc)
+    }
+    mut self.collect(alloc)
+} Stack.flow_timers

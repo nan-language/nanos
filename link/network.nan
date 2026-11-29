@@ -1,0 +1,431 @@
+//! The vsock and TCP transports: the connections `net` accepts on the link's port through its `Listen` capability, the Noise_IK handshake of a TCP connection through `keys`, and the bytes each connection carries.
+
+/// The bytes one read of a connection asks for.
+const NETWORK_READ_BYTES: u32 = 16_384
+
+/// The longest a TCP connection may take to bring its message 1.
+const HANDSHAKE_WAIT_MS: u64 = 10_000
+
+/// The most handshakes the machine runs in a second, and those of one peer address.
+const HANDSHAKES_PER_SECOND: usize = 100
+
+const PEER_HANDSHAKES_PER_SECOND: usize = 10
+
+/// The most bytes of a transport message's plaintext: a Noise message's 65,535 less its tag.
+const TRANSPORT_PLAIN_BYTES: usize = 65_519
+
+/// The pause after `accept` fails, before the next.
+const ACCEPT_RETRY_MS: u64 = 1_000
+
+/// The end of a vsock or TCP connection: its flow in `net`, its peer's address, the driver of the device it came through, and on TCP, once its handshake ended, its binding and the initiator's static key.
+pub closed struct NetworkEnd derives Encode {
+    pub flow: u64
+    pub peer: text::String
+    pub driver: Option[ident::Moniker]
+    pub binding: Option[ident::HashValue]
+    pub initiator: Option[Array[u8, 32]]
+} NetworkEnd
+
+/// A handshake the machine started: when, in monotonic milliseconds, and the address of its peer.
+pub closed struct Started derives Encode {
+    pub at_ms: u64
+    pub peer: text::String
+} Started
+
+/// Why a handshake failed.
+pub closed enum HandshakeReason derives Copy, Eq, Render, Encode {
+    Timeout
+    UnknownKey
+    Limit
+    Decrypt
+} HandshakeReason
+
+/// The payload of `net.handshake-failed`.
+pub closed struct HandshakeFailed derives Render, Encode {
+    pub peer: text::String
+    pub reason: HandshakeReason
+} HandshakeFailed
+
+/// The cipher sealing the transport messages the link sends on a TCP connection.
+pub open struct Sealing derives Send {
+    connection: u64
+    cipher: crypto::Cipher
+} Sealing
+
+/// The Noise messages of a TCP connection, each after its length as a 2-byte big-endian integer, the bytes of a message not yet whole held for the next read.
+pub closed struct Framing {
+    pub held: mem::Bytes
+} Framing
+
+/// Accepts the connections `net` gives on the link's port for good, posting each, and accepts again `ACCEPT_RETRY_MS` after `accept` fails.
+pub fn accept_network(listen: net::Listen, clock: sys::Clock, out: sys::Outbox[LinkSession], alloc: mem::Alloc) fails task::Cancelled uses wait {
+    loop {
+        match first attempt await listen.accept(alloc) {
+            Ok(accepted) => {
+                discard attempt await out.accepted(take accepted)
+            }
+            Err(net::NetError.Cancelled(cancelled)) => fail cancelled
+            Err(_) => try await clock.sleep(ACCEPT_RETRY_MS)
+        }
+    }
+} accept_network
+
+/// Reads the connection `conn` for good, posting what its lines give for the connection numbered `connection`; on TCP first answering its handshake through `keys`, then opening each transport message. Posts `ended` once the peer closes, the flow fails or a message does not open.
+pub fn read_network(
+    conn: net::Conn,
+    keys: os::Port[keys::Keys],
+    connection: u64,
+    tcp: bool,
+    out: sys::Outbox[LinkSession],
+    alloc: mem::Alloc,
+    ) fails task::Cancelled uses wait {
+    var input = Input.of(console: false, alloc)
+    var framing = Framing(held: mem::Bytes.empty(alloc))
+    var unsealing = mem::List[crypto::Cipher].empty(alloc)
+    loop {
+        let data = match first attempt await conn.read(max: NETWORK_READ_BYTES, alloc) {
+            Ok(read) => read
+            Err(net::NetError.Cancelled(cancelled)) => fail cancelled
+            Err(_) => {
+                discard attempt await out.ended(connection, failure: None)
+                return
+            }
+        }
+        if data.byte_len() == 0 {
+            discard attempt await out.ended(connection, failure: None)
+            return
+        }
+        if not tcp {
+            let lines = mut input.feed(data.view(), alloc)
+            for each in take lines {
+                discard attempt await out.carried(connection, received: take each)
+            }
+            continue
+        }
+        let messages = mut framing.feed(data.view(), alloc)
+        for message in take messages {
+            if unsealing.len() == 0 {
+                match first try await handshake_of(conn, keys, take message, alloc) {
+                    Ok(handshake) => {
+                        mut unsealing.push(crypto::Cipher.of(crypto::Key.of(handshake.receiving)))
+                        discard attempt await out.handshaken(connection, initiator: handshake.initiator, hash: handshake.hash, sending: handshake.sending)
+                    }
+                    Err(failure) => {
+                        discard attempt await out.ended(connection, failure: failure)
+                        return
+                    }
+                }
+                continue
+            }
+            let Some(plain) = mut unsealing.at_mut(0).open(aad: b"", sealed: message.view(), alloc) else {
+                discard attempt await out.ended(connection, failure: Some(HandshakeReason.Decrypt))
+                return
+            }
+            let lines = mut input.feed(Untrusted.of(plain.view()), alloc)
+            for each in take lines {
+                discard attempt await out.carried(connection, received: take each)
+            }
+        }
+    }
+} read_network
+
+/// Has `keys` answer the handshake's message 1 `message` and writes message 2 to `conn`; the reason the handshake failed, `None` when the connection did.
+fn handshake_of(conn: net::Conn, keys: os::Port[keys::Keys], take message: mem::Bytes, alloc: mem::Alloc) -> Result[keys::Handshake, Option[HandshakeReason]] fails task::Cancelled uses wait {
+    var call = sys::Encoded.empty(alloc)
+    let reply = sys::Wire[keys::Keys].handshake(mut call, take message)
+    let handshake = match first attempt await keys.call(take call, reply, alloc) {
+        Ok(given) => given
+        Err(os::PortError.Cancelled(cancelled)) => fail cancelled
+        Err(os::PortError.Failed(keys::KeysFailure.UnknownKey)) => return Err(Some(HandshakeReason.UnknownKey))
+        Err(_) => return Err(Some(HandshakeReason.Decrypt))
+    }
+    var framed = mem::Bytes.empty(alloc)
+    frame(handshake.message.view(), out: mut framed)
+    if not try await write_flow(conn, data: take framed, alloc) {
+        return Err(None)
+    }
+    return Ok(take handshake)
+} handshake_of
+
+/// Writes all of `data` to `conn`, false once the connection fails.
+pub fn write_flow(conn: net::Conn, take data: mem::Bytes, alloc: mem::Alloc) -> bool fails task::Cancelled uses wait {
+    var at: usize = 0
+    while at < data.len() {
+        let Some(parts) = data.view().split_at(at) else {
+            return false
+        }
+        var piece = mem::Bytes.empty(alloc)
+        mut piece.append(parts.tail)
+        let taken = match first attempt await conn.write(take piece, alloc) {
+            Ok(count) => count
+            Err(net::NetError.Cancelled(cancelled)) => fail cancelled
+            Err(_) => return false
+        }
+        if taken == 0 {
+            return false
+        }
+        at += usize.widen(taken)
+    }
+    return true
+} write_flow
+
+/// Closes `conn`, gracefully unless `reset`.
+pub fn end_flow(conn: net::Conn, reset: bool, alloc: mem::Alloc) fails task::Cancelled uses wait {
+    let ended = match reset {
+        true => attempt await conn.reset(alloc)
+        false => attempt await conn.close(alloc)
+    }
+    match ended {
+        Err(net::NetError.Cancelled(cancelled)) => fail cancelled
+        else => {
+        }
+    }
+} end_flow
+
+/// Takes `data`: each message it completes, after its length.
+pub validator fn Framing.feed(mut self, data: Untrusted[Slice[u8]], alloc: mem::Alloc) -> mem::List[mem::Bytes] {
+    for byte in data.inspect() {
+        mut self.held.push(byte)
+    }
+    var messages = mem::List[mem::Bytes].empty(alloc)
+    loop {
+        if self.held.len() < 2 {
+            break
+        }
+        let length = (usize.widen(self.held[0]) << 8) | usize.widen(self.held[1])
+        if self.held.len() < 2 + length {
+            break
+        }
+        let Some(after) = self.held.view().split_at(2) else {
+            break
+        }
+        let Some(parts) = after.tail.split_at(length) else {
+            break
+        }
+        var message = mem::Bytes.empty(alloc)
+        mut message.append(parts.head)
+        var rest = mem::Bytes.empty(alloc)
+        mut rest.append(parts.tail)
+        self.held = rest
+        mut messages.push(take message)
+    }
+    return messages
+} Framing.feed
+
+/// Appends `message` to `out` after its length.
+fn frame(message: Slice[u8], mut out: mem::Bytes) {
+    mut out.push(u8.truncate(message.len() >> 8))
+    mut out.push(u8.truncate(message.len()))
+    mut out.append(message)
+} frame
+
+/// The transport messages sealing `data` for the TCP connection numbered `connection`, each framed; `None` before its handshake ended.
+fn Env.sealed(mut self, connection: u64, data: Slice[u8], alloc: mem::Alloc) -> Option[mem::Bytes] {
+    let Some(at) = self.sealing.position(fn(each: Sealing) => each.connection == connection) else {
+        return None
+    }
+    var out = mem::Bytes.empty(alloc)
+    var offset: usize = 0
+    while offset < data.len() {
+        let end = (offset + TRANSPORT_PLAIN_BYTES).min(data.len())
+        let Some(from) = data.split_at(offset) else {
+            return None
+        }
+        let Some(piece) = from.tail.prefix(end - offset) else {
+            return None
+        }
+        let sealed = mut self.sealing.at_mut(at).cipher.seal(aad: b"", plain: piece, alloc)
+        frame(sealed.view(), mut out)
+        offset = end
+    }
+    return Some(take out)
+} Env.sealed
+
+/// Takes a connection `net` accepted: a vsock connection gets its ready record at once, a TCP one runs its handshake within `HANDSHAKE_WAIT_MS` unless the machine runs its most handshakes; either is reset when the link holds its most connections.
+fn Linker.accepted(mut self, take accepted: net::Accepted, mut env: Env, mut cx: sys::Cx[LinkSession]) {
+    let alloc = env.alloc
+    let Some(listen) = env.listen else {
+        return
+    }
+    let net::Accepted(flow: flow, peer: from, transport: carried_by, driver: driver) = accepted
+    let conn = listen.conn(flow)
+    let tcp = carried_by == net::FlowTransport.Tcp
+    let peer = text::String.of(from.address.as_str(), alloc)
+    if tcp and not mut self.may_handshake(peer.as_str(), now_ms: now_ns(env.clock) / 1_000_000, alloc) {
+        mut self.notify(Notice.HandshakeFailed(HandshakeFailed(peer: take peer, reason: HandshakeReason.Limit)), mut env, mut cx)
+        mut cx.spawn(key: FLOW_CLOSING + flow, run: fn(out: sys::Outbox[LinkSession]) fails task::Cancelled uses wait limits stack 16_384 {
+            try await end_flow(conn, reset: true, alloc)
+        })
+        return
+    }
+    let Some(slot) = self.free_connection_slot() else {
+        mut cx.spawn(key: FLOW_CLOSING + flow, run: fn(out: sys::Outbox[LinkSession]) fails task::Cancelled uses wait limits stack 16_384 {
+            try await end_flow(conn, reset: true, alloc)
+        })
+        return
+    }
+    let number = self.next_connection
+    self.next_connection += 1
+    let transport = match tcp {
+        true => Transport.Tcp
+        false => Transport.Vsock
+    }
+    var connection = Connection.of(number, transport, opener: 0, slot, alloc)
+    connection.network = Some(NetworkEnd(flow: flow, peer: take peer, driver: take driver, binding: None, initiator: None))
+    if not tcp and self.facts.is_some() {
+        mut connection.output.push(self.ready_block(alloc))
+    }
+    mut self.connections.push(take connection)
+    let keys = env.keys
+    mut cx.spawn(key: NETWORK_READING + slot, run: fn(out: sys::Outbox[LinkSession]) fails task::Cancelled uses wait limits stack 65_536 {
+        try await read_network(conn, keys, connection: number, tcp, out, alloc)
+    })
+    if tcp {
+        mut cx.after(ms: HANDSHAKE_WAIT_MS, send: LinkSession.handshake_due(connection: number))
+    }
+    mut self.write(number, mut env, mut cx)
+} Linker.accepted
+
+/// Whether a handshake from `peer` may start at `now_ms`, counting it among those of the latest second when it may.
+fn Linker.may_handshake(mut self, peer: Str, now_ms: u64, alloc: mem::Alloc) -> bool {
+    mut self.handshakes.retain(fn(started: Started) => started.at_ms + 1_000 > now_ms)
+    var from_peer: usize = 0
+    for started in self.handshakes {
+        if started.peer.as_str() == peer {
+            from_peer += 1
+        }
+    }
+    if self.handshakes.len() >= HANDSHAKES_PER_SECOND or from_peer >= PEER_HANDSHAKES_PER_SECOND {
+        return false
+    }
+    mut self.handshakes.push(Started(at_ms: now_ms, peer: text::String.of(peer, alloc)))
+    return true
+} Linker.may_handshake
+
+/// The TCP connection numbered `connection` ended its handshake: it binds to the handshake hash, its writes seal under `sending`, and its ready record goes out.
+fn Linker.handshaken(
+    mut self,
+    take connection: u64,
+    take initiator: Array[u8, 32],
+    take hash: Array[u8, 32],
+    take sending: Array[u8, 32],
+    mut env: Env,
+    mut cx: sys::Cx[LinkSession],
+    ) {
+    let Some(at) = self.connections.position(fn(each: Connection) => each.number == connection) else {
+        return
+    }
+    let Some(end) = self.connections[at].network else {
+        return
+    }
+    let flow = end.flow
+    let peer = text::String.of(end.peer.as_str(), alloc: env.alloc)
+    let driver = match end.driver {
+        Some(moniker) => Some(ident::Moniker(text: moniker.text))
+        None => None
+    }
+    self.connections[at].network = Some(NetworkEnd(flow: flow, peer: take peer, driver: take driver, binding: Some(ident::HashValue.of_object(ident::Kind.Handshake, bytes: hash.view())), initiator: Some(initiator)))
+    mut env.sealing.push(Sealing(connection: connection, cipher: crypto::Cipher.of(crypto::Key.of(sending))))
+    if self.facts.is_some() {
+        let block = self.ready_block(env.alloc)
+        mut self.connections[at].output.insert(0, value: take block)
+    }
+    mut self.write(connection, mut env, mut cx)
+} Linker.handshaken
+
+/// What a line on the network connection numbered `connection` gives.
+fn Linker.carried(mut self, take connection: u64, take received: Received, mut env: Env, mut cx: sys::Cx[LinkSession]) {
+    mut self.take_line(connection, take received, mut env, mut cx)
+} Linker.carried
+
+/// The TCP connection numbered `connection` has waited `HANDSHAKE_WAIT_MS`: it ends unless its handshake ended.
+fn Linker.handshake_due(mut self, take connection: u64, mut env: Env, mut cx: sys::Cx[LinkSession]) {
+    let Some(at) = self.connections.position(fn(each: Connection) => each.number == connection) else {
+        return
+    }
+    match first self.connections[at].network {
+        Some(end) if end.binding.is_none() => mut self.ended(connection, failure: Some(HandshakeReason.Timeout), mut env, mut cx)
+        else => {
+        }
+    }
+} Linker.handshake_due
+
+/// The network connection numbered `connection` ended, its handshake failing for `failure` when one is given: the flow closes, reset after a failure, and its sessions detach.
+fn Linker.ended(mut self, take connection: u64, take failure: Option[HandshakeReason], mut env: Env, mut cx: sys::Cx[LinkSession]) {
+    let alloc = env.alloc
+    let Some(at) = self.connections.position(fn(each: Connection) => each.number == connection) else {
+        return
+    }
+    let Some(end) = self.connections[at].network else {
+        return
+    }
+    match failure {
+        Some(reason) => mut self.notify(Notice.HandshakeFailed(HandshakeFailed(peer: text::String.of(end.peer.as_str(), alloc), reason: reason)), mut env, mut cx)
+        None => {
+        }
+    }
+    mut self.drop_connection(connection, reset: failure.is_some(), mut env, mut cx)
+} Linker.ended
+
+/// Has a keyed task write the next block waiting for the network connection at `at`, sealed into transport messages on TCP once its handshake ended.
+fn Linker.write_network(mut self, at: usize, mut env: Env, mut cx: sys::Cx[LinkSession]) {
+    let alloc = env.alloc
+    let Some(end) = self.connections[at].network else {
+        return
+    }
+    let flow = end.flow
+    let bound = end.binding.is_some()
+    let Some(listen) = env.listen else {
+        return
+    }
+    let number = self.connections[at].number
+    let tcp = self.connections[at].transport == Transport.Tcp
+    if tcp and not bound {
+        return
+    }
+    let data = mut self.connections[at].output.remove(0)
+    var wire = data
+    if tcp {
+        let Some(sealed) = mut env.sealed(number, data: wire.view(), alloc) else {
+            return
+        }
+        wire = sealed
+    }
+    self.connections[at].writing = true
+    let conn = listen.conn(flow)
+    mut cx.spawn(key: WRITING + self.connections[at].slot, run: fn[take wire](out: sys::Outbox[LinkSession]) fails task::Cancelled uses wait limits stack 16_384 {
+        let written = try await write_flow(conn, data: take wire, alloc)
+        discard attempt await out.written(connection: number, lost: not written)
+    })
+} Linker.write_network
+
+/// Whether the connection is a TCP one whose handshake has not ended.
+fn Connection.awaits_handshake(self) -> bool {
+    return match self.network {
+        Some(end) => self.transport == Transport.Tcp and end.binding.is_none()
+        None => false
+    }
+} Connection.awaits_handshake
+
+/// Forgets the sealing cipher of the connection numbered `connection`.
+fn Env.forget_sealing(mut self, connection: u64) {
+    mut self.sealing.retain(fn(each: Sealing) => each.connection != connection)
+} Env.forget_sealing
+
+test frames_split_and_join_across_reads for Framing.feed {
+    let alloc = testing::world().alloc
+    var framing = Framing(held: mem::Bytes.empty(alloc))
+    var wire = mem::Bytes.empty(alloc)
+    frame(b"hello", out: mut wire)
+    frame(b"", out: mut wire)
+    frame(b"world!", out: mut wire)
+    let Some(parts) = wire.view().split_at(4) else {
+        expect false
+        return
+    }
+    let first_read = mut framing.feed(Untrusted.of(take parts.head), alloc)
+    let second_read = mut framing.feed(Untrusted.of(take parts.tail), alloc)
+    expect first_read.len() == 0 and second_read.len() == 3
+    expect second_read[0].view() == b"hello" and second_read[1].len() == 0 and second_read[2].view() == b"world!"
+    expect framing.held.len() == 0
+} frames_split_and_join_across_reads
