@@ -1,7 +1,25 @@
-//! Extraction: `extract <path> as <type>` turns a node's content into a value of a type the link holds, untainted while its family extracts at most `Policy.extraction_bits` an hour from each of the node's origins.
+//! Extraction: `extract <path> as <type> [with <extractor>]` turns a node's content into a value of a type the link holds, through the link's decoder of the type, a model `infer` serves or a bundle run as a job, untainted while its family extracts at most `Policy.extraction_bits` an hour from each of the node's origins and the model.
 
 /// How long an extraction's bits count toward its family's ledger, and an untainted result toward the rule of two, in nanoseconds.
 const LEDGER_NS: i64 = 3_600_000_000_000
+
+/// How long an extractor runs at most, in seconds.
+const EXTRACTOR_S: u32 = 60
+
+/// What turns a node's content into a value: the link's decoder of the type, the model `name` that `infer` serves, or the admitted bundle the full or short form of a code hash, `named`, names.
+enum Extractor {
+    Decoder
+    Model(name: text::String)
+    Bundle(named: text::String)
+} Extractor
+
+/// What an extractor reaches beside the link's View: the port to `infer`, the core's control, the principal it runs for, and the monotonic clock.
+struct Extracting {
+    inference: os::Port[infer::Infer]
+    control: os::Control
+    principal: ident::Principal
+    clock: sys::Clock
+} Extracting
 
 /// An entry of the ledger: the bits a family extracted from the origin label `label` and when, or with no label an untainted result it received.
 pub closed struct Extracted derives Render, Encode {
@@ -29,7 +47,7 @@ pub closed struct TaintExtracted derives Render, Encode {
     pub untainted: bool
 } TaintExtracted
 
-/// `extract <path> as <type>`: a keyed task reads the node through the link's View and decodes it as `<type>`, a record of that type or a blob of its construction text; an extractor `with` a model or a bundle is refused.
+/// `extract <path> as <type> [with model.<name>|<code hash>]`: a keyed task reads the node through the link's View and decodes it as `<type>`, a record of that type or a blob of its construction text, or has the model or the bundle extract it.
 fn Linker.extract(mut self, take request: Request, number: u64, mut env: Env, mut cx: sys::Cx[LinkSession]) {
     let alloc = env.alloc
     let Some(at) = self.running.position(fn(each: Running) => each.number == number) else {
@@ -40,17 +58,24 @@ fn Linker.extract(mut self, take request: Request, number: u64, mut env: Env, mu
         mut self.respond(at, take block, mut env, mut cx)
         return
     }
+    var extractor = Extractor.Decoder
     if request.operands.len() == 5 {
-        let block = self.running[at].failed(Failure.of("taint.extractor-invalid", subject: request.operands[4].as_str(), alloc), alloc)
-        mut self.respond(at, take block, mut env, mut cx)
-        return
+        let named = request.operands[4].as_str()
+        extractor = match named.starts_with("model.") {
+            true => match named.slice_bytes(6, end: named.byte_len()) {
+                Some(model) => Extractor.Model(name: text::String.of(model, alloc))
+                None => Extractor.Decoder
+            }
+            false => Extractor.Bundle(named: text::String.of(named, alloc))
+        }
     }
     let path = text::String.of(request.operands[0].as_str(), alloc)
     let type = text::String.of(request.operands[2].as_str(), alloc)
     let tree = env.tree
+    let reach = Extracting(inference: env.inference, control: env.control, principal: self.principal_of_session(self.running[at].session), clock: env.clock)
     let failed = self.running[at].block(Verdict.Failed, alloc)
-    mut cx.spawn(key: self.key_of(number), run: fn[take path, take type, take failed](out: sys::Outbox[LinkSession]) fails task::Cancelled uses wait limits stack 65_536 {
-        match try await extraction_of(tree, path: path.as_str(), type: type.as_str(), alloc) {
+    mut cx.spawn(key: self.key_of(number), run: fn[take path, take type, take failed, take extractor, take reach](out: sys::Outbox[LinkSession]) fails task::Cancelled uses wait limits stack 65_536 {
+        match try await extraction_of(tree, path: path.as_str(), type: type.as_str(), take extractor, take reach, alloc) {
             Ok(extraction) => {
                 discard attempt await out.extracted(number, take extraction)
             }
@@ -62,8 +87,8 @@ fn Linker.extract(mut self, take request: Request, number: u64, mut env: Env, mu
     mut cx.after(ms: u64.widen(self.config.pending_ms), send: LinkSession.due(number: number))
 } Linker.extract
 
-/// What an extraction of the node at `path` as `type` reads through `tree`: `schema.unknown` for a type the link does not hold, `taint.extract-failed` for a node holding no value of `type`.
-fn extraction_of(tree: store::service::View, path: Str, type: Str, alloc: mem::Alloc) -> Result[Extraction, Failure] fails task::Cancelled uses wait {
+/// What an extraction of the node at `path` as `type` by `extractor` reads through `tree`: `schema.unknown` for a type the link does not hold, `taint.extract-failed` for a node holding no value of `type` or an extractor failing, and the failures `modelled` and `bundled` give.
+fn extraction_of(tree: store::service::View, path: Str, type: Str, take extractor: Extractor, take reach: Extracting, alloc: mem::Alloc) -> Result[Extraction, Failure] fails task::Cancelled uses wait {
     let node = match try await node_at(tree, path, alloc) {
         Ok(Some(found)) => found
         Ok(None) => return Err(Failure.of("store.not-found", subject: path, alloc))
@@ -71,6 +96,42 @@ fn extraction_of(tree: store::service::View, path: Str, type: Str, alloc: mem::A
     }
     let Some(capacity) = capacity_of(type, alloc) else {
         return Err(Failure.of("schema.unknown", subject: type, alloc).expecting("a type the link holds whose values are bounded", found: type, alloc))
+    }
+    var labels = mem::List[ident::OriginLabel].empty(alloc)
+    for label in node.origins {
+        mut labels.push(ident::OriginLabel(text: label.text))
+    }
+    let bound = match try await Records[policy::SignedPolicy].at(tree, path: "/sys/policy", alloc) {
+        Some(signed) => signed.policy.extraction_bits
+        None => 64
+    }
+    match extractor {
+        Extractor.Model(name: model) => {
+            var label = text::String.of("model.", alloc)
+            mut label.append(model.as_str())
+            let Some(named) = label_of(Untrusted.of(label.as_str()), alloc) else {
+                return Err(Failure.of("taint.extractor-invalid", subject: label.as_str(), alloc))
+            }
+            mut labels.push(take named)
+            let Some(input) = try await content_of(tree, node, path, alloc) else {
+                return Err(extract_failed(path, type, found: "no content", alloc))
+            }
+            return match try await modelled(reach, model: model.as_str(), type, take input, path, alloc) {
+                Ok(bytes) => Ok(Extraction(path: text::String.of(path, alloc), type: text::String.of(type, alloc), bytes: take bytes, labels: take labels, capacity: capacity, bound: bound))
+                Err(failure) => Err(take failure)
+            }
+        }
+        Extractor.Bundle(named: named) => {
+            let Some(input) = try await content_of(tree, node, path, alloc) else {
+                return Err(extract_failed(path, type, found: "no content", alloc))
+            }
+            return match try await bundled(tree, reach, named: named.as_str(), type, take input, path, alloc) {
+                Ok(bytes) => Ok(Extraction(path: text::String.of(path, alloc), type: text::String.of(type, alloc), bytes: take bytes, labels: take labels, capacity: capacity, bound: bound))
+                Err(failure) => Err(take failure)
+            }
+        }
+        Extractor.Decoder => {
+        }
     }
     let decoded = match node.kind {
         store::NodeKind.Record => match node.value {
@@ -91,18 +152,136 @@ fn extraction_of(tree: store::service::View, path: Str, type: Str, alloc: mem::A
         else => None
     }
     let Some(bytes) = decoded else {
-        return Err(Failure.of("taint.extract-failed", subject: path, alloc).expecting(type, found: "no value of the type", alloc))
-    }
-    let bound = match try await Records[policy::SignedPolicy].at(tree, path: "/sys/policy", alloc) {
-        Some(signed) => signed.policy.extraction_bits
-        None => 64
-    }
-    var labels = mem::List[ident::OriginLabel].empty(alloc)
-    for label in node.origins {
-        mut labels.push(ident::OriginLabel(text: label.text))
+        return Err(extract_failed(path, type, found: "no value of the type", alloc))
     }
     return Ok(Extraction(path: text::String.of(path, alloc), type: text::String.of(type, alloc), bytes: take bytes, labels: take labels, capacity: capacity, bound: bound))
 } extraction_of
+
+/// `taint.extract-failed` for the node at `path`, expecting `type` and finding `found`.
+fn extract_failed(path: Str, type: Str, found: Str, alloc: mem::Alloc) -> Failure {
+    return Failure.of("taint.extract-failed", subject: path, alloc).expecting(type, found, alloc)
+} extract_failed
+
+/// The content of `node`, the node at `path` through `tree`: the value of a record, the bytes of a blob, none for another node.
+fn content_of(tree: store::service::View, node: store::Node, path: Str, alloc: mem::Alloc) -> Option[Untrusted[mem::Bytes]] fails task::Cancelled uses wait {
+    return match node.kind {
+        store::NodeKind.Record => match node.value {
+            Some(value) => Some(value.copy_prefix(value.byte_len(), alloc))
+            None => None
+        }
+        store::NodeKind.Blob => match first attempt await tree.read_blob(ident::Path(text: text::String.of(path, alloc)), alloc) {
+            Ok(bytes) => Some(Untrusted.of(take bytes))
+            Err(store::service::ViewError.Cancelled(cancelled)) => fail cancelled
+            Err(_) => None
+        }
+        else => None
+    }
+} content_of
+
+/// The encoding of the value of `type` whose construction text the model `model` of `infer` extracts from `input` within `EXTRACTOR_S`, or `taint.extract-failed` naming why it gave none.
+fn modelled(reach: Extracting, model: Str, type: Str, take input: Untrusted[mem::Bytes], path: Str, alloc: mem::Alloc) -> Result[mem::Bytes, Failure] fails task::Cancelled uses wait {
+    let Some(schema) = schema_hash_of(type, alloc) else {
+        return Err(extract_failed(path, type, found: "a type the link holds no schema of", alloc))
+    }
+    let inference = reach.inference
+    let hash = ident::HashValue(bytes: schema.bytes)
+    let answered = try await task::within(reach.clock, ms: u64.widen(EXTRACTOR_S) * 1_000, body: fn() -> Result[Untrusted[text::String], os::PortError[infer::InferFailure]] fails task::Cancelled uses wait {
+        var call = sys::Encoded.empty(alloc)
+        let reply = sys::Wire[infer::Infer].extract(mut call, model: text::String.of(model, alloc), input: input.copy_prefix(input.byte_len(), alloc), schema: hash)
+        return attempt await inference.call(take call, reply, alloc)
+    })
+    let Some(outcome) = answered else {
+        return Err(extract_failed(path, type, found: "no answer in time", alloc))
+    }
+    let text = match first outcome {
+        Ok(given) => given
+        Err(os::PortError.Cancelled(cancelled)) => fail cancelled
+        Err(os::PortError.Failed(failure)) => return Err(extract_failed(path, type, found: failure.code().as_str(), alloc))
+        Err(port) => return Err(extract_failed(path, type, found: port.code().as_str(), alloc))
+    }
+    return match construction_of(type, raw: text, alloc) {
+        Some(bytes) => Ok(take bytes)
+        None => Err(extract_failed(path, type, found: "no value of the type", alloc))
+    }
+} modelled
+
+/// The encoding of the value of `type` whose construction text `raw` holds.
+validator fn construction_of(type: Str, raw: Untrusted[text::String], alloc: mem::Alloc) -> Option[mem::Bytes] {
+    return match decode_value(type, text: raw.inspect().as_str(), json: false, alloc) {
+        Decoded.Bytes(bytes: bytes, schema: _) => Some(take bytes)
+        else => None
+    }
+} construction_of
+
+/// The encoding of the value of `type` the admitted bundle `named` names returns, run as a job of the extraction's principal on `input` with a deadline of `EXTRACTOR_S`: `taint.extractor-invalid` for a bundle whose program does not take `Untrusted[mem::Bytes]` and return `type`, `taint.extract-failed` naming how a job that returned nothing ended.
+fn bundled(tree: store::service::View, reach: Extracting, named: Str, type: Str, take input: Untrusted[mem::Bytes], path: Str, alloc: mem::Alloc) -> Result[mem::Bytes, Failure] fails task::Cancelled uses wait {
+    let Ok(bundle) = try await admitted_named(named, view: tree, alloc) else {
+        return Err(Failure.of("taint.extractor-invalid", subject: named, alloc))
+    }
+    let record = match try await admission_at(tree, bundle, alloc) {
+        Ok(found) => found
+        Err(failure) => return Err(take failure)
+    }
+    let Some(schema) = schema_hash_of(type, alloc) else {
+        return Err(Failure.of("taint.extractor-invalid", subject: named, alloc))
+    }
+    let takes = mem::wire::Codec[Untrusted[mem::Bytes]].schema_hash()
+    let fits = match record.program {
+        Some(program) => program.input == Some(ident::HashValue(bytes: takes.bytes)) and program.output == Some(ident::HashValue(bytes: schema.bytes))
+        None => false
+    }
+    if not fits {
+        return Err(Failure.of("taint.extractor-invalid", subject: named, alloc).expecting("a program taking Untrusted[mem::Bytes] and returning the type", found: named, alloc))
+    }
+    var encoded = mem::Bytes.empty(alloc)
+    mem::wire::Codec[Untrusted[mem::Bytes]].encode(input, out: mut encoded)
+    let spec = os::JobSpec.of(bundle, input: take encoded, deadline_s: Some(EXTRACTOR_S), alloc)
+    let control = reach.control
+    let moniker = match first attempt await control.job(take spec, principal: ident::Principal(text: reach.principal.text), alloc) {
+        Ok(started) => started
+        Err(os::ControlError.Cancelled(cancelled)) => fail cancelled
+        Err(failed) => return Err(extract_failed(path, type, found: failed.code().as_str(), alloc))
+    }
+    var seen: Option[os::Lifecycle] = None
+    loop {
+        let now = match first attempt await control.changed(ident::Moniker(text: moniker.text), seen, alloc) {
+            Ok(lifecycle) => lifecycle
+            Err(os::ControlError.Cancelled(cancelled)) => fail cancelled
+            Err(_) => break
+        }
+        if now == os::Lifecycle.Stopped or now == os::Lifecycle.Failed {
+            break
+        }
+        seen = Some(now)
+    }
+    var result = text::String.of("/state/", alloc)
+    mut result.append(moniker.text.as_str())
+    mut result.append("/result")
+    let Some(ended) = try await Records[os::JobResult].at(tree, path: result.as_str(), alloc) else {
+        return Err(extract_failed(path, type, found: "no result", alloc))
+    }
+    match ended.outcome {
+        os::JobOutcome.Returned(bytes: returned) => {
+            return match recoded(type, raw: Untrusted.of(returned.view()), alloc) {
+                Some(bytes) => Ok(take bytes)
+                None => Err(extract_failed(path, type, found: "no value of the type", alloc))
+            }
+        }
+        else => {
+        }
+    }
+    var found = text::String.empty(alloc)
+    mut found.write(Dyn[Render].view(ended.outcome), budget: 256)
+    return Err(extract_failed(path, type, found: found.as_str(), alloc))
+} bundled
+
+/// The origin label `raw` writes.
+validator fn label_of(raw: Untrusted[Str], alloc: mem::Alloc) -> Option[ident::OriginLabel] {
+    return match attempt ident::OriginLabel.parse(raw, alloc) {
+        Ok(label) => Some(take label)
+        Err(_) => None
+    }
+} label_of
 
 /// The text the bytes `raw` write in UTF-8, `None` for other bytes.
 validator fn text_of(raw: Untrusted[Slice[u8]], alloc: mem::Alloc) -> Option[text::String] {
@@ -202,6 +381,24 @@ impl Measuring: TypeWork
 fn Measuring.work[T: Encode and Render](mut self, typed: Typed[T]) {
     self.capacity = schema_capacity(mem::wire::Codec[T].schema(self.alloc), alloc: self.alloc)
 } Measuring.work
+
+/// Finds the schema hash of the type a dispatch reaches.
+struct Hashing {
+    schema: Option[mem::wire::SchemaHash]
+} Hashing
+
+impl Hashing: TypeWork
+
+fn Hashing.work[T: Encode and Render](mut self, typed: Typed[T]) {
+    self.schema = Some(mem::wire::Codec[T].schema_hash())
+} Hashing.work
+
+/// The schema hash of the type of canonical path `type`, `None` for a type the link does not hold.
+fn schema_hash_of(type: Str, alloc: mem::Alloc) -> Option[mem::wire::SchemaHash] {
+    var hashing = Hashing(schema: None)
+    discard on_type(type, work: mut hashing)
+    return hashing.schema
+} schema_hash_of
 
 /// The capacity in bits of a value of the type of canonical path `type`, `None` for a type the link does not hold or one whose values are unbounded.
 fn capacity_of(type: Str, alloc: mem::Alloc) -> Option[u64] {
