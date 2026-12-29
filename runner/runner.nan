@@ -97,8 +97,8 @@ pub interface Journal {
         parent: u64,
         ) -> u64
     fn span(self, slot: u32, span: Span)
-    /// Notes that the slot `slot` names the instance `moniker`.
-    fn name(self, slot: u32, take moniker: ident::Moniker) fails task::Cancelled uses wait
+    /// Notes that the slot `slot` names `instance`.
+    fn name(self, slot: u32, instance: os::Caller) fails task::Cancelled uses wait
 } Journal
 
 /// A handler call: its cause as a header holds it, the monotonic time it began, its time queued in the instance's intake and running, the slot of the sending instance, 0 for the core, the operation it handled, its name cut to 20 bytes, and the kind of its trap when it trapped.
@@ -296,6 +296,7 @@ pub fn run[C: Components and Copy and Send, J: Journal and Send, R: Machine and 
     }
     let task::Channel(sender: orders, receiver: ordered) = task::Channel[os::Order].bounded(QUEUED_ORDERS, alloc)
     let task::Channel(sender: revocations, receiver: revoking) = task::Channel[Revocation].bounded(QUEUED_ORDERS, alloc)
+    let task::Channel(sender: lacking, receiver: lacked) = task::Channel[ident::Moniker].bounded(MOST_LACKING, alloc)
     let Known(specs: specs, grants: grants) = known
     var listed = Directory(grants: take grants, endpoints: mem::Map.empty(alloc), jobs: mem::Set.empty(alloc), jobs_numbered: 0, roles: mem::Map.empty(alloc), slots: mem::Map.empty(alloc), clock: config.clock)
     var drivers = mem::List[Started].empty(alloc)
@@ -314,15 +315,15 @@ pub fn run[C: Components and Copy and Send, J: Journal and Send, R: Machine and 
     let reached = directory.share()
     let routes = task::Cown.of(mem::Map[ident::Moniker, task::Sender[Input]].empty(alloc), alloc)
     let traced = task::Cown.of(mem::List[journal::TracedInstance].empty(alloc), alloc)
-    let shared = Shared[C, R](components: components, machine: take machine, reservations: task::Cown.of(Reservations.of(config.cpus, alloc), alloc), config: config, directory: take directory, orders: orders.split(), withheld: withheld, postings: postings.split(), logs: logs.split(), gauges: gauges.share(), traced: traced.share())
+    let shared = Shared[C, R](components: components, machine: take machine, reservations: task::Cown.of(Reservations.of(config.cpus, alloc), alloc), config: config, directory: take directory, orders: orders.split(), withheld: withheld, postings: postings.split(), logs: logs.split(), gauges: gauges.share(), traced: traced.share(), lacking: take lacking)
     let core = os::MintedControl.of(orders, grant: None, prefix: None, alloc)
     defer take core.close()
     var result: Option[T] = None
-    var waiting = Some(Waiting(drivers: take drivers, ordered: take ordered, revoking: take revoking, tracing: take tracings, arming: take arming, accounting: take accounting, granting: take granting))
+    var waiting = Some(Waiting(drivers: take drivers, ordered: take ordered, revoking: take revoking, tracing: take tracings, arming: take arming, accounting: take accounting, granting: take granting, lacking: take lacked))
     defer abandon(take waiting)
     try await sys::run_headed(config.work().carried(), body: fn[mut result, mut waiting]() fails E uses wait {
         try await task::scope(config.exec, body: fn[mut result, mut waiting](s: task::Scope) fails E uses wait {
-            let Some(Waiting(drivers: started, ordered: orders_in, revoking: revoking_in, tracing: tracing_in, arming: arming_in, accounting: accounting_in, granting: granting_in)) = mut waiting.extract() else {
+            let Some(Waiting(drivers: started, ordered: orders_in, revoking: revoking_in, tracing: tracing_in, arming: arming_in, accounting: accounting_in, granting: granting_in, lacking: lacking_in)) = mut waiting.extract() else {
                 return
             }
             let governed = routes.share()
@@ -336,18 +337,11 @@ pub fn run[C: Components and Copy and Send, J: Journal and Send, R: Machine and 
             })
             let held = reached.share()
             let withdrawing = routes.share()
-            discard s.spawn(fn[take granting_in, take held, take withdrawing]() fails task::Cancelled uses wait limits stack 16_384 {
-                try await keep_grants(take granting_in, routes: withdrawing, directory: held, journal, alloc)
+            let task::Channel(sender: adding, receiver: added) = task::Channel[Unit].bounded(1, alloc)
+            discard s.spawn(fn[take granting_in, take held, take withdrawing, take adding]() fails task::Cancelled uses wait limits stack 16_384 {
+                try await keep_grants(take granting_in, routes: withdrawing, directory: held, journal, take adding, alloc)
             })
-            let tracing_routes = routes.share()
-            let tracing_set = traced.share()
-            discard s.spawn(fn[take tracing_in, take tracing_routes, take tracing_set]() fails task::Cancelled uses wait limits stack 16_384 {
-                try await trace(take tracing_in, routes: tracing_routes, traced: tracing_set, config)
-            })
-            let arming_routes = routes.share()
-            discard s.spawn(fn[take arming_in, take arming_routes]() fails task::Cancelled uses wait limits stack 16_384 {
-                try await keep_arming(take arming_in, routes: arming_routes)
-            })
+            tell_drivers(s, tracing: take tracing_in, arming: take arming_in, lacking: take lacking_in, routes, traced, config)
             discard s.spawn(fn() fails task::Cancelled uses wait limits stack 32_768 {
                 try await shared.sweep_jobs()
             })
@@ -360,8 +354,8 @@ pub fn run[C: Components and Copy and Send, J: Journal and Send, R: Machine and 
             })
             let timed = reached.share()
             let expiries = revocations.split()
-            discard s.spawn(fn[take timed, take expiries]() fails task::Cancelled uses wait limits stack 16_384 {
-                try await expire_deferred(take expiries, directory: timed, config)
+            discard s.spawn(fn[take timed, take expiries, take added]() fails task::Cancelled uses wait limits stack 16_384 {
+                try await expire_deferred(Expiries(revocations: take expiries, added: take added), directory: timed, config)
             })
             let control = core.mint(os::ControlRights(read: true, lifecycle: true, spawn: true, reserved: 0))
             result = Some(try await body(Core(control: control, directory: reached.share(), revocations: revocations.split(), alloc: alloc)))
@@ -370,6 +364,31 @@ pub fn run[C: Components and Copy and Send, J: Journal and Send, R: Machine and 
     })
     return result
 } run
+
+/// Has tasks of `s` tell the drivers `routes` reaches of the instances to trace, which `traced` keeps, of the flight recorders to arm and of the labels `/state` lacks.
+fn tell_drivers(
+    s: task::Scope,
+    take tracing: task::Receiver[mem::List[journal::TracedInstance]],
+    take arming: task::Receiver[journal::Arming],
+    take lacking: task::Receiver[ident::Moniker],
+    routes: task::Cown[mem::Map[ident::Moniker, task::Sender[Input]]],
+    traced: task::Cown[mem::List[journal::TracedInstance]],
+    config: Config,
+    ) {
+    let tracing_routes = routes.share()
+    let tracing_set = traced.share()
+    discard s.spawn(fn[take tracing, take tracing_routes, take tracing_set]() fails task::Cancelled uses wait limits stack 16_384 {
+        try await trace(take tracing, routes: tracing_routes, traced: tracing_set, config)
+    })
+    let arming_routes = routes.share()
+    discard s.spawn(fn[take arming, take arming_routes]() fails task::Cancelled uses wait limits stack 16_384 {
+        try await keep_arming(take arming, routes: arming_routes)
+    })
+    let labelling = routes.share()
+    discard s.spawn(fn[take lacking, take labelling]() fails task::Cancelled uses wait limits stack 16_384 {
+        try await keep_lacking(take lacking, routes: labelling)
+    })
+} tell_drivers
 
 /// The calls a driver's intake holds before it takes them, the inputs it holds, and the orders the runner holds before it routes them.
 const QUEUED_CALLS: usize = 64
@@ -386,7 +405,7 @@ linear struct Started {
     calls: task::Receiver[os::Call]
 } Started
 
-/// What the runner's scope takes once: the drivers, the orders to carry out, the revocations, the instances to trace, the flight recorders to arm, the orders of sessions' accounts and the grants to follow.
+/// What the runner's scope takes once: the drivers, the orders to carry out, the revocations, the instances to trace, the flight recorders to arm, the orders of sessions' accounts, the grants to follow and the instances whose labels `/state` lacks.
 linear struct Waiting {
     drivers: mem::List[Started]
     ordered: task::Receiver[os::Order]
@@ -395,13 +414,14 @@ linear struct Waiting {
     arming: task::Receiver[journal::Arming]
     accounting: task::Receiver[os::AccountOrder]
     granting: task::Receiver[os::Granted]
+    lacking: task::Receiver[ident::Moniker]
 } Waiting
 
 /// Releases the drivers that never ran.
 fn abandon(take waiting: Option[Waiting]) {
     match waiting {
         Some(left) => {
-            let Waiting(drivers: drivers, ordered: _, revoking: _, tracing: _, arming: _, accounting: _, granting: _) = left
+            let Waiting(drivers: drivers, ordered: _, revoking: _, tracing: _, arming: _, accounting: _, granting: _, lacking: _) = left
             for each in take drivers {
                 let Started(driver: driver, inputs: _, taken: _, calls: _) = each
                 take driver.abandon()
@@ -435,23 +455,33 @@ fn revoke[J: Journal](
     }
 } revoke
 
-/// Holds the grants each report of `/sys/grants` gives as live grants and answers it, then withdraws the grants it removed, leaving the drivers' acknowledgements unread so that the store is never held up by a driver.
+/// Holds the grants each report of `/sys/grants` gives as live grants and answers it, then withdraws the grants it removed, leaving the drivers' acknowledgements unread so that the store is never held up by a driver, and tells the drivers and `adding` of those it added.
 fn keep_grants[J: Journal](
     take granting: task::Receiver[os::Granted],
     routes: task::Cown[mem::Map[ident::Moniker, task::Sender[Input]]],
     directory: task::Cown[Directory],
     journal: J,
+    take adding: task::Sender[Unit],
     alloc: mem::Alloc,
     ) fails task::Cancelled uses wait {
     var receiver = granting
     loop {
-        let Some(os::Granted(grants: grants, whole: whole, applied: applied)) = try await mut receiver.receive() else {
+        let Some(os::Granted(grants: grants, commit: commit, whole: whole, applied: applied)) = try await mut receiver.receive() else {
             return
         }
         var given = Some(take grants)
-        let removed = await when mut directory => mut directory.hold(mut given, whole, alloc)
+        let Reported(removed: removed, added: added) = await when mut directory => mut directory.hold(mut given, whole, alloc)
         discard attempt await applied.send(Unit)
+        discard adding.offer(Unit)
         discard try await withdraw(removed, routes, journal, reason: Reason.Revoke, alloc)
+        let holders = mem::Shared.of(take added, alloc)
+        for driver in await when routes => routed(routes, alloc) {
+            match attempt await driver.inputs.send(Input.Granted(grants: holders.share(), commit: commit)) {
+                Err(task::SendError.Cancelled(cancelled)) => fail cancelled
+                else => {
+                }
+            }
+        }
     }
 } keep_grants
 
@@ -554,36 +584,57 @@ fn routed(routes: mem::Map[ident::Moniker, task::Sender[Input]], alloc: mem::All
     return drivers
 } routed
 
+/// What `expire` works with: where it asks for revocations, and what tells it of added grants.
+struct Expiries {
+    revocations: task::Sender[Revocation]
+    added: task::Receiver[Unit]
+} Expiries
+
 /// Runs `expire` on an account of core work whose timers never wake an idle machine, so that an expiry passing while it idles revokes at its next wake-up.
-fn expire_deferred(take revocations: task::Sender[Revocation], directory: task::Cown[Directory], config: Config) fails task::Cancelled uses wait {
+fn expire_deferred(take work: Expiries, directory: task::Cown[Directory], config: Config) fails task::Cancelled uses wait {
     let account = config.exec.split(task::Share(weight: 1, class: config.classes[3], reserve_ppm: 0))
     defer take account.close()
-    var pending = Some(take revocations)
+    var pending = Some(take work)
     try await task::scope(account.executor(), body: fn[mut pending](s: task::Scope) {
-        let Some(asked) = mut pending.extract() else {
+        let Some(given) = mut pending.extract() else {
             return
         }
         let timed = directory.share()
-        discard s.spawn(fn[take asked, take timed]() fails task::Cancelled uses wait limits stack 16_384 {
-            try await expire(take asked, directory: timed, config)
+        discard s.spawn(fn[take given, take timed]() fails task::Cancelled uses wait limits stack 16_384 {
+            try await expire(take given, directory: timed, config)
         })
     })
 } expire_deferred
 
-/// Revokes each live grant once the latest the wall time may be reaches its expiry, waiting for the earliest expiry among live grants; it ends once no live grant expires.
-fn expire(take revocations: task::Sender[Revocation], directory: task::Cown[Directory], config: Config) fails task::Cancelled uses wait {
+/// Revokes each live grant once the latest the wall time may be reaches its expiry, waiting for the earliest expiry among live grants, found again whenever grants are added; it ends once no live grant expires and none can be added.
+fn expire(take work: Expiries, directory: task::Cown[Directory], config: Config) fails task::Cancelled uses wait {
+    let Expiries(revocations: revocations, added: added) = work
+    var adding = added
     loop {
         let Some(next) = await when directory => directory.earliest() else {
-            return
+            if (try await mut adding.receive()).is_none() {
+                return
+            }
+            continue
         }
         let reached = latest(config.wall.now(config.clock))
         if next.at > reached {
-            try await config.clock.sleep(os::wall_wait_ms(next.at, now_utc_ns: reached))
+            try await until_added(os::wall_wait_ms(next.at, now_utc_ns: reached), added: mut adding, clock: config.clock)
             continue
         }
         discard try await ask(revocations, grant: next.grant, reason: Reason.Expiry, alloc: config.alloc)
     }
 } expire
+
+/// Waits `ms` milliseconds, or until `added` tells of added grants.
+fn until_added(ms: u64, mut added: task::Receiver[Unit], clock: sys::Clock) fails task::Cancelled uses wait {
+    let news = try await task::within(clock, ms, body: fn[mut added]() -> Option[Unit] fails task::Cancelled uses wait {
+        return try await mut added.receive()
+    })
+    if news == Some(None) {
+        try await clock.sleep(ms)
+    }
+} until_added
 
 fn copy_of(numbers: mem::Set[u64], alloc: mem::Alloc) -> mem::Set[u64] {
     var copy = mem::Set[u64].empty(alloc)

@@ -312,7 +312,7 @@ The **origin set** of a commit, kept in its metadata ([commits](11-store.md#comm
 - `upload.<session>` for the blob of a `put`;
 - the origin sets of the nodes a step copies from: the record a field write rewrites, the commits a revert restores, the sides of a merge.
 
-An instance's **ingress labels** are those of the data its capabilities brought in since its spec was created: `net.<host>` of each flow of its `Egress` and `Listen` capabilities ([origin labels](16-network.md#origin-labels)), `device.<moniker>` of each `Console` or `Nic` driver that delivered it data, `model.<name>` of each model whose output `infer` returned it, and the labels that the sessions it opens through `LinkSession` ([transports](18-link.md#transports)) gain. They persist at `/state/<moniker>/labels` ([/state](13-tree.md#state)); `link` and `console` have none. An object's origin set is its last writing commit's; an event's is its cause's session taint with its source's ingress labels.
+An instance's **ingress labels** are those of the data its capabilities brought in since its spec was created: `net.<host>` of each flow of its `Egress` and `Listen` capabilities ([origin labels](16-network.md#origin-labels)), `device.<moniker>` of each `Console` or `Nic` driver that delivered it data, `model.<name>` of each model whose output `infer` returned it, and the labels that the sessions it opens through `LinkSession` ([transports](18-link.md#transports)) gain. An instance holds at most 64, the first it gained. They persist at `/state/<moniker>/labels` ([/state](13-tree.md#state)); `link` and `console` have none. An object's origin set is its last writing commit's; an event's is its cause's session taint with its source's ingress labels.
 
 ### Untrusted content
 

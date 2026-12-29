@@ -281,7 +281,7 @@ ok 7 apply age7pwuq3zqxfkwosw: records 3
 
 ### Data verbs
 
-- `put <path> <size> <blake3>` uploads a blob: lines of base64 (RFC 4648 §4) follow the request line until `<size>` bytes are decoded. At most 64 MiB pass in one `put` (`request.too-large`); bytes whose blob id differs from `<blake3>` fail with `request.hash-mismatch`. The blob commits at the path with the origin `upload.<session>`, and `put` prints `blob <path>, size_bytes, blake3, commit, origin`.
+- `put <path> <size> <blake3>` uploads a blob: lines of base64 (RFC 4648 §4) follow the request line until `<size>` bytes are decoded. At most 64 MiB pass in one `put` (`request.too-large`); bytes whose blob id differs from `<blake3>` fail with `request.hash-mismatch`. Over vsock and TCP the link reads the lines no faster than the store takes them; on the other transports, lines it has no room for fail the `put` (`request.too-large`). The blob commits at the path with the origin `upload.<session>`, and `put` prints `blob <path>, size_bytes, blake3, commit, origin`.
 - `extract` runs an extraction ([extraction](19-oversight.md#extraction)) and prints `extracted <path>, type, tainted` with its value, in an envelope when tainted.
 
 ```text

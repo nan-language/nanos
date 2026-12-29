@@ -271,7 +271,7 @@ A `lazy` instance enters `hibernated` without an image when it is created or its
 
 ## Forks
 
-A **fork** is a copy of an instance that the runner makes at quiescence for a [preview](14-changes.md#preview) or a [replay](17-observability.md#replay). It encodes the state and decodes it into a new domain, under the instance's bundle or the bundle a replay names, with an Env of recording substitutes (requires [N27](22-nan.md#n27)). A fork handles only the calls the preview or replay gives it. Its held effects are recorded and never released. It never checkpoints, never appears in `/live`, and ends with its preview or replay. An instance holding a resource is never forked.
+A **fork** is a copy of an instance that the runner makes at quiescence for a [preview](14-changes.md#preview) or a [replay](17-observability.md#replay). It encodes the state and decodes it into a new domain, under the instance's bundle or the bundle a replay names, with an Env of recording substitutes (requires [N27](22-nan.md#n27)). A fork handles only the calls the preview or replay gives it, with an Env like the instance's own, in which a grant revoked since confers nothing. Its held effects are recorded and never released. It never checkpoints, never appears in `/live`, and ends with its preview or replay. An instance holding a resource is never forked.
 
 ## Jobs
 

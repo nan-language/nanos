@@ -8,10 +8,11 @@ const NET_MONIKER: Str = "net"
 
 const NET_CONFIG: Str = "/sys/config/net"
 
-/// What the changes of a preview show: the lines printing each change, the activations they make, the authority their updates widen, and the bundles they move the specifications of instances a `restore-checkpoint` step restores to.
+/// What the changes of a preview show: the lines printing each change, the activations they make, the instances of these that need a grant the changes make live, the authority their updates widen, and the bundles they move the specifications of instances a `restore-checkpoint` step restores to.
 struct Observed {
     lines: mem::List[mem::List[text::String]]
     activations: mem::List[Activation]
+    regaining: mem::List[ident::Moniker]
     widenings: mem::List[Widening]
     moves: mem::List[BundleMove]
 } Observed
@@ -56,7 +57,7 @@ pub fn effects_of(
         Ok(found) => found
         Err(failure) => return Preview.Failed(take failure)
     }
-    let Observed(lines: lines, activations: changed, widenings: updated, moves: moves) = observed
+    let Observed(lines: lines, activations: changed, regaining: awaiting, widenings: updated, moves: moves) = observed
     restores_moved(mut stepped, moves)
     var activations = changed
     for each in stepped {
@@ -80,7 +81,7 @@ pub fn effects_of(
         }
     }
     var seen_runs = forked_runs
-    match try await activation_runs(activations, stepped, control, branch, mut seen_runs, alloc) {
+    match try await activation_runs(activations, stepped, awaiting, control, branch, mut seen_runs, alloc) {
         Some(failure) => return Preview.Failed(take failure)
         None => {
         }
@@ -218,8 +219,76 @@ fn observe(
         }
         mut activations.push(take activated)
     }
-    return Ok(Observed(lines: take lines, activations: take activations, widenings: take widenings, moves: take moves))
+    let awaiting = match activating {
+        true => try await add_regaining(mut activations, live: try await live_grants(changes, view: forked, alloc), view: forked, alloc)
+        false => mem::List[ident::Moniker].empty(alloc)
+    }
+    return Ok(Observed(lines: take lines, activations: take activations, regaining: take awaiting, widenings: take widenings, moves: take moves))
 } observe
+
+/// A grant a plan makes live: the step that does, and its holder.
+struct Regranted {
+    step: u32
+    holder: ident::Principal
+} Regranted
+
+/// The grants `changes` make live, read through `view`, by number.
+fn live_grants(changes: mem::List[NodeChange], view: store::service::View, alloc: mem::Alloc) -> mem::Map[u64, Regranted] fails task::Cancelled uses wait {
+    var live = mem::Map[u64, Regranted].empty(alloc)
+    for change in changes {
+        let path = change.path.text.as_str()
+        if change.before.is_some() or change.after.is_none() or not path.starts_with("/sys/grants/") {
+            continue
+        }
+        let Some(number) = grant_number_of(part_of(path, start: 12, end: path.byte_len(), alloc).as_str()) else {
+            continue
+        }
+        let Some(grant) = try await Records[os::Grant].at(view, path, alloc) else {
+            continue
+        }
+        discard mut live.insert(number, value: Regranted(step: change.step, holder: ident::Principal(text: grant.holder.text)))
+    }
+    return live
+} live_grants
+
+/// Adds to `activations` the restart of each instance `regaining` finds for a grant of `live` among the specifications `view` reaches, but those they activate already, and gives the instances it finds one for.
+fn add_regaining(mut activations: mem::List[Activation], live: mem::Map[u64, Regranted], view: store::service::View, alloc: mem::Alloc) -> mem::List[ident::Moniker] fails task::Cancelled uses wait {
+    var found = mem::List[ident::Moniker].empty(alloc)
+    if live.len() == 0 {
+        return found
+    }
+    for name in try await names_below(view, path: "/sys/instances", alloc) {
+        let Some(moniker) = moniker_of(name.as_str()) else {
+            continue
+        }
+        let Some(spec) = try await Records[os::InstanceSpec].at(view, path: specification_path(moniker, alloc).as_str(), alloc) else {
+            continue
+        }
+        let Some(restart) = regaining(moniker, spec, live) else {
+            continue
+        }
+        if activations.position(fn(each: Activation) => each.moniker == moniker).is_none() {
+            mut activations.push(take restart)
+        }
+        mut found.push(take moniker)
+    }
+    return found
+} add_regaining
+
+/// The restart of the instance `moniker` under `spec` by the step that makes a grant it names and holds live, `None` when no grant of `live` is one or the instance is stopped.
+fn regaining(moniker: ident::Moniker, spec: os::InstanceSpec, live: mem::Map[u64, Regranted]) -> Option[Activation] {
+    if spec.stopped {
+        return None
+    }
+    for granted in spec.grants {
+        match first live.get(granted.value()) {
+            Some(grant) if grant.holder == instance_principal(moniker) => return Some(Activation(moniker: ident::Moniker(text: moniker.text), step: grant.step, kind: ActivationKind.Restart, migration: None, pause_ms: RESTART_PAUSE_MS, cpu: None))
+            else => {
+            }
+        }
+    }
+    return None
+} regaining
 
 /// The instances the `restore-checkpoint` steps of `stepped` restore.
 fn restored_monikers(stepped: mem::List[Stepped], alloc: mem::Alloc) -> mem::List[ident::Moniker] {
@@ -468,7 +537,7 @@ fn spans_of(stepped: mem::List[Stepped], effects: mem::List[StepEffect], activat
         let Some(writes) = duplicate(each.made.writes, alloc) else {
             return None
         }
-        mut spans[last].steps.push(StepWrites(step: each.step, writes: take writes))
+        mut spans[last].steps.push(StepWrites(step: each.step, writes: take writes, origins: labels_of(each.made.origins, alloc)))
         for read in each.made.reads {
             if spans[last].reads.position(fn(known: NodeRead) => known.path == read.path).is_none() {
                 mut spans[last].reads.push(NodeRead(path: ident::Path(text: text::String.of(read.path.text.as_str(), alloc)), commit: read.commit))
@@ -694,7 +763,7 @@ fn spec_in(node: Option[store::Node], alloc: mem::Alloc) -> Option[os::InstanceS
     }
 } spec_in
 
-/// Whether the specification `before` becoming `after` restarts its instance: its principal, component, placement or reserved budget changes.
+/// Whether the specification `before` becoming `after` restarts its instance.
 fn changes_restart(take before: Option[os::InstanceSpec], take after: Option[os::InstanceSpec]) -> bool {
     let Some(old) = before else {
         return false
@@ -702,7 +771,7 @@ fn changes_restart(take before: Option[os::InstanceSpec], take after: Option[os:
     let Some(new) = after else {
         return false
     }
-    return old.principal != new.principal or old.component.as_str() != new.component.as_str() or old.placement != new.placement or old.budget.reserved != new.budget.reserved
+    return old.restarts(new)
 } changes_restart
 
 /// The class of a step: `restorable` for `start`, `stop` and `update` and for a step activating an instance, `recorded` for the other tree steps.
@@ -1323,6 +1392,26 @@ test changes_print_their_fields_and_activate_their_instances for activation_of {
     let cuts = cuts_of(activations, open, alloc)
     expect cuts.len() == 1 and cuts[0].session == ident::SessionId(boot: 1, number: 4) and cuts[0].step == 2
 } changes_print_their_fields_and_activate_their_instances
+
+test a_grant_made_live_restarts_the_running_instance_naming_and_holding_it for regaining {
+    let alloc = testing::world().alloc
+    let moniker = ident::Moniker(text: text::Fixed[59].of("app.feeds"))
+    var live = mem::Map[u64, Regranted].empty(alloc)
+    discard mut live.insert(54, value: Regranted(step: 2, holder: instance_principal(moniker)))
+    discard mut live.insert(55, value: Regranted(step: 3, holder: ident::Principal(text: text::Fixed[64].of("owner"))))
+    var spec = os::InstanceSpec.of(principal: ident::Principal(text: text::Fixed[64].of("system")), bundle: ident::HashValue.zero(), component: "app::Feeds", alloc)
+    discard mut spec.grants.insert(text::String.of("peer", alloc), value: 55)
+    let held_by_another = regaining(moniker, spec, live)
+    discard mut spec.grants.insert(text::String.of("clock", alloc), value: 54)
+    let Some(restart) = regaining(moniker, spec, live) else {
+        expect false
+        return
+    }
+    spec.stopped = true
+    let stopped = regaining(moniker, spec, live)
+    expect held_by_another.is_none() and stopped.is_none()
+    expect restart.kind == ActivationKind.Restart and restart.step == 2 and restart.moniker == moniker
+} a_grant_made_live_restarts_the_running_instance_naming_and_holding_it
 
 test effect_sets_print_as_records_in_field_order for effect_records {
     let alloc = testing::world().alloc

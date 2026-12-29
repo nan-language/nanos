@@ -553,7 +553,7 @@ IPV6 = ( "0" .. "9" | "a" .. "f" | ":" | "." )+ ;
 MODEL_NAME = ( "a" .. "z" | "0" .. "9" ) ( "a" .. "z" | "0" .. "9" | "." | "_" | "-" )* ;
 ```
 
-- A host matching `IPV4` is an IPv4 address whose numbers are at most 255. A `DNS_NAME` has at most 253 bytes and labels of at most 63. An `IPV6` is an IPv6 address in the text form of RFC 5952.
+- A host matching `IPV4` is an IPv4 address whose numbers are at most 255. A `DNS_NAME` has at most 253 bytes and labels of at most 63. An `IPV6` is an IPv6 address in the text form of RFC 5952. A `MODEL_NAME` has at most 64 bytes.
 - The session of an `upload.` label is written with its boot, as `s<b>.<n>`.
 - A label holds at most 260 bytes.
 

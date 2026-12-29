@@ -41,7 +41,7 @@ Desired state is the configuration record of `net`, `/sys/config/net`, of type `
 | `DnsConfig` | `servers: list of text`, `learned: bool` |
 
 - `Ipv6Mode.Off` disables IPv6 on the interface, link-local address included; `Slaac` and `Static` keep the link-local address.
-- A route is chosen by longest prefix, then lowest metric, then static before learned. Learned routes (DHCP routers and classless routes, router advertisements) have metric 1,000.
+- A route is chosen by longest prefix, then lowest metric, then static before learned, then by when its gateway last stopped answering, one that never did first. Learned routes (DHCP routers and classless routes, router advertisements) have metric 1,000.
 - Addresses are texts in their RFC forms, with a prefix length for `address` and `destination` (`10.0.0.9/24`, `2001:db8::/32`). Another text, a static address in a loopback, multicast or unspecified range, or a prefix longer than the address fails the write with `schema.invalid` ([validity](11-store.md#declared-types-and-validity)).
 
 `/live/net` holds a `LiveNet`:
@@ -153,7 +153,7 @@ A `SocketAddr` is `{ address: text::String, port: u16 }`, the address in its RFC
 
 ## Origin labels
 
-The [origin label](02-identifiers.md#origin-labels) of the data a flow delivers is `net.<host>`: the name the flow was opened with, else the peer's address, and `vsock-<cid>` for a vsock peer. Flow records and `net.flow-closed` carry it. Every byte `net` delivers is `Untrusted`, and the origin sets of what an instance holding `Egress` or `Listen` capabilities writes follow [origin sets](19-oversight.md#origin-sets).
+The [origin label](02-identifiers.md#origin-labels) of the data a flow delivers is `net.<host>`: the name the flow was opened with, else the peer's address, and `vsock-<cid>` for a vsock peer. Flow records and `net.flow-closed` carry it, and the instance holding the flow's capability gains it as an [ingress label](19-oversight.md#origin-sets) at its first request to receive from the flow. Every byte `net` delivers is `Untrusted`.
 
 ## Provisional changes
 

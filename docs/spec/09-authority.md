@@ -229,6 +229,7 @@ A plan step `revoke g<n>` removes the grant and every grant descending from it, 
 - The core keeps one **root entry** per live grant, and every capability minted from the grant derives from it. The core revokes the root entries of a commit's removed grants before the commit is acknowledged, so no capability check starting after the acknowledgement passes: every copy of those capabilities is stale at once ([NaN 14 §Revocation](https://github.com/nan-language/nan/blob/main/docs/spec/14-authority.md#revocation)).
 - The core [awaits](08-scheduling.md#wall-clock) the earliest expiry among live grants, except on an [idle machine](08-scheduling.md#idle-machine), whose next wake-up first revokes the grants whose expiry passed. When the wall clock's time plus its uncertainty reaches a grant's expiry, the core revokes its root entry and its descendants', and `supervisor` commits their removal as `system`. At boot, grants past their expiry are removed before any capability is minted.
 - An instance keeps running when a capability in its Env goes stale; operations through it fail, and its next start fails as [starting](06-execution.md#starting) states unless its spec changes.
+- When the grant is live again, as after the `undo` of a freeze, an [Env rebuild](06-execution.md#instance-specifications) gives the instance its capabilities back, or, when it is `failed`, it starts; a job goes on without them.
 - Each removal emits `auth.revoked` and is an entry of the [audit chain](17-observability.md#audit-chain).
 
 ## Env construction

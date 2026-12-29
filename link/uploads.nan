@@ -1,14 +1,16 @@
 //! Uploads: `put` streaming the bytes of its data lines, gathered into pieces, into a draft of the store, then committing the blob at its path.
 
-/// The bytes of data lines an upload gathers into each piece its keyed task appends, and the pieces it holds before the task appends them; one more fails it.
+/// The bytes of data lines an upload gathers into each piece its keyed task appends, and the pieces it holds before the task appends them.
 const UPLOAD_PIECE_BYTES: usize = 16_384
 
 const UPLOAD_PIECES: usize = 16
 
-/// An upload under way: the `put` it serves, where its pieces go, the bytes gathered into the next piece, and the bytes its data lines are still to bring.
+/// An upload under way: the `put` it serves and its connection, where its pieces go, the piece it has no room for, the bytes gathered into the next piece, and the bytes its data lines are still to bring.
 pub open struct Upload derives Send {
     number: u64
+    connection: u64
     pieces: task::Sender[mem::Bytes]
+    waiting: Option[mem::Bytes]
     gathered: mem::Bytes
     left: u64
 } Upload
@@ -45,7 +47,7 @@ fn Linker.put(
         }
     }
     let task::Channel(sender: pieces, receiver: arriving) = task::Channel[mem::Bytes].bounded(UPLOAD_PIECES, alloc)
-    mut env.uploads.push(Upload(number: number, pieces: take pieces, gathered: mem::Bytes.empty(alloc), left: putting.size))
+    mut env.uploads.push(Upload(number: number, connection: self.running[at].connection, pieces: take pieces, waiting: None, gathered: mem::Bytes.empty(alloc), left: putting.size))
     let block = self.running[at].block(Verdict.Ok, alloc)
     let failed = self.running[at].block(Verdict.Failed, alloc)
     let slot = self.running[at].slot
@@ -54,7 +56,7 @@ fn Linker.put(
     mut cx.spawn(key: ANSWERING + slot, run: fn[take putting, take arriving, take block, take charge, take failed](out: sys::Outbox[LinkSession]) fails task::Cancelled uses wait limits stack 16_384 {
         let answered = match try await open_account(take charge, alloc) {
             Ok(account) => match try await sys::Domain.run(fn[take putting, take arriving, take block]() -> Option[Block] fails task::Cancelled uses wait limits stack 32_768 {
-                var given = Some(Uploading(putting: take putting, pieces: take arriving, block: take block))
+                var given = Some(Uploading(putting: take putting, pieces: Pieces(number: number, arriving: take arriving, out: out), block: take block))
                 return try await sys::run_headed(work_header(account), body: fn[mut given]() -> Option[Block] fails task::Cancelled uses wait {
                     let Some(Uploading(putting: upload, pieces: incoming, block: reply)) = mut given.extract() else {
                         return None
@@ -75,9 +77,23 @@ fn Linker.put(
 /// What the work of a `put` takes away: what it uploads, the pieces arriving, and the block it answers in.
 struct Uploading {
     putting: Putting
-    pieces: task::Receiver[mem::Bytes]
+    pieces: Pieces
     block: Block
 } Uploading
+
+/// The pieces arriving for the `put` numbered `number`; each one taken tells the link, through `out`, of the room it leaves.
+struct Pieces {
+    number: u64
+    arriving: task::Receiver[mem::Bytes]
+    out: sys::Outbox[LinkSession]
+} Pieces
+
+/// The next piece, `None` once no more arrive.
+fn Pieces.next(mut self) -> Option[mem::Bytes] fails task::Cancelled uses wait {
+    let piece = try await mut self.arriving.receive()
+    discard attempt await self.out.taken(self.number)
+    return piece
+} Pieces.next
 
 /// What the `put` running at `at` uploads, once its operands are a path, a size of at most `MOST_PUT_BYTES` and a blob id, and the session's principal may write the path.
 fn Linker.putting(
@@ -131,26 +147,47 @@ fn upload_label(session: ident::SessionId) -> ident::OriginLabel {
     return ident::OriginLabel(text: label)
 } upload_label
 
-/// Gathers the bytes of a data line received on the connection numbered `connection` into the next piece of the upload of its `put`, passing on each piece they complete; an upload without room for a piece fails.
-fn Linker.upload(mut self, connection: u64, take bytes: mem::Bytes, mut env: Env) {
-    let Some(at) = self.running.position(fn(each: Running) => each.connection == connection and each.verb.as_str() == "put") else {
+/// Gathers the bytes of a data line received on the connection numbered `connection` into the next piece of its upload, passing on each piece they complete. The connection's reader goes on once the upload has room; without a reader that waits, an upload without room for a piece fails.
+fn Env.upload(mut self, connection: u64, take bytes: mem::Bytes) {
+    let Some(at) = self.uploads.position(fn(each: Upload) => each.connection == connection and each.left > 0) else {
+        self.read_on(connection)
         return
     }
-    let number = self.running[at].number
-    let Some(upload) = env.uploads.position(fn(each: Upload) => each.number == number) else {
+    let passed = match mut self.uploads[at].gather(bytes.view(), alloc: self.alloc) {
+        Some(piece) => mut self.uploads.at_mut(at).pass(take piece)
+        None => true
+    }
+    if not passed and not self.read_apart(connection) {
+        discard mut self.uploads.remove(at)
+    }
+    if passed {
+        self.read_on(connection)
+    }
+} Env.upload
+
+/// Passes `piece` on, or keeps it waiting without room for it; whether it went on.
+fn Upload.pass(mut self, take piece: mem::Bytes) -> bool {
+    self.waiting = self.pieces.offer(take piece)
+    return self.waiting.is_none()
+} Upload.pass
+
+/// Passes on the piece waiting, whether one was and went on.
+fn Upload.resume(mut self) -> bool {
+    let Some(piece) = mut self.waiting.extract() else {
+        return false
+    }
+    return mut self.pass(take piece)
+} Upload.resume
+
+/// The upload of the `put` numbered `number` has room for one more piece: the one waiting goes on, and the connection's reader with it.
+fn Linker.taken(mut self, take number: u64, mut env: Env, mut cx: sys::Cx[LinkSession]) {
+    let Some(at) = env.uploads.position(fn(each: Upload) => each.number == number) else {
         return
     }
-    let Some(piece) = mut env.uploads[upload].gather(bytes.view(), alloc: env.alloc) else {
-        return
+    if mut env.uploads.at_mut(at).resume() {
+        env.read_on(env.uploads[at].connection)
     }
-    match env.uploads[upload].pieces.offer(take piece) {
-        Some(_) => {
-            discard mut env.uploads.remove(upload)
-        }
-        None => {
-        }
-    }
-} Linker.upload
+} Linker.taken
 
 /// The piece `line` completes: the bytes gathered with it once they hold `UPLOAD_PIECE_BYTES` or the last the `put` expects, none before.
 fn Upload.gather(mut self, line: Slice[u8], alloc: mem::Alloc) -> Option[mem::Bytes] {
@@ -165,15 +202,21 @@ fn Upload.gather(mut self, line: Slice[u8], alloc: mem::Alloc) -> Option[mem::By
     return Some(take piece)
 } Upload.gather
 
-/// Forgets the upload of the `put` numbered `number`, ending its data.
+/// Forgets the upload of the `put` numbered `number`, ending its data; a reader waiting for its room goes on.
 fn Env.forget_upload(mut self, number: u64) {
-    mut self.uploads.retain(fn(each: Upload) => each.number != number)
+    let Some(at) = self.uploads.position(fn(each: Upload) => each.number == number) else {
+        return
+    }
+    let ended = mut self.uploads.remove(at)
+    if ended.waiting.is_some() {
+        self.read_on(ended.connection)
+    }
 } Env.forget_upload
 
 /// Uploads the bytes `pieces` brings into a draft through a View acting for the principal of `putting`, closes it into a blob, which must have the id `putting` names, and commits it at its path, giving `block` with its `blob` record, or failed with the store's code.
 fn uploaded(
     take putting: Putting,
-    take pieces: task::Receiver[mem::Bytes],
+    take pieces: Pieces,
     take block: Block,
     tree: store::service::View,
     alloc: mem::Alloc,
@@ -204,7 +247,7 @@ pub closed struct StoredBlob derives Copy {
 } StoredBlob
 
 /// The blob `putting` uploads from `pieces`, `request.hash-mismatch` when its id is not the one `putting` names.
-fn stored(putting: Putting, take pieces: task::Receiver[mem::Bytes], tree: store::service::View, alloc: mem::Alloc) -> Result[StoredBlob, Failure] fails task::Cancelled uses wait {
+fn stored(putting: Putting, take pieces: Pieces, tree: store::service::View, alloc: mem::Alloc) -> Result[StoredBlob, Failure] fails task::Cancelled uses wait {
     let subject = putting.path.text.as_str()
     let acting = match first attempt await tree.acting(ident::Principal(text: putting.principal.text), session: putting.session, origins: labels_of(putting.origins, alloc), alloc) {
         Ok(view) => view
@@ -216,10 +259,10 @@ fn stored(putting: Putting, take pieces: task::Receiver[mem::Bytes], tree: store
         Err(store::service::ViewError.Cancelled(cancelled)) => fail cancelled
         Err(failed) => return Err(Failure.of(failed.code().as_str(), subject, alloc))
     }
-    var receiver = pieces
+    var arriving = pieces
     var received: u64 = 0
     while received < putting.size {
-        let Some(piece) = try await mut receiver.receive() else {
+        let Some(piece) = try await mut arriving.next() else {
             return Err(Failure.of("request.too-large", subject, alloc).expecting("the data lines of the put", found: "an upload without room for them", alloc))
         }
         received = received.saturating_add(u64.widen(piece.len()))
@@ -261,10 +304,15 @@ fn stored(putting: Putting, take pieces: task::Receiver[mem::Bytes], tree: store
     }
 } stored
 
+/// An upload of `size` bytes passing its pieces on through `pieces`.
+fn upload_of(size: u64, take pieces: task::Sender[mem::Bytes], alloc: mem::Alloc) -> Upload {
+    return Upload(number: 1, connection: 1, pieces: take pieces, waiting: None, gathered: mem::Bytes.empty(alloc), left: size)
+} upload_of
+
 test uploads_pass_their_data_on_in_pieces_and_the_rest_with_the_last_line for Upload.gather {
     let alloc = testing::world().alloc
     let task::Channel(sender: pieces, receiver: _) = task::Channel[mem::Bytes].bounded(1, alloc)
-    var upload = Upload(number: 1, pieces: take pieces, gathered: mem::Bytes.empty(alloc), left: u64.widen(UPLOAD_PIECE_BYTES) + 3)
+    var upload = upload_of(u64.widen(UPLOAD_PIECE_BYTES) + 3, take pieces, alloc)
     let bulk = mem::Bytes.zeroed(UPLOAD_PIECE_BYTES - 1, alloc)
     let gathering = mut upload.gather(bulk.view(), alloc)
     expect gathering.is_none()
@@ -279,3 +327,19 @@ test uploads_pass_their_data_on_in_pieces_and_the_rest_with_the_last_line for Up
     }
     expect last.view() == b"cd" and upload.left == 0
 } uploads_pass_their_data_on_in_pieces_and_the_rest_with_the_last_line
+
+test a_piece_without_room_waits_until_one_is_taken for Upload.pass {
+    let alloc = testing::world().alloc
+    let task::Channel(sender: pieces, receiver: arriving) = task::Channel[mem::Bytes].bounded(1, alloc)
+    var upload = upload_of(3, take pieces, alloc)
+    let first_passed = mut upload.pass(mem::Bytes.zeroed(1, alloc))
+    let second_passed = mut upload.pass(mem::Bytes.zeroed(2, alloc))
+    let still_waiting = not mut upload.resume()
+    var receiver = arriving
+    discard try await mut receiver.receive()
+    let went_on = mut upload.resume()
+    let went_again = mut upload.resume()
+    expect first_passed and not second_passed and still_waiting and went_on and not went_again
+    let last = try await mut receiver.receive()
+    expect last.is_some() and upload.waiting.is_none()
+} a_piece_without_room_waits_until_one_is_taken

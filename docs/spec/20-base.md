@@ -1,6 +1,6 @@
 # Base instances
 
-This chapter defines the base instances: the rules they share, their start order and lazy start, and for each one what it does, the operations of its protocol, its configuration and its wiring; then the jobs a generation ships and the requests that replace the classical utilities.
+This chapter defines the base instances: the rules they share, their start order and lazy start, and for each one what it does, the operations of its protocol, its configuration and its wiring; then the jobs a generation ships, the requests that replace the classical utilities, and the `nts` and `tls` code families.
 
 ## Common rules
 
@@ -205,23 +205,7 @@ Wall time ([wall clock](08-scheduling.md#wall-clock)), configured by `ClockConfi
 - Lazy as it is, `clock` starts at each boot of a machine that configures it.
 - Outside an owner session, `set` asks the owner ([evaluation](19-oversight.md#evaluation)). Wiring: the `rtc` role.
 
-A source's failure is a `net` code ([codes](16-network.md#codes)) or one of these:
-
-| Code | Condition |
-| --- | --- |
-| `nts.malformed` | an answer breaking RFC 8915 |
-| `nts.refused` | a key establishment answered with an error or a warning |
-| `nts.unsupported` | a server without NTPv4 or AEAD_AES_SIV_CMAC_256, or a critical record `clock` does not know |
-| `nts.timeout` | no answer: 20 s for a key establishment, 5 s for a query |
-| `nts.unsynchronized` | an NTP server without synchronized time |
-| `nts.stopped` | an NTP server asking to be polled no more |
-| `tls.malformed`, `tls.unexpected` | bytes breaking the form or the order of TLS 1.3 |
-| `tls.unsupported` | a server without X25519, `TLS_AES_128_GCM_SHA256` and `TLS_CHACHA20_POLY1305_SHA256`, or the protocol asked for |
-| `tls.forged` | a signature, tag or MAC that does not verify |
-| `tls.unknown-authority` | a certificate no trusted authority issued |
-| `tls.certificate-expired` | a certificate out of its validity by more than the clock's uncertainty |
-| `tls.certificate-refused` | a certificate not made for the server's name or for this use |
-| `tls.alert` | an alert of the server |
+A source's failure is a `net`, `nts` or `tls` code ([codes](16-network.md#codes), [codes](#codes)).
 
 ## `power`
 
@@ -241,7 +225,7 @@ On a machine with `nic` or a vsock device, the network stack and the egress gate
 
 ## `infer`
 
-Model inference. Its configuration `InferConfig { models: mem::List[Model] }` at `/sys/config/infer` names each model, `Model { name: text::String, server: Moniker, micros_per_1k_tokens: u64 }`, served by an instance implementing the `Infer` protocol of this section: an engine running on the machine, or an adapter that reaches a remote provider through its own `Egress` grant. Every output is `Untrusted`, labelled `model.<name>` ([origin labels](02-identifiers.md#origin-labels)); tokens and money are charged to the calling session ([budgets](18-link.md#budgets), [agent budgets](19-oversight.md#agent-budgets)).
+Model inference. Its configuration `InferConfig { models: mem::List[Model] }` at `/sys/config/infer` names each model, `Model { name: text::String, server: Moniker, micros_per_1k_tokens: u64 }`, its name a `MODEL_NAME` ([origin labels](02-identifiers.md#origin-labels)), served by an instance implementing the `Infer` protocol of this section: an engine running on the machine, or an adapter that reaches a remote provider through its own `Egress` grant. Every output is `Untrusted`, labelled `model.<name>` ([origin labels](02-identifiers.md#origin-labels)), which its caller gains ([origin sets](19-oversight.md#origin-sets)); tokens and money are charged to the calling session ([budgets](18-link.md#budgets), [agent budgets](19-oversight.md#agent-budgets)).
 
 | Operation | Arguments | Result | Failures | Reversibility |
 | --- | --- | --- | --- | --- |
@@ -291,3 +275,22 @@ NaN OS has no executables; link requests ([verbs](18-link.md#verbs)) replace the
 | `fsck`, `df`, `free` | `call store scrub()`, `call store stats()`, `get /live/memory` |
 | `date` | `call clock sources()` |
 | `ssh` | a link session over TCP ([network transports of the link](16-network.md#network-transports-of-the-link)) |
+
+## Codes
+
+| Code | Meaning | Section |
+| --- | --- | --- |
+| `nts.malformed` | an answer breaking RFC 8915 | [`clock`](#clock) |
+| `nts.refused` | a key establishment answered with an error or a warning | [`clock`](#clock) |
+| `nts.unsupported` | a server without NTPv4 or AEAD_AES_SIV_CMAC_256, or a critical record `clock` does not know | [`clock`](#clock) |
+| `nts.timeout` | no answer within 20 s to a key establishment, 5 s to a query | [`clock`](#clock) |
+| `nts.unsynchronized` | an NTP server without synchronized time | [`clock`](#clock) |
+| `nts.stopped` | an NTP server asking to be polled no more | [`clock`](#clock) |
+| `tls.malformed` | bytes breaking the form of TLS 1.3 | [`clock`](#clock) |
+| `tls.unexpected` | bytes breaking the order of TLS 1.3 | [`clock`](#clock) |
+| `tls.unsupported` | a server without X25519, `TLS_AES_128_GCM_SHA256` and `TLS_CHACHA20_POLY1305_SHA256`, or without the protocol asked for | [`clock`](#clock) |
+| `tls.forged` | a signature, tag or MAC that does not verify | [`clock`](#clock) |
+| `tls.unknown-authority` | a certificate no trusted authority issued | [`clock`](#clock) |
+| `tls.certificate-expired` | a certificate out of its validity by more than the clock's uncertainty | [`clock`](#clock) |
+| `tls.certificate-refused` | a certificate not made for the server's name or for this use | [`clock`](#clock) |
+| `tls.alert` | an alert of the server | [`clock`](#clock) |
