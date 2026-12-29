@@ -1,0 +1,363 @@
+//! The devices `net` runs on: the drivers of the `nic` role followed through `devices`, and for each one the keyed tasks following its link, receiving on its queues and sending through them, which ask a driver that restarted again until it answers.
+
+/// The keys each device's tasks take, one per queue.
+const KEY_STRIDE: u64 = 0x100
+
+/// The frames one receive asks a driver for, and the transmissions waiting for a queue's sending task.
+const FRAMES_PER_RECEIVE: u32 = 64
+
+const TRANSMISSIONS_WAITING: usize = 256
+
+/// The credit of the ports to the drivers.
+const DRIVER_CREDIT: u16 = 64
+
+/// The pause before asking again after a call to `devices` or to a driver failed.
+const RETRY_MS: u64 = 250
+
+/// The state of a link nothing is known of.
+const UNLINKED: devices::LinkState = devices::LinkState(up: false, full_duplex: true)
+
+/// The sender to the sending task of queue `queue` of the device `path`.
+struct Sending {
+    path: devices::BusPath
+    queue: u16
+    transmissions: task::Sender[stack::Transmission]
+} Sending
+
+/// A device the `nic` role holds: its bus path, its driver, the key of its tasks, its interface's number in the stack once its driver described it, and its queues.
+pub closed struct Attachment derives Eq, Encode {
+    pub path: devices::BusPath
+    pub driver: ident::Moniker
+    pub key: u64
+    pub interface_id: Option[u32]
+    pub queues: u16
+} Attachment
+
+/// Has a keyed task follow the drivers of the `nic` role through `devices`, from the generation it last heard.
+fn Networking.follow_nics(mut self, mut env: Env, mut cx: sys::Cx[Network]) {
+    let port = env.devices
+    let clock = env.clock
+    let alloc = env.alloc
+    let seen = self.nics_seen
+    mut cx.spawn(key: FOLLOWING, run: fn(out: sys::Outbox[Network]) fails task::Cancelled uses wait limits stack 16_384 {
+        loop {
+            var call = sys::Encoded.empty(alloc)
+            let reply = sys::Wire[devices::Devices].nics(mut call, seen)
+            match first attempt await port.call(take call, reply, alloc) {
+                Ok(nics) => {
+                    discard attempt await out.nics_changed(take nics)
+                    return
+                }
+                Err(os::PortError.Cancelled(cancelled)) => fail cancelled
+                Err(_) => try await clock.sleep(RETRY_MS)
+            }
+        }
+    })
+} Networking.follow_nics
+
+/// Takes the drivers of the `nic` role: the interface of each device gone goes, and each new device's driver is asked to describe it; then follows their next change.
+fn Networking.nics_changed(mut self, take nics: devices::Nics, mut env: Env, mut cx: sys::Cx[Network]) {
+    let now = env.now_ms()
+    self.nics_seen = nics.generation
+    var at: usize = 0
+    while at < self.attachments.len() {
+        let path = self.attachments[at].path
+        let driver = ident::Moniker(text: self.attachments[at].driver.text)
+        if nics.drivers.position(fn(each: devices::NicDriver) => each.path == path and each.driver == driver).is_some() {
+            at += 1
+            continue
+        }
+        let gone = mut self.attachments.remove(at)
+        mut stop_tasks(gone, mut env, mut cx)
+        match gone.interface_id {
+            Some(id) => mut self.network.detach(id, now, alloc: env.alloc)
+            None => {
+            }
+        }
+    }
+    for driver in nics.drivers {
+        if self.attachments.position(fn(each: Attachment) => each.path == driver.path).is_some() {
+            continue
+        }
+        mut self.attachments.push(Attachment(path: driver.path, driver: ident::Moniker(text: driver.driver.text), key: self.next_key, interface_id: None, queues: 0))
+        self.next_key += KEY_STRIDE
+        mut self.start_linking(at: self.attachments.len() - 1, mut env, mut cx)
+    }
+    mut self.follow_nics(mut env, mut cx)
+    mut self.after_event(mut env, mut cx)
+} Networking.nics_changed
+
+/// What a keyed task of the device at `at` works with.
+fn Networking.driven(self, at: usize, env: Env) -> Driven {
+    return Driven(control: env.control, driver: ident::Moniker(text: self.attachments[at].driver.text), clock: env.clock, alloc: env.alloc)
+} Networking.driven
+
+/// Starts the keyed task following the link of the device at `at`.
+fn Networking.start_linking(mut self, at: usize, mut env: Env, mut cx: sys::Cx[Network]) {
+    let path = self.attachments[at].path
+    let linking = self.driven(at, env)
+    mut cx.spawn(key: LINK_TASK + self.attachments[at].key, run: fn[take linking](out: sys::Outbox[Network]) fails task::Cancelled uses wait limits stack 16_384 {
+        try await linking.follow_link(path, out)
+    })
+} Networking.start_linking
+
+/// Starts, for each queue of the device at `at`, the keyed task receiving on it and the one sending through it.
+fn Networking.start_queues(mut self, at: usize, mut env: Env, mut cx: sys::Cx[Network]) {
+    let path = self.attachments[at].path
+    let key = self.attachments[at].key
+    mut env.senders.retain(fn(each: Sending) => each.path != path)
+    for queue in 0..<self.attachments[at].queues {
+        let receiving = self.driven(at, env)
+        mut cx.spawn(key: RECEIVE_TASK + key + u64.widen(queue), run: fn[take receiving](out: sys::Outbox[Network]) fails task::Cancelled uses wait limits stack 16_384 {
+            try await receiving.receive_frames(path, queue, out)
+        })
+        let task::Channel(sender: transmissions, receiver: incoming) = task::Channel[stack::Transmission].bounded(TRANSMISSIONS_WAITING, alloc: env.alloc)
+        mut env.senders.push(Sending(path: path, queue: queue, transmissions: take transmissions))
+        let sending = self.driven(at, env)
+        mut cx.spawn(key: SEND_TASK + key + u64.widen(queue), run: fn[take sending, take incoming](out: sys::Outbox[Network]) fails task::Cancelled uses wait limits stack 16_384 {
+            try await sending.send_frames(take incoming)
+        })
+    }
+} Networking.start_queues
+
+/// Stops the tasks of the device `gone` describes.
+fn stop_tasks(gone: Attachment, mut env: Env, mut cx: sys::Cx[Network]) {
+    mut cx.cancel(key: LINK_TASK + gone.key)
+    for queue in 0..<gone.queues {
+        mut cx.cancel(key: RECEIVE_TASK + gone.key + u64.widen(queue))
+        mut cx.cancel(key: SEND_TASK + gone.key + u64.widen(queue))
+    }
+    mut env.senders.retain(fn(each: Sending) => each.path != gone.path)
+} stop_tasks
+
+/// The driver a keyed task works with, and what reaches it.
+struct Driven {
+    control: os::Control
+    driver: ident::Moniker
+    clock: sys::Clock
+    alloc: mem::Alloc
+} Driven
+
+/// A port to the driver, asked for until the `Control` mints one.
+fn Driven.port(self) -> os::Port[devices::Nic] fails task::Cancelled uses wait {
+    loop {
+        match first attempt await self.control.port(ident::Moniker(text: self.driver.text), credit: os::Credit(messages: DRIVER_CREDIT, calls: DRIVER_CREDIT), alloc: self.alloc) {
+            Ok(minted) => match os::Port[devices::Nic].of(minted) {
+                Some(nic) => return nic
+                None => {
+                }
+            }
+            Err(os::ControlError.Cancelled(cancelled)) => fail cancelled
+            Err(_) => {
+            }
+        }
+        try await self.clock.sleep(RETRY_MS)
+    }
+} Driven.port
+
+/// Posts the description of the device `path`, then each state its link takes, for good; the device is described again after its driver restarted, and for a vsock device, whose streams either ends, after its link went down.
+fn Driven.follow_link(self, path: devices::BusPath, out: sys::Outbox[Network]) fails task::Cancelled uses wait {
+    var known = UNLINKED
+    loop {
+        let nic = try await self.port()
+        var call = sys::Encoded.empty(self.alloc)
+        let reply = sys::Wire[devices::Nic].info(mut call)
+        let info = match first attempt await nic.call(take call, reply, alloc: self.alloc) {
+            Ok(given) => given
+            Err(os::PortError.Cancelled(cancelled)) => fail cancelled
+            Err(_) => {
+                try await self.clock.sleep(RETRY_MS)
+                continue
+            }
+        }
+        let vsock = info.medium == devices::Medium.Vsock
+        if not (attempt await out.described(path, take info)).is_ok() {
+            return
+        }
+        loop {
+            var asked = sys::Encoded.empty(self.alloc)
+            let linked = sys::Wire[devices::Nic].link(mut asked, known)
+            let state = match first attempt await nic.call(take asked, reply: linked, alloc: self.alloc) {
+                Ok(given) => Some(given)
+                Err(os::PortError.Cancelled(cancelled)) => fail cancelled
+                Err(_) => None
+            }
+            known = match state {
+                Some(given) => given
+                None => match vsock {
+                    true => UNLINKED
+                    false => known
+                }
+            }
+            if not (attempt await out.linked(path, state: known)).is_ok() {
+                return
+            }
+            if state.is_none() {
+                try await self.clock.sleep(RETRY_MS)
+            }
+            if state.is_none() or (vsock and not known.up) {
+                break
+            }
+        }
+    }
+} Driven.follow_link
+
+/// Receives frames on queue `queue` of the device `path` for good, posting each batch.
+fn Driven.receive_frames(self, path: devices::BusPath, queue: u16, out: sys::Outbox[Network]) fails task::Cancelled uses wait {
+    loop {
+        let nic = try await self.port()
+        loop {
+            var call = sys::Encoded.empty(self.alloc)
+            let reply = sys::Wire[devices::Nic].receive(mut call, queue, max: FRAMES_PER_RECEIVE)
+            let frames = match first attempt await nic.call(take call, reply, alloc: self.alloc) {
+                Ok(given) => given
+                Err(os::PortError.Cancelled(cancelled)) => fail cancelled
+                Err(_) => break
+            }
+            if not (attempt await out.received(path, take frames)).is_ok() {
+                return
+            }
+        }
+        try await self.clock.sleep(RETRY_MS)
+    }
+} Driven.receive_frames
+
+/// Sends each transmission `incoming` gives, charged to its lane's account under its cause, `net`'s own under this task's.
+fn Driven.send_frames(self, take incoming: task::Receiver[stack::Transmission]) fails task::Cancelled uses wait {
+    var transmissions = incoming
+    let own = os::Header.current()
+    loop {
+        let nic = try await self.port()
+        loop {
+            let Some(stack::Transmission(nic: _, lane: lane, frames: frames)) = try await mut transmissions.receive() else {
+                return
+            }
+            var header = own
+            if lane.account != 0 {
+                header = os::Header.of_work(cause: lane.cause, slot: own.sender).charged_to(lane.account)
+            }
+            if not try await send_batch(nic, header, queue: lane.queue, take frames, alloc: self.alloc) {
+                break
+            }
+        }
+        try await self.clock.sleep(RETRY_MS)
+    }
+} Driven.send_frames
+
+/// Sends `frames` through queue `queue` of `nic` as work of header `header`; whether the driver took them or refused them, rather than failing to answer.
+fn send_batch(
+    nic: os::Port[devices::Nic],
+    header: os::Header,
+    queue: u16,
+    take frames: mem::List[mem::Bytes],
+    alloc: mem::Alloc,
+    ) -> bool fails task::Cancelled uses wait {
+    var given = Some(take frames)
+    let sent = attempt await sys::run_headed(header.carried(), body: fn[mut given]() fails os::PortError[devices::DeviceError] uses wait {
+        let Some(batch) = mut given.extract() else {
+            return
+        }
+        var call = sys::Encoded.empty(alloc)
+        let reply = sys::Wire[devices::Nic].send(mut call, queue, frames: take batch)
+        try await nic.call(take call, reply, alloc)
+    })
+    return match first sent {
+        Ok(_) => true
+        Err(os::PortError.Cancelled(cancelled)) => fail cancelled
+        Err(os::PortError.Failed(failure)) => failure != devices::DeviceError.Reset
+        Err(_) => false
+    }
+} send_batch
+
+/// Takes the description of the NIC of the device `path`: its interface in the stack and its queues' tasks when it is new, else the context id of a vsock one.
+fn Networking.described(
+    mut self,
+    take path: devices::BusPath,
+    take info: devices::NicInfo,
+    mut env: Env,
+    mut cx: sys::Cx[Network],
+    ) {
+    let Some(at) = self.attachments.position(fn(each: Attachment) => each.path == path) else {
+        return
+    }
+    match self.attachments[at].interface_id {
+        Some(id) => {
+            if info.medium == devices::Medium.Vsock {
+                mut self.network.renumber(id, cid: stack::context_id(info))
+            }
+        }
+        None => {
+            let name = interface_name(self.attachments[at].driver)
+            self.attachments[at].interface_id = Some(mut self.network.attach(name.as_str(), info, now: env.now_ms(), alloc: env.alloc))
+            self.attachments[at].queues = info.queues.max(1)
+            mut self.start_queues(at, mut env, mut cx)
+        }
+    }
+    mut self.after_event(mut env, mut cx)
+} Networking.described
+
+/// The interface's name: the last segment of its driver's moniker.
+fn interface_name(driver: ident::Moniker) -> text::Fixed[59] {
+    let text = driver.text.as_str()
+    var cut: usize = 0
+    for at in 0..<text.byte_len() {
+        if text.as_bytes()[at] == b'.' {
+            cut = at + 1
+        }
+    }
+    return match text.slice_bytes(cut, end: text.byte_len()) {
+        Some(last) => text::Fixed[59].of(last)
+        None => text::Fixed[59].of(text)
+    }
+} interface_name
+
+/// The interface of the device `path`, `None` before its driver described it.
+fn Networking.interface_of(self, path: devices::BusPath) -> Option[u32] {
+    let Some(at) = self.attachments.position(fn(each: Attachment) => each.path == path) else {
+        return None
+    }
+    return self.attachments[at].interface_id
+} Networking.interface_of
+
+/// Takes the link of the device `path`.
+fn Networking.linked(
+    mut self,
+    take path: devices::BusPath,
+    take state: devices::LinkState,
+    mut env: Env,
+    mut cx: sys::Cx[Network],
+    ) {
+    let Some(id) = self.interface_of(path) else {
+        return
+    }
+    mut self.network.link_changed(id, state, now: env.now_ms(), random: env.random, alloc: env.alloc)
+    mut self.after_event(mut env, mut cx)
+} Networking.linked
+
+/// Takes the frames the device `path` received.
+fn Networking.received(
+    mut self,
+    take path: devices::BusPath,
+    take frames: mem::List[Untrusted[mem::Bytes]],
+    mut env: Env,
+    mut cx: sys::Cx[Network],
+    ) {
+    let Some(id) = self.interface_of(path) else {
+        return
+    }
+    mut self.network.frames(id, received: take frames, now: env.now_ms(), random: env.random, alloc: env.alloc)
+    mut self.after_event(mut env, mut cx)
+} Networking.received
+
+/// Hands `batch` to the sending task of its queue; one finding no room there is dropped, as a full queue drops frames.
+fn Networking.hand(mut self, take batch: stack::Transmission, mut env: Env) {
+    let Some(at) = self.attachments.position(fn(each: Attachment) => each.interface_id == Some(batch.nic)) else {
+        return
+    }
+    let path = self.attachments[at].path
+    let queue = batch.lane.queue
+    let Some(sender) = env.senders.position(fn(each: Sending) => each.path == path and each.queue == queue) else {
+        return
+    }
+    discard env.senders[sender].transmissions.offer(take batch)
+} Networking.hand

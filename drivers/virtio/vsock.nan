@@ -18,8 +18,10 @@ const PACKET_HEADER_BYTES: u32 = 44
 
 const PACKET_BYTES: u32 = 4_096
 
-/// The event of a transport reset.
+/// The event of a transport reset, and the link as one gives it.
 const TRANSPORT_RESET: u32 = 0
+
+const DOWN: devices::LinkState = devices::LinkState(up: false, full_duplex: true)
 
 /// The key of the keyed task relaying the device's interrupts.
 const SOCKET_RELAY: u64 = 1
@@ -78,7 +80,7 @@ pub open linear struct VsockEnv derives Send {
     alloc: mem::Alloc
 } VsockEnv
 
-/// The driver's state: the receives waiting, the available and used indices of the receive, transmit and event queues, the transmit buffers free, the sends waiting for some, the guest's context id, the link as last told, and the `link` requests waiting for it to change.
+/// The driver's state: the receives waiting, the available and used indices of the receive, transmit and event queues, the transmit buffers free, the sends waiting for some, the guest's context id, the link, the `link` requests waiting for it to change, and whether a transport reset came while none waited.
 pub closed struct Vsock derives Encode {
     pub receiving: mem::List[Receiving]
     pub rx_available: u16
@@ -92,6 +94,7 @@ pub closed struct Vsock derives Encode {
     pub cid: u64
     pub current: devices::LinkState
     pub watching: mem::List[Watching]
+    pub untold: bool
 } Vsock
 
 impl Vsock: sys::Component[VsockEnv, VsockDevice]
@@ -306,7 +309,7 @@ pub fn Vsock.start(mut env: VsockEnv) -> Vsock {
         event_available = offer(mut env.event_queue, head: slot, index: event_available, size: env.event_ring.size)
     }
     mut env.event_notify.write(Notify.queue, value: EVENTS_QUEUE)
-    return Vsock(receiving: mem::List.empty(env.alloc), rx_available: rx_available, rx_used: 0, tx_available: 0, tx_used: 0, event_available: event_available, event_used: 0, free: take free, sending: mem::List.empty(env.alloc), cid: mut env.cid(), current: devices::LinkState(up: true, full_duplex: true), watching: mem::List.empty(env.alloc))
+    return Vsock(receiving: mem::List.empty(env.alloc), rx_available: rx_available, rx_used: 0, tx_available: 0, tx_used: 0, event_available: event_available, event_used: 0, free: take free, sending: mem::List.empty(env.alloc), cid: mut env.cid(), current: devices::LinkState(up: true, full_duplex: true), watching: mem::List.empty(env.alloc), untold: false)
 } Vsock.start
 
 /// Once started, turns each interrupt into a message.
@@ -328,8 +331,12 @@ pub fn Vsock.info(mut self, mut env: VsockEnv, mut cx: sys::Cx[VsockDevice]) -> 
     return devices::NicInfo(medium: devices::Medium.Vsock, address: take address, mtu_bytes: PACKET_BYTES - PACKET_HEADER_BYTES, queues: 1, rx_checksum: false, tx_checksum: false, tso: false)
 } Vsock.info
 
-/// The link at once when it differs from `known`, else once a transport reset changes it.
+/// The link at once when it differs from `known`, else once a transport reset changes it; down at once for a reset that came while nobody waited.
 pub fn Vsock.link(mut self, take known: devices::LinkState, mut env: VsockEnv, mut cx: sys::Cx[VsockDevice]) -> devices::LinkState fails devices::DeviceError {
+    if self.untold {
+        self.untold = false
+        return DOWN
+    }
     if self.current != known {
         return self.current
     }
@@ -380,9 +387,8 @@ pub fn Vsock.receive(
     if queue != 0 or max == 0 {
         fail devices::DeviceError.OutOfRange
     }
-    let account = os::Header.current().account
     if self.receiving.len() == 0 {
-        let taken = mut self.take_packets(max, account, mut env)
+        let taken = mut self.take_packets(max, mut env)
         if taken.len() > 0 {
             return taken
         }
@@ -390,7 +396,7 @@ pub fn Vsock.receive(
     let Some(request) = mut cx.postpone() else {
         fail devices::DeviceError.Io
     }
-    mut self.receiving.push(Receiving(request: request, account: account, max: max))
+    mut self.receiving.push(Receiving(request: request, max: max))
     if unmute(mut env.rx_queue, seen: self.rx_used, event_idx: false) {
         mut cx.send(VsockDevice.signalled())
     }
@@ -417,7 +423,7 @@ fn Vsock.signalled(mut self, mut env: VsockEnv, mut cx: sys::Cx[VsockDevice]) {
     mute(mut env.rx_queue)
     while self.receiving.len() > 0 {
         let waiting = self.receiving[0]
-        let taken = mut self.take_packets(max: waiting.max, account: waiting.account, mut env)
+        let taken = mut self.take_packets(max: waiting.max, mut env)
         if taken.len() == 0 {
             break
         }
@@ -457,10 +463,10 @@ fn Vsock.take_events(mut self, mut env: VsockEnv, mut cx: sys::Cx[VsockDevice]) 
             continue
         }
         self.cid = mut env.cid()
-        let down = devices::LinkState(up: false, full_duplex: true)
+        self.untold = self.watching.len() == 0
         while self.watching.len() > 0 {
             let watched = mut self.watching.remove(0)
-            let answered: Result[devices::LinkState, devices::DeviceError] = Ok(down)
+            let answered: Result[devices::LinkState, devices::DeviceError] = Ok(DOWN)
             reply_with(watched.request, result: answered, alloc: env.alloc, mut cx)
         }
     }
@@ -469,10 +475,9 @@ fn Vsock.take_events(mut self, mut env: VsockEnv, mut cx: sys::Cx[VsockDevice]) 
     }
 } Vsock.take_events
 
-/// Up to `max` packets the receive queue holds, each buffer handed back to the device once read, charged to the account `account`.
-fn Vsock.take_packets(mut self, max: u32, account: u32, mut env: VsockEnv) -> mem::List[Untrusted[mem::Bytes]] {
+/// Up to `max` packets the receive queue holds, each buffer handed back to the device once read.
+fn Vsock.take_packets(mut self, max: u32, mut env: VsockEnv) -> mem::List[Untrusted[mem::Bytes]] {
     var taken = mem::List[Untrusted[mem::Bytes]].empty(env.alloc)
-    var bytes: u64 = 0
     let size = env.rx_ring.size
     while taken.len() < usize.widen(max) {
         let Some(entry) = next_used(mut env.rx_queue, seen: self.rx_used, size) else {
@@ -481,9 +486,7 @@ fn Vsock.take_packets(mut self, max: u32, account: u32, mut env: VsockEnv) -> me
         self.rx_used = self.rx_used.wrapping_add(1)
         let slot = u16.truncate(entry.id) % size
         if entry.len >= PACKET_HEADER_BYTES and entry.len <= PACKET_BYTES {
-            let packet = read_packet(mut env.received, slot, length: usize.widen(entry.len), alloc: env.alloc)
-            bytes += u64.widen(packet.byte_len())
-            mut taken.push(take packet)
+            mut taken.push(read_packet(mut env.received, slot, length: usize.widen(entry.len), alloc: env.alloc))
         }
         let address = env.received.at(usize.widen(slot)).bus_addr().value
         mut env.rx_queue.write_release_at(Queue.descriptors, index: usize.widen(slot), value: Descriptor(addr: address, len: PACKET_BYTES, flags: WRITE, next: 0))
@@ -491,7 +494,6 @@ fn Vsock.take_packets(mut self, max: u32, account: u32, mut env: VsockEnv) -> me
     }
     if taken.len() > 0 {
         mut env.rx_notify.write(Notify.queue, value: RECEIVING_QUEUE)
-        discard env.meter.charge(account, bytes, written: false)
     }
     return taken
 } Vsock.take_packets

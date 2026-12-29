@@ -1,0 +1,308 @@
+//! What `net` tells: the events of chapter 16, told to the journal in order, and `/live/net` with its flows' records, published when what they show changes, the flows' counts once a second.
+
+/// How long after the flows' counts were published they are published again.
+const COUNTS_MS: u64 = 1_000
+
+/// Where the flows' records lie, and the children one listing of them gives.
+const FLOWS_PATH: Str = "/live/net/flows"
+
+const FLOWS_LISTED: u32 = 256
+
+/// The payload of `net.link-up` and `net.link-down`.
+pub closed struct LinkEvent derives Render, Encode {
+    pub interface_name: text::String
+    pub link: devices::LinkState
+} LinkEvent
+
+/// The payload of `net.address-added` and `net.address-removed`.
+pub closed struct AddressEvent derives Render, Encode {
+    pub interface_name: text::String
+    pub address: text::String
+    pub origin: AddressOrigin
+} AddressEvent
+
+/// The payload of `net.address-conflict`: the interface, the address and the other host's link-layer address.
+pub closed struct ConflictEvent derives Render, Encode {
+    pub interface_name: text::String
+    pub address: text::String
+    pub other: mem::Bytes
+} ConflictEvent
+
+/// The payload of `net.egress-denied`.
+pub closed struct DeniedEvent derives Render, Encode {
+    pub account: text::String
+    pub session: Option[ident::SessionId]
+    pub principal: ident::Principal
+    pub host: text::String
+    pub port: u16
+} DeniedEvent
+
+/// The payload of `net.flow-closed`: the flow's record and how long it lived.
+pub closed struct ClosedEvent derives Render, Encode {
+    pub flow: LiveFlow
+    pub duration_ns: u64
+} ClosedEvent
+
+/// An event waiting for the journal; a denial and a closed flow name the account numbered `account` when they are told.
+pub closed enum Notice derives Encode {
+    Linked(up: bool, payload: LinkEvent)
+    Addressed(added: bool, payload: AddressEvent)
+    Conflicted(ConflictEvent)
+    Denied(account: u32, payload: DeniedEvent)
+    Closed(account: u32, payload: ClosedEvent)
+} Notice
+
+/// Takes a notice of the stack: an event to tell, and for the end of a flow someone holds its record's withdrawal.
+fn Networking.take_notice(mut self, take notice: stack::Notice, mut env: Env) {
+    let alloc = env.alloc
+    match notice {
+        stack::Notice.LinkChanged(nic: name, state: state) => mut self.notices.push(Notice.Linked(up: state.up, payload: LinkEvent(interface_name: take name, link: state)))
+        stack::Notice.AddressAdded(nic: name, address: address, origin: origin) => mut self.notices.push(Notice.Addressed(added: true, payload: AddressEvent(interface_name: take name, address: address.text(alloc), origin: AddressOrigin.of(origin))))
+        stack::Notice.AddressRemoved(nic: name, address: address, origin: origin) => mut self.notices.push(Notice.Addressed(added: false, payload: AddressEvent(interface_name: take name, address: address.text(alloc), origin: AddressOrigin.of(origin))))
+        stack::Notice.AddressConflict(nic: name, address: address, other: other) => mut self.notices.push(Notice.Conflicted(ConflictEvent(interface_name: take name, address: address.text(alloc), other: take other)))
+        stack::Notice.FlowEnded(flow: flow, kind: kind, local: local, peer: peer, sent_bytes: sent, received_bytes: received) => {
+            let Some(held) = mut self.holders.remove(flow) else {
+                return
+            }
+            let now = env.now_ms()
+            let record = record_of(flow, held, kind, local, peer, sent, received, now, alloc)
+            if held.shown_bytes.is_some() {
+                mut self.withdrawn.push(flow)
+            }
+            mut self.notices.push(Notice.Closed(account: held.claim.lane.account, payload: ClosedEvent(flow: take record, duration_ns: now.saturating_sub(held.opened_ms) * 1_000_000)))
+        }
+    }
+} Networking.take_notice
+
+/// The transport of a flow of `kind`.
+fn transport_of(kind: stack::Kind) -> FlowTransport {
+    return match kind {
+        stack::Kind.Tcp => FlowTransport.Tcp
+        stack::Kind.Udp => FlowTransport.Udp
+        stack::Kind.Vsock => FlowTransport.Vsock
+    }
+} transport_of
+
+/// The record of the flow `flow` that `held` describes, of `kind` between `local` and `peer` with its bytes each way, as of `now`; its account is left to name.
+fn record_of(
+    flow: u64,
+    held: Holding,
+    kind: stack::Kind,
+    local: stack::Endpoint,
+    peer: stack::Endpoint,
+    sent: u64,
+    received: u64,
+    now: u64,
+    alloc: mem::Alloc,
+    ) -> LiveFlow {
+    let transport = transport_of(kind)
+    let name = match held.name {
+        Some(text) => Some(text::String.of(text.as_str(), alloc))
+        None => None
+    }
+    return LiveFlow(id: flow, account: text::String.empty(alloc), session: held.session, principal: ident::Principal(text: held.claim.principal.text), transport: transport, local: end_text(local, transport, alloc), peer: end_text(peer, transport, alloc), origin: origin_of(peer, transport, name, alloc), name: take name, sent_bytes: sent, received_bytes: received, opened: held.opened, as_of: now * 1_000_000)
+} record_of
+
+/// Has a keyed task tell the journal the notice at the head of the queue, taken off it, once none is being told.
+fn Networking.notify(mut self, mut env: Env, mut cx: sys::Cx[Network]) {
+    if self.notifying or self.notices.len() == 0 {
+        return
+    }
+    self.notifying = true
+    let notice = mut self.notices.remove(0)
+    let events = env.events
+    let callers = env.callers
+    let alloc = env.alloc
+    mut cx.spawn(key: NOTIFYING, run: fn[take notice](out: sys::Outbox[Network]) fails task::Cancelled uses wait limits stack 32_768 {
+        try await tell(take notice, events, callers, alloc)
+        discard attempt await out.notified()
+    })
+} Networking.notify
+
+/// Tells the journal the event of `notice`.
+fn tell(take notice: Notice, events: journal::Source, callers: os::Callers, alloc: mem::Alloc) fails task::Cancelled uses wait {
+    match notice {
+        Notice.Linked(up: up, payload: payload) => {
+            let kind = match up {
+                true => "net.link-up"
+                false => "net.link-down"
+            }
+            try await events.emit(kind, severity: journal::Severity.Info, payload, alloc)
+        }
+        Notice.Addressed(added: added, payload: payload) => {
+            let kind = match added {
+                true => "net.address-added"
+                false => "net.address-removed"
+            }
+            try await events.emit(kind, severity: journal::Severity.Info, payload, alloc)
+        }
+        Notice.Conflicted(payload) => try await events.emit("net.address-conflict", severity: journal::Severity.Warn, payload, alloc)
+        Notice.Denied(account: account, payload: payload) => {
+            var event = payload
+            event.account = try await account_name(callers, account, session: event.session, alloc)
+            try await events.emit("net.egress-denied", severity: journal::Severity.Notice, payload: event, alloc)
+        }
+        Notice.Closed(account: account, payload: payload) => {
+            var event = payload
+            event.flow.account = try await account_name(callers, account, session: event.flow.session, alloc)
+            try await events.emit("net.flow-closed", severity: journal::Severity.Info, payload: event, alloc)
+        }
+    }
+} tell
+
+/// The name of the account numbered `account`: the session's when it is one's, else its instance's moniker, `net` for the core's.
+fn account_name(callers: os::Callers, account: u32, session: Option[ident::SessionId], alloc: mem::Alloc) -> text::String fails task::Cancelled uses wait {
+    match session {
+        Some(id) => return text::String.of(id.to_text(current_boot: id.boot).as_str(), alloc)
+        None => {
+        }
+    }
+    return match try await callers.moniker_of(account) {
+        Some(moniker) => text::String.of(moniker.text.as_str(), alloc)
+        None => text::String.of("net", alloc)
+    }
+} account_name
+
+/// The journal took the notice told: the next one is.
+fn Networking.notified(mut self, mut env: Env, mut cx: sys::Cx[Network]) {
+    self.notifying = false
+    mut self.notify(mut env, mut cx)
+} Networking.notified
+
+/// Has the flows' counts published at once.
+fn Networking.show_counts(mut self) {
+    self.network.counting = true
+    self.counts_due_ms = 0
+} Networking.show_counts
+
+/// A flow's record to publish, its account numbered `account`.
+struct Shown {
+    account: u32
+    record: LiveFlow
+} Shown
+
+/// What a publication carries: whether every flow's record goes first, an earlier incarnation having left them, `/live/net` when it changed, the records of flows, and those to withdraw.
+struct Publication {
+    stale: bool
+    record: Option[LiveNet]
+    flows: mem::List[Shown]
+    withdrawn: mem::List[u64]
+} Publication
+
+/// Publishes `/live/machine` again when the `nic` condition changed, and has a keyed task publish what else changed, once none is being published.
+fn Networking.publish(mut self, mut env: Env, mut cx: sys::Cx[Network]) {
+    mut self.measure(mut env, mut cx)
+    let now = env.now_ms()
+    let counts = self.network.counting and now >= self.counts_due_ms
+    if self.publishing or not (counts or self.network.changed or self.stale or self.withdrawn.len() > 0) {
+        return
+    }
+    self.publishing = true
+    let publication = mut self.publication(counts, now, mut env)
+    let live = env.live
+    let callers = env.callers
+    let alloc = env.alloc
+    mut cx.spawn(key: PUBLISHING, run: fn[take publication](out: sys::Outbox[Network]) fails task::Cancelled uses wait limits stack 32_768 {
+        try await show(take publication, live, callers, alloc)
+        discard attempt await out.published()
+    })
+} Networking.publish
+
+/// What changed since the last publication, with the flows whose counts did when `counts`.
+fn Networking.publication(mut self, counts: bool, now: u64, mut env: Env) -> Publication {
+    let alloc = env.alloc
+    var record: Option[LiveNet] = None
+    if self.network.changed {
+        self.network.changed = false
+        record = Some(live_of(self.network, desired: self.desired, since: self.since, wall: env.wall, now_ns: now * 1_000_000, alloc))
+    }
+    var flows = mem::List[Shown].empty(alloc)
+    if counts {
+        self.network.counting = false
+        self.counts_due_ms = now + COUNTS_MS
+        for flow in self.network.flows {
+            let Some(held) = self.holders.get(flow.id) else {
+                continue
+            }
+            let bytes = Some(flow.sent_bytes + flow.received_bytes)
+            if held.shown_bytes != bytes {
+                mut flows.push(Shown(account: held.claim.lane.account, record: record_of(flow.id, held, kind: flow.kind, local: flow.local, peer: flow.peer, sent: flow.sent_bytes, received: flow.received_bytes, now, alloc)))
+                self.holders[flow.id].shown_bytes = bytes
+            }
+        }
+    }
+    var withdrawn = mem::List[u64].empty(alloc)
+    while self.withdrawn.len() > 0 {
+        mut withdrawn.push(mut self.withdrawn.remove(0))
+    }
+    let stale = self.stale
+    self.stale = false
+    return Publication(stale: stale, record: take record, flows: take flows, withdrawn: take withdrawn)
+} Networking.publication
+
+/// Publishes `publication` through `live`.
+fn show(take publication: Publication, live: os::Live, callers: os::Callers, alloc: mem::Alloc) fails task::Cancelled uses wait {
+    let Publication(stale: stale, record: record, flows: flows, withdrawn: withdrawn) = publication
+    if stale {
+        try await withdraw_flows(live, alloc)
+    }
+    match record {
+        Some(value) => try await live.publish(LIVE_TYPE, value, alloc)
+        None => {
+        }
+    }
+    for each in take flows {
+        let Shown(account: account, record: shown) = each
+        var flow = shown
+        flow.account = try await account_name(callers, account, session: flow.session, alloc)
+        try await live.publish_below(below: flow_path(flow.id, alloc).as_str(), value: os::published(FLOW_TYPE, value: flow, alloc), alloc)
+    }
+    for flow in withdrawn {
+        try await live.withdraw_below(below: flow_path(flow, alloc).as_str(), alloc)
+    }
+} show
+
+/// Withdraws the record of every flow.
+fn withdraw_flows(live: os::Live, alloc: mem::Alloc) fails task::Cancelled uses wait {
+    loop {
+        let listed = try await live.list(FLOWS_PATH, after: None, limit: FLOWS_LISTED, alloc)
+        if listed.len() == 0 {
+            return
+        }
+        for each in listed {
+            var path = text::String.of("flows/", alloc)
+            mut path.append(each.name.as_str())
+            try await live.withdraw_below(below: path.as_str(), alloc)
+        }
+    }
+} withdraw_flows
+
+/// The path of a flow's record below `/live/net`.
+fn flow_path(flow: u64, alloc: mem::Alloc) -> text::String {
+    var path = text::String.of("flows/", alloc)
+    frames::push_decimal(mut path, value: flow)
+    return path
+} flow_path
+
+/// The publication ended: the next one runs when something changed meanwhile.
+fn Networking.published(mut self, mut env: Env, mut cx: sys::Cx[Network]) {
+    self.publishing = false
+    mut self.publish(mut env, mut cx)
+    mut self.arm(mut env, mut cx)
+} Networking.published
+
+/// Has a keyed task publish `/live/machine` again once whether an Ethernet interface runs, the `nic` condition, changed.
+fn Networking.measure(mut self, mut env: Env, mut cx: sys::Cx[Network]) {
+    let nic = self.network.interfaces.position(fn(each: stack::Interface) => each.medium == devices::Medium.Ethernet).is_some()
+    if self.nic == Some(nic) {
+        return
+    }
+    self.nic = Some(nic)
+    var machine = env.machine
+    machine.conditions.nic = nic
+    let live = env.machine_live
+    let alloc = env.alloc
+    mut cx.spawn(key: MEASURING, run: fn(out: sys::Outbox[Network]) fails task::Cancelled uses wait limits stack 16_384 {
+        try await live.publish("os::Machine", value: machine, alloc)
+    })
+} Networking.measure

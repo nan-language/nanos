@@ -1,0 +1,343 @@
+//! The TCP segments and UDP datagrams the interfaces receive: each to the flow or opened port it is for, connections opened by SYNs and by the SYN cookies answering them beyond a full backlog, resets and ICMP port unreachables for the others.
+
+/// The span of a SYN cookie's time slot.
+const COOKIE_SLOT_MS: u64 = 64_000
+
+/// Takes a TCP segment the interface received at one of its addresses: it goes to its connection; a SYN to an opened port opens one, waiting for `accept`, or beyond the backlog draws a SYN cookie; the ACK of a valid cookie opens one; anything else to a closed port gets a reset.
+pub fn Stack.tcp_in(
+    mut self,
+    index: usize,
+    header: frames::IpHeader,
+    body: Untrusted[Slice[u8]],
+    now: u64,
+    alloc: mem::Alloc,
+    ) {
+    if not self.interfaces[index].owns(header.destination) {
+        return
+    }
+    let pseudo = frames::Pseudo.of(header.source, destination: header.destination, protocol: frames::TCP_PROTOCOL, length: body.byte_len(), alloc)
+    let Ok(segment) = attempt frames::tcp(body, pseudo) else {
+        return
+    }
+    let Some(parts) = body.split_at(segment.data_at) else {
+        return
+    }
+    let local = Endpoint(address: header.destination, port: u32.widen(segment.destination_port), cid: 0)
+    let peer = Endpoint(address: header.source, port: u32.widen(segment.source_port), cid: 0)
+    match self.flow_between(kind: Kind.Tcp, local, peer) {
+        Some(at) => mut self.segment_arrived(at, segment, data: parts.tail, now, alloc)
+        None => mut self.unmatched(index, local, peer, segment, data_bytes: parts.tail.byte_len(), now, alloc)
+    }
+} Stack.tcp_in
+
+/// Hands the segment to the connection of the flow at `at`, sending what it sends in answer.
+fn Stack.segment_arrived(
+    mut self,
+    at: usize,
+    segment: frames::Segment,
+    data: Untrusted[Slice[u8]],
+    now: u64,
+    alloc: mem::Alloc,
+    ) {
+    let Some(held) = mut self.taken_connection(at) else {
+        return
+    }
+    var connection = held
+    let before = connection.readable.length
+    let arrival = mut connection.arrived(segment, data, now, alloc)
+    let gained = connection.readable.length.saturating_sub(before)
+    self.flows[at].connection = Some(take connection)
+    mut self.count(at, sent: 0, received: usize.widen(gained))
+    if data.byte_len() > 0 {
+        self.recipient = self.flows[at].lane.account
+    }
+    match arrival.reset {
+        Some(reset) => mut self.send_reset(local: self.flows[at].local, peer: self.flows[at].peer, seq: reset.seq, ack: reset.ack, queue: self.flows[at].lane.queue, now, alloc)
+        None => {
+        }
+    }
+    mut self.flush(at, now, alloc)
+} Stack.segment_arrived
+
+/// Takes a segment no connection holds.
+fn Stack.unmatched(
+    mut self,
+    index: usize,
+    local: Endpoint,
+    peer: Endpoint,
+    segment: frames::Segment,
+    data_bytes: usize,
+    now: u64,
+    alloc: mem::Alloc,
+    ) {
+    let flags = segment.flags
+    if (flags & frames::RST) != 0 {
+        return
+    }
+    let opened = self.port_at(segment.destination_port)
+    match opened {
+        Some(port) => {
+            if (flags & frames::SYN) != 0 and (flags & frames::ACK) == 0 {
+                mut self.open_inbound(index, port, local, peer, syn: segment, now, alloc)
+                return
+            }
+            if (flags & (frames::SYN | frames::ACK)) == frames::ACK {
+                match self.cookie_mss(local, peer, segment, now, alloc) {
+                    Some(mss) => {
+                        mut self.open_from_cookie(index, port, local, peer, segment, mss, now, alloc)
+                        return
+                    }
+                    None => {
+                    }
+                }
+            }
+        }
+        None => {
+        }
+    }
+    if (flags & frames::ACK) != 0 {
+        mut self.send_reset(local, peer, seq: segment.ack, ack: None, queue: 0, now, alloc)
+        return
+    }
+    var length = u32.truncate(data_bytes)
+    if (flags & frames::SYN) != 0 {
+        length += 1
+    }
+    if (flags & frames::FIN) != 0 {
+        length += 1
+    }
+    mut self.send_reset(local, peer, seq: 0, ack: Some(segment.seq.wrapping_add(length)), queue: 0, now, alloc)
+} Stack.unmatched
+
+/// Opens the inbound connection a SYN asks of the opened port at `port`, waiting for `accept`; beyond the backlog, answers with a SYN cookie instead.
+fn Stack.open_inbound(
+    mut self,
+    index: usize,
+    port: usize,
+    local: Endpoint,
+    peer: Endpoint,
+    syn: frames::Segment,
+    now: u64,
+    alloc: mem::Alloc,
+    ) {
+    let mss = tcp::mss_of(mtu: self.path_mtu(index, destination: peer.address, now), v4: local.address.is_v4())
+    if self.ports[port].waiting.len() >= BACKLOG {
+        mut self.send_cookie(local, peer, syn, mss, now, alloc)
+        return
+    }
+    let connection = tcp::Connection.accept(syn, initial: self.initial_sequence(local, peer, now, alloc), mss, now, alloc)
+    mut self.add_inbound(index, port, local, peer, take connection, now, alloc)
+} Stack.open_inbound
+
+/// Adds the flow of `connection`, which arrived at the opened port at `port`, to its backlog, charged to the port's owner, and sends what it has to send.
+fn Stack.add_inbound(
+    mut self,
+    index: usize,
+    port: usize,
+    local: Endpoint,
+    peer: Endpoint,
+    take connection: tcp::Connection,
+    now: u64,
+    alloc: mem::Alloc,
+    ) {
+    let queue = queue_of(local, peer, queues: self.interfaces[index].queues)
+    let lane = Lane(queue: queue, account: self.ports[port].owner.instance, cause: 0)
+    var flow = mut self.new_flow(kind: Kind.Tcp, nic: self.interfaces[index].id, lane, local, peer, alloc)
+    flow.connection = Some(take connection)
+    mut self.ports.at_mut(port).waiting.push(flow.id)
+    mut self.flows.push(take flow)
+    mut self.flush(at: self.flows.len() - 1, now, alloc)
+} Stack.add_inbound
+
+/// The MSS values a SYN cookie encodes by index.
+fn cookie_mss_value(index: u32) -> u32 {
+    return match index {
+        0 => 536
+        1 => 1_220
+        2 => 1_440
+        else => 1_460
+    }
+} cookie_mss_value
+
+/// The cookie of a connection between `local` and `peer` whose client began at `client`, in the time slot `slot`, for the MSS of index `index`: the slot in its top 5 bits, the index in the next 3, and 24 bits of a keyed hash of the connection, the slot and the client's sequence.
+fn Stack.cookie(
+    self,
+    local: Endpoint,
+    peer: Endpoint,
+    client: u32,
+    slot: u32,
+    index: u32,
+    alloc: mem::Alloc,
+    ) -> u32 {
+    var named = named_connection(local, peer, alloc)
+    frames::put_u32(mut named, value: client)
+    frames::put_u32(mut named, value: slot)
+    let hash = self.keyed(context: "NaN OS net SYN cookie 1", material: named.view(), alloc)
+    return (slot << 27) | (index << 24) | (hash & 0xFF_FFFF)
+} Stack.cookie
+
+/// Answers the SYN with a SYN-ACK whose initial sequence is its cookie, holding no state.
+fn Stack.send_cookie(
+    mut self,
+    local: Endpoint,
+    peer: Endpoint,
+    syn: frames::Segment,
+    mss: u32,
+    now: u64,
+    alloc: mem::Alloc,
+    ) {
+    let wanted = match syn.options.mss {
+        Some(offered) => mss.min(u32.widen(offered))
+        None => 536
+    }
+    var index: u32 = 0
+    for candidate in 1..<4u32 {
+        if cookie_mss_value(candidate) <= wanted {
+            index = candidate
+        }
+    }
+    let slot = u32.truncate(now / COOKIE_SLOT_MS) % 32
+    let cookie = self.cookie(local, peer, client: syn.seq, slot, index, alloc)
+    var options = frames::Options.none()
+    options.mss = Some(u16.truncate(cookie_mss_value(index)))
+    mut self.send_segment(local, peer, segment: tcp::Outgoing(seq: cookie, ack: syn.seq.wrapping_add(1), flags: frames::SYN | frames::ACK, window: 0xFFFF, options: options, data: mem::Bytes.empty(alloc)), lane: Lane.own(0), now, alloc)
+} Stack.send_cookie
+
+/// The MSS the cookie the segment acknowledges encodes, when it is a valid cookie of this slot or the one before; `None` otherwise.
+fn Stack.cookie_mss(
+    self,
+    local: Endpoint,
+    peer: Endpoint,
+    segment: frames::Segment,
+    now: u64,
+    alloc: mem::Alloc,
+    ) -> Option[u32] {
+    let cookie = segment.ack.wrapping_sub(1)
+    let slot = cookie >> 27
+    let index = (cookie >> 24) & 7
+    let current = u32.truncate(now / COOKIE_SLOT_MS) % 32
+    if index > 3 or (slot != current and slot != (current + 31) % 32) {
+        return None
+    }
+    if self.cookie(local, peer, client: segment.seq.wrapping_sub(1), slot, index, alloc) != cookie {
+        return None
+    }
+    return Some(cookie_mss_value(index))
+} Stack.cookie_mss
+
+/// Opens the established connection a valid cookie's ACK gives, waiting for `accept`; while the backlog is full the ACK is dropped, which the peer's data repeats.
+fn Stack.open_from_cookie(
+    mut self,
+    index: usize,
+    port: usize,
+    local: Endpoint,
+    peer: Endpoint,
+    segment: frames::Segment,
+    mss: u32,
+    now: u64,
+    alloc: mem::Alloc,
+    ) {
+    if self.ports[port].waiting.len() >= BACKLOG {
+        return
+    }
+    mut self.add_inbound(index, port, local, peer, connection: tcp::Connection.of_cookie(segment, mss, now, alloc), now, alloc)
+} Stack.open_from_cookie
+
+/// Takes a UDP datagram the interface received: a DHCP reply for its client, a DNS answer for a resolution in flight, a datagram for a flow or an opened port; any other to one of the interface's addresses gets an ICMP port unreachable within the rate limit.
+pub fn Stack.udp_in(
+    mut self,
+    index: usize,
+    header: frames::IpHeader,
+    body: Untrusted[Slice[u8]],
+    now: u64,
+    random: sys::Random,
+    alloc: mem::Alloc,
+    ) {
+    let pseudo = frames::Pseudo.of(header.source, destination: header.destination, protocol: frames::UDP_PROTOCOL, length: body.byte_len(), alloc)
+    let Ok(datagram) = attempt frames::udp(body, pseudo) else {
+        return
+    }
+    let Some(parts) = body.split_at(frames::UDP_HEADER_BYTES) else {
+        return
+    }
+    let Some(payload) = parts.tail.prefix(datagram.payload_bytes) else {
+        return
+    }
+    if datagram.destination_port == frames::CLIENT_PORT and datagram.source_port == frames::SERVER_PORT {
+        mut self.dhcp_in(index, message: payload, now, random, alloc)
+        return
+    }
+    let local = Endpoint(address: header.destination, port: u32.widen(datagram.destination_port), cid: 0)
+    let peer = Endpoint(address: header.source, port: u32.widen(datagram.source_port), cid: 0)
+    if datagram.source_port == frames::DNS_PORT and mut self.answered(local, peer, payload, now, random, alloc) {
+        return
+    }
+    if mut self.datagram_taken(local, peer, payload, alloc) or not self.interfaces[index].owns(header.destination) or not mut self.icmp_allowed(index, now) {
+        return
+    }
+    mut self.port_unreachable(header, body, now, alloc)
+} Stack.udp_in
+
+/// Holds the datagram `payload` from `peer` for the flow between it and `local`, else for the opened port it is to, dropped past the bytes each holds; false when neither exists.
+fn Stack.datagram_taken(
+    mut self,
+    local: Endpoint,
+    peer: Endpoint,
+    payload: Untrusted[Slice[u8]],
+    alloc: mem::Alloc,
+    ) -> bool {
+    let length = u32.truncate(payload.byte_len())
+    match self.flow_between(kind: Kind.Udp, local, peer) {
+        Some(at) => {
+            self.recipient = self.flows[at].lane.account
+            if self.flows[at].datagram_bytes + length <= DATAGRAM_BYTES {
+                mut self.flows.at_mut(at).datagrams.push(payload.copy_prefix(payload.byte_len(), alloc))
+                self.flows[at].datagram_bytes += length
+                mut self.count(at, sent: 0, received: usize.widen(length))
+            }
+            return true
+        }
+        None => {
+        }
+    }
+    let Some(at) = self.port_at(u16.truncate(local.port)) else {
+        return false
+    }
+    self.recipient = self.ports[at].owner.instance
+    if self.ports[at].datagram_bytes + length <= DATAGRAM_BYTES {
+        mut self.ports.at_mut(at).datagrams.push(Received(peer: peer, data: payload.copy_prefix(payload.byte_len(), alloc)))
+        self.ports[at].datagram_bytes += length
+    }
+    return true
+} Stack.datagram_taken
+
+/// Answers a datagram to a closed port with ICMP port unreachable, quoting its packet's header and first 8 bytes.
+fn Stack.port_unreachable(
+    mut self,
+    header: frames::IpHeader,
+    body: Untrusted[Slice[u8]],
+    now: u64,
+    alloc: mem::Alloc,
+    ) {
+    let v4 = header.source.is_v4()
+    let quoted_header = frames::ip_packet(frames::Sending(source: header.source, destination: header.destination, protocol: header.protocol, hop_limit: header.hop_limit, identification: 0, fragmentable: true, router_alert: false), payload: b"", fragment: None, alloc)
+    var quoted = quoted_header
+    let Some(head) = body.prefix(body.byte_len().min(8)) else {
+        return
+    }
+    mut quoted.append(frames::echoed(head, alloc).view())
+    let kind = match v4 {
+        true => frames::UNREACHABLE_V4
+        false => frames::UNREACHABLE_V6
+    }
+    let code = match v4 {
+        true => frames::PORT_UNREACHABLE_V4
+        false => frames::PORT_UNREACHABLE_V6
+    }
+    let protocol = match v4 {
+        true => frames::ICMP_PROTOCOL
+        false => frames::ICMPV6_PROTOCOL
+    }
+    let message = frames::icmp_message(kind, code, rest: 0, body: quoted.view(), source: header.destination, destination: header.source, alloc)
+    discard mut self.send_ip(source: header.destination, destination: header.source, protocol, payload: message.view(), lane: Lane.own(0), now, alloc)
+} Stack.port_unreachable

@@ -1,6 +1,6 @@
 # 0181. Gates for Egress and Listen
 
-Status: accepted
+Status: superseded by 0184
 
 ## Context
 

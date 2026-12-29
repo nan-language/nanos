@@ -8,11 +8,21 @@ impl Nets: sys::Kind[Netting, u8]
 
 impl Nets: sys::NetService
 
-/// What a world's network view reaches: the task serving it, and the allocator of the job's cell its orders and their answers are drawn through.
+/// What a world's network view reaches: the task serving it, the clock its orders' deadlines are read on, and the allocator of the job's cell its orders and their answers are drawn through.
 struct Netting {
-    orders: task::Sender[NetOrder]
+    orders: task::Sender[Asked]
+    clock: sys::Clock
     alloc: mem::Alloc
 } Netting
+
+/// An order of a network view and the deadline of the job's task asking it, `os::NO_DEADLINE` for none.
+struct Asked {
+    order: NetOrder
+    deadline: u64
+} Asked
+
+/// The orders a network view holds until the task serving it takes them.
+const ORDERS_WAITING: usize = 64
 
 /// What the task serving a network view carries out, each order telling its answer to the sender it holds: a listener on a port, a connection to a host, the next connection a listener accepts, reading from a connection, writing to it, closing it and resetting it. A listener's number is its gate's place plus one; a connection's holds that place plus one in its 16 high bits and its flow in the others.
 enum NetOrder {
@@ -30,7 +40,7 @@ const FLOW_BITS: u32 = 48
 
 /// The network view `self` reaches, failing as revoked once its root entry is revoked.
 fn Nets.netting(self) -> Netting fails sys::net::NetError {
-    let Some(netting) = sys::reach(self, body: fn(netting: Netting, record: u8) => Netting(orders: netting.orders.split(), alloc: netting.alloc)) else {
+    let Some(netting) = sys::reach(self, body: fn(netting: Netting, record: u8) => Netting(orders: netting.orders.split(), clock: netting.clock, alloc: netting.alloc)) else {
         fail sys::net::NetError.Denied
     }
     return netting
@@ -38,7 +48,8 @@ fn Nets.netting(self) -> Netting fails sys::net::NetError {
 
 /// Gives the task serving the network view `order` and waits for its answer, failing as denied once the task is gone.
 fn Netting.asked[T: Send](self, take order: NetOrder, take answers: task::Receiver[Result[T, sys::net::NetError]]) -> T fails sys::net::NetError uses wait {
-    match attempt await self.orders.send(take order) {
+    let deadline = task::deadline_ns(self.clock).value_or(os::NO_DEADLINE)
+    match attempt await self.orders.send(Asked(order: take order, deadline: deadline)) {
         Ok(_) => {
         }
         Err(task::SendError.Cancelled(cancelled)) => fail cancelled
@@ -101,50 +112,75 @@ pub fn Nets.reset(self, conn: u64) limits stack 4_096 {
     let Ok(netting) = attempt self.netting() else {
         return
     }
-    discard netting.orders.offer(NetOrder.Reset(conn: conn))
+    discard netting.orders.offer(Asked(order: NetOrder.Reset(conn: conn), deadline: os::NO_DEADLINE))
 } Nets.reset
 
 /// A listener holds nothing of its own beside its gate.
 pub fn Nets.release(self, listener: u64) limits stack 4_096 {
 } Nets.release
 
-/// Serves the orders of a network view over `gates` until its senders are gone.
-fn serve_nets(gates: mem::List[net::Gate], take orders: task::Receiver[NetOrder], alloc: mem::Alloc) fails task::Cancelled uses wait {
+/// Serves the orders of a network view over `gates` until its senders are gone, each as the job's work `header` in a task of its own, so that one waiting holds back no other.
+fn serve_nets(
+    gates: mem::List[net::Gate],
+    take orders: task::Receiver[Asked],
+    header: os::Header,
+    exec: task::Executor,
+    alloc: mem::Alloc,
+    ) fails task::Cancelled uses wait {
     var receiver = orders
-    loop {
-        let Some(order) = try await mut receiver.receive() else {
-            return
+    try await task::scope(exec, body: fn[mut receiver](s: task::Scope) fails task::Cancelled uses wait {
+        loop {
+            let Some(asked) = try await mut receiver.receive() else {
+                return
+            }
+            discard s.spawn(fn[take asked]() fails task::Cancelled uses wait limits stack 32_768 {
+                let work = header.dispatched(asked.deadline)
+                var given = Some(take asked)
+                try await sys::run_headed(work.carried(), body: fn[mut given]() fails task::Cancelled uses wait {
+                    match mut given.extract() {
+                        Some(each) => try await carry_net_order(gates.view(), order: take each.order, alloc)
+                        None => {
+                        }
+                    }
+                })
+            })
         }
-        match order {
-            NetOrder.Listen(port: port, answer: answer) => {
-                discard attempt await answer.send(listener_of(gates.view(), port, alloc))
-            }
-            NetOrder.Connect(host: host, port: port, answer: answer) => {
-                let dialled = try await connected(gates.view(), host: host.as_str(), port, alloc)
-                discard attempt await answer.send(take dialled)
-            }
-            NetOrder.Accept(listener: listener, answer: answer) => {
-                let taken = try await accepted(gates.view(), listener, alloc)
-                discard attempt await answer.send(take taken)
-            }
-            NetOrder.Read(conn: conn, max: max, answer: answer) => {
-                let read = try await read_conn(gates.view(), conn, max, alloc)
-                discard attempt await answer.send(take read)
-            }
-            NetOrder.Write(conn: conn, bytes: bytes, answer: answer) => {
-                let written = try await write_conn(gates.view(), conn, take bytes, alloc)
-                discard attempt await answer.send(take written)
-            }
-            NetOrder.Close(conn: conn, answer: answer) => {
-                let closed = try await close_conn(gates.view(), conn, reset: false, alloc)
-                discard attempt await answer.send(take closed)
-            }
-            NetOrder.Reset(conn: conn) => {
-                discard try await close_conn(gates.view(), conn, reset: true, alloc)
+    })
+} serve_nets
+
+/// Carries out `order` over `gates`, telling its answer.
+fn carry_net_order(gates: Slice[net::Gate], take order: NetOrder, alloc: mem::Alloc) fails task::Cancelled uses wait {
+    match order {
+        NetOrder.Listen(port: port, answer: answer) => {
+            discard attempt await answer.send(listener_of(gates, port, alloc))
+        }
+        NetOrder.Connect(host: host, port: port, answer: answer) => {
+            let dialled = try await connected(gates, host: host.as_str(), port, alloc)
+            discard attempt await answer.send(take dialled)
+        }
+        NetOrder.Accept(listener: listener, answer: answer) => {
+            let taken = try await accepted(gates, listener, alloc)
+            discard attempt await answer.send(take taken)
+        }
+        NetOrder.Read(conn: conn, max: max, answer: answer) => {
+            let read = try await read_conn(gates, conn, max, alloc)
+            discard attempt await answer.send(take read)
+        }
+        NetOrder.Write(conn: conn, bytes: bytes, answer: answer) => {
+            let written = try await write_conn(gates, conn, take bytes, alloc)
+            discard attempt await answer.send(take written)
+        }
+        NetOrder.Close(conn: conn, answer: answer) => {
+            let closed = try await close_conn(gates, conn, alloc)
+            discard attempt await answer.send(take closed)
+        }
+        NetOrder.Reset(conn: conn) => match conn_of(gates, conn) {
+            Some(held) => try await held.reset(alloc)
+            None => {
             }
         }
     }
-} serve_nets
+} carry_net_order
 
 /// The listener of the `Listen` gate for `port`, denied without one.
 fn listener_of(gates: Slice[net::Gate], port: u16, alloc: mem::Alloc) -> Result[u64, sys::net::NetError] {
@@ -241,15 +277,11 @@ fn write_conn(gates: Slice[net::Gate], conn: u64, take bytes: mem::Bytes, alloc:
     }
 } write_conn
 
-fn close_conn(gates: Slice[net::Gate], conn: u64, reset: bool, alloc: mem::Alloc) -> Result[Unit, sys::net::NetError] fails task::Cancelled uses wait {
+fn close_conn(gates: Slice[net::Gate], conn: u64, alloc: mem::Alloc) -> Result[Unit, sys::net::NetError] fails task::Cancelled uses wait {
     let Some(held) = conn_of(gates, conn) else {
         return Err(sys::net::NetError.Denied)
     }
-    let ended = match reset {
-        true => attempt await held.reset(alloc)
-        false => attempt await held.close(alloc)
-    }
-    return match ended {
+    return match attempt await held.close(alloc) {
         Ok(_) => Ok(Unit)
         Err(net::NetError.Cancelled(cancelled)) => fail cancelled
         Err(net::NetError.Failed(failure)) => Err(error_of(failure))
@@ -291,11 +323,13 @@ fn Shared.job_nets(self, driver: Driver, world: nanos::World, s: task::Scope) ->
     if gates.len() == 0 {
         return None
     }
-    let task::Channel(sender: orders, receiver: ordered) = task::Channel[NetOrder].bounded(1, alloc)
+    let task::Channel(sender: orders, receiver: ordered) = task::Channel[Asked].bounded(ORDERS_WAITING, alloc)
+    let header = os::Header.of_work(cause: driver.cause, slot: driver.slot)
+    let exec = self.config.exec
     discard s.spawn(fn[take gates, take ordered]() fails task::Cancelled uses wait limits stack 32_768 {
-        try await serve_nets(gates, orders: take ordered, alloc)
+        try await serve_nets(gates, orders: take ordered, header, exec, alloc)
     })
-    return Some(sys::Minter[Nets, Netting, u8].of(Netting(orders: take orders, alloc: world.alloc), alloc))
+    return Some(sys::Minter[Nets, Netting, u8].of(Netting(orders: take orders, clock: self.config.clock, alloc: world.alloc), alloc))
 } Shared.job_nets
 
 /// The network view `netting` serves, `None` without it or once revoked.
