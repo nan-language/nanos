@@ -1,6 +1,6 @@
 # 0094. Transfer accounting
 
-Status: accepted
+Status: superseded by 0187
 
 ## Context
 
