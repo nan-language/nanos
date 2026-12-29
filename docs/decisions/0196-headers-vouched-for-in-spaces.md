@@ -1,6 +1,6 @@
 # 0196. Headers vouched for in spaces
 
-Status: accepted
+Status: superseded by 0197
 
 ## Context
 

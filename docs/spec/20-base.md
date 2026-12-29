@@ -42,7 +42,7 @@ A **base instance** is an instance whose component is linked into the [kernel im
 8. `supervisor` reconciles `/sys/instances`, starting independent instances in parallel.
 9. `net` starts on a machine with `nic` or a vsock device; `link` opens its transports, and `console` starts.
 
-When `store`, `keys`, `journal` or `policy` has not been `running` within 30 s of the core's start, the kernel halts (`fault.base-not-running`), and the loader counts the boot ([health gate](03-boot.md#health-gate)). Another base instance that fails to start stays `failed` and shows in `/live/instances`.
+When `store`, `keys`, `journal` or `policy` has not been `running` within 60 s of the core's start, the kernel halts (`fault.base-not-running`), and the loader counts the boot ([health gate](03-boot.md#health-gate)). Another base instance that fails to start stays `failed` and shows in `/live/instances`.
 
 The lazy base instances have `lazy` set, start at their first message ([lazy start](06-execution.md#lazy-start)) and count as `converged` before it.
 
