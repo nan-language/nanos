@@ -60,13 +60,13 @@ The check runs when a plan writes a wire, when the runner builds an Env, and whe
 
 ## Calls
 
-`call` waits for a call credit, puts the request in the target's intake, and waits for the reply. A cancellation removes the request from the intake, or ends its pending reply. A request ends without a reply in these cases:
+`call` waits for a call credit, puts the request in the target's intake, and waits for the reply. A cancellation removes the request from the intake, or ends its pending reply; one that comes once the server has [replied](#replies) leaves the call to give that reply. A request ends without a reply in these cases:
 
 | Case | The call |
 | --- | --- |
 | its server stops, restarts or changes bundle ([runner tables](06-execution.md#runner-tables)) | fails with `port.server-stopped` |
 | its encoding does not decode at the server ([transfer](#transfer)) | fails with `port.malformed` |
-| its calling task is cancelled | fails with the cancellation |
+| its calling task is cancelled before the reply | fails with the cancellation |
 | its deadline passes | is cancelled by the caller's `task::within`; its outcome is `port.deadline` |
 
 A request's deadline is the calling task's ([deadlines](08-scheduling.md#deadlines)); at that deadline the runner removes the request from the server's intake or pending replies. A request without a deadline waits until it is answered or ends otherwise.
@@ -133,7 +133,8 @@ Only `Port`, `View`, `Control`, `Egress`, `Listen`, `WallClock` and `sys::Clock`
 Messages to and from an instance in an isolated space travel through the channels of its link with the core (requires [N23](22-nan.md#n23), [N59](22-nan.md#n59)). Its runner keeps its intake in the core:
 
 - **Handler calls.** The runner calls the instance's handlers down the link, each under the header of the message it handles (requires [N69](22-nan.md#n69)), and takes up it their replies and the messages the instance sends itself.
-- **Messages out.** A message through a port of an isolated instance goes up its link to the core, which charges the port's credit, checks its mask and the target's state as for any sender, gives it the header of the work that sent it (requires [N69](22-nan.md#n69), [N74](22-nan.md#n74)) and puts it in the target's intake; a reply goes back down. A call between instances of two isolated spaces thus crosses the core twice.
+- **Messages out.** A message through a port of an isolated instance goes up its link to the core, which charges the port's credit, checks its mask and the target's state as for any sender, gives it the header of the work that sent it (requires [N69](22-nan.md#n69)) and puts it in the target's intake; a reply goes back down. A call between instances of two isolated spaces thus crosses the core twice.
+- **Headers.** A header the core gives an isolated instance or job holds, in place of its flags, a tag: the SipHash-2-4 of its other fields and of the instance's slot, under a key drawn at each boot. Work sending under a header whose tag does not match is the instance's own: its cause is the boot's, it is charged to the instance's account and has no deadline.
 - **Payloads.** A message past 1 MiB moves by its frames ([transfers](05-memory.md#transfers)).
 - **Capabilities.** A capability argument of a message an isolated instance handles crosses into its space with the handler call, and one of a message or reply through a port of an isolated instance crosses with it (requires [N68](22-nan.md#n68)).
 - **Untrusted sides.** The core reads what a space sends as untrusted: a message it does not decode, or past 1 MiB without moving, breaches the link, an integrity fault of the instance ([faults](04-kernel.md#faults)).

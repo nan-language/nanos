@@ -1,6 +1,6 @@
 # Requirements on NaN
 
-This chapter defines the features NaN OS requires of NaN beyond language 1 as the toolchain v0.1.0 implements it. Each requirement states what language 1 provides, what NaN OS requires, the chapters whose rules depend on it, and the issue of the NaN repository that requests it. A rule elsewhere followed by `(requires Nn)`, linked to its entry here, depends on Nn. The identifiers are stable; N18, N51, N53 and N64 are unassigned.
+This chapter defines the features NaN OS requires of NaN beyond language 1 as the toolchain v0.1.0 implements it. Each requirement states what language 1 provides, what NaN OS requires, the chapters whose rules depend on it, and the issue of the NaN repository that requests it. A rule elsewhere followed by `(requires Nn)`, linked to its entry here, depends on Nn. The identifiers are stable; N18, N51, N53, N64 and N74 are unassigned.
 
 ## N1
 
@@ -712,12 +712,3 @@ This chapter defines the features NaN OS requires of NaN beyond language 1 as th
 - **NaN OS requires:** each line of a space reaching the core under the header of the task logging it.
 - **Chapters:** [17](17-observability.md).
 - **Issue:** [nan-language/nan#336](https://github.com/nan-language/nan/issues/336).
-
-## N74
-
-**Headers made up in a space.**
-
-- **Language 1:** a kernel makes each call of an isolated space under the header of the task making it, which `sys::run_headed` lets the space choose (NaN 14 §Component instances, NaN 26 §Headers).
-- **NaN OS requires:** each call of a space reaching the core under a header the core gave the job or instance making it.
-- **Chapters:** [07](07-communication.md).
-- **Issue:** [nan-language/nan#337](https://github.com/nan-language/nan/issues/337).

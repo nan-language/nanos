@@ -1,6 +1,6 @@
 # 0184. Owners and lanes of flows
 
-Status: accepted
+Status: superseded by 0194
 
 ## Context
 

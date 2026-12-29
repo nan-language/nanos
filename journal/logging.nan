@@ -8,10 +8,16 @@ impl Logging: sys::Kind[Logger, u8]
 
 impl Logging: sys::LogService
 
-/// What a log capability reaches: where its records go, the instance it names, the records that found no room since one last did, and the cell its records are drawn from.
+/// The records of the log capabilities of incarnations in the shared space and in an isolated one.
+const IN_SHARED: u8 = 0
+
+const IN_ISOLATED: u8 = 1
+
+/// What a log capability reaches: where its records go, the instance it names, what vouches for the headers that instance has in an isolated space, the records that found no room since one last did, and the cell its records are drawn from.
 struct Logger {
     records: task::Sender[Logged]
     instance: ident::Moniker
+    vouching: Option[os::Vouching]
     dropped: mem::Shared[core::atomic::AtomicU64]
     alloc: mem::Alloc
 } Logger
@@ -31,14 +37,18 @@ pub open linear struct MintedLogging derives Send {
     minter: sys::Minter[Logging, Logger, u8]
 } MintedLogging
 
-/// A root entry of log capabilities naming `instance`, handing their records to `records` from `alloc`.
-pub fn MintedLogging.of(records: task::Sender[Logged], take instance: ident::Moniker, alloc: mem::Alloc) -> MintedLogging {
-    let logger = Logger(records: records.split(), instance: take instance, dropped: mem::Shared.of(core::atomic::AtomicU64.of(0), alloc), alloc: alloc)
+/// A root entry of log capabilities naming `instance`, whose headers in an isolated space `vouching` reads, handing their records to `records` from `alloc`.
+pub fn MintedLogging.of(records: task::Sender[Logged], take instance: ident::Moniker, vouching: Option[os::Vouching], alloc: mem::Alloc) -> MintedLogging {
+    let logger = Logger(records: records.split(), instance: take instance, vouching: vouching, dropped: mem::Shared.of(core::atomic::AtomicU64.of(0), alloc), alloc: alloc)
     return MintedLogging(minter: sys::Minter[Logging, Logger, u8].of(take logger, alloc))
 } MintedLogging.of
 
-pub fn MintedLogging.mint(self) -> Logging {
-    return self.minter.mint(0)
+/// A log capability for an incarnation of the instance, `isolated` when it runs in an isolated space.
+pub fn MintedLogging.mint(self, isolated: bool) -> Logging {
+    return self.minter.mint(match isolated {
+        true => IN_ISOLATED
+        false => IN_SHARED
+    })
 } MintedLogging.mint
 
 /// Revokes every log capability of this root entry.
@@ -49,12 +59,16 @@ pub fn MintedLogging.close(take self) {
 
 /// Hands the record to the core, or counts it lost when the core has no room for it; nothing once the capability is stale.
 pub fn Logging.log(self, level: sys::LogLevel, message: Str, value: Str) limits stack 4_096 {
-    let Some(logger) = sys::reach(self, body: fn(state: Logger, record: u8) => state.share()) else {
+    let Some(logger) = sys::reach(self, body: fn(state: Logger, record: u8) => state.held(isolated: record == IN_ISOLATED)) else {
         return
+    }
+    let work = match logger.vouching {
+        Some(vouching) => vouching.current()
+        None => os::Header.current()
     }
     let alloc = logger.alloc
     let lost = logger.dropped.contents().swap(0)
-    match logger.records.offer(Logged(source: ident::Moniker(text: logger.instance.text), level: LogLevel.of(level), cause: os::Header.current().cause, message: text::String.of(message, alloc), value: text::String.of(value, alloc), lost: lost)) {
+    match logger.records.offer(Logged(source: ident::Moniker(text: logger.instance.text), level: LogLevel.of(level), cause: work.cause, message: text::String.of(message, alloc), value: text::String.of(value, alloc), lost: lost)) {
         Some(_) => {
             discard logger.dropped.contents().fetch_add(lost.saturating_add(1))
         }
@@ -63,9 +77,14 @@ pub fn Logging.log(self, level: sys::LogLevel, message: Str, value: Str) limits 
     }
 } Logging.log
 
-fn Logger.share(self) -> Logger {
-    return Logger(records: self.records.split(), instance: ident::Moniker(text: self.instance.text), dropped: self.dropped.share(), alloc: self.alloc)
-} Logger.share
+/// What a log capability of this root entry reaches, vouched for when its holder is `isolated`.
+fn Logger.held(self, isolated: bool) -> Logger {
+    let vouching = match isolated {
+        true => self.vouching
+        false => None
+    }
+    return Logger(records: self.records.split(), instance: ident::Moniker(text: self.instance.text), vouching: vouching, dropped: self.dropped.share(), alloc: self.alloc)
+} Logger.held
 
 /// The entry of `/journal/log` of the logged record, under the origin label `principal.inst.<source>`, of the cause `system` when it was logged in the core's own work.
 pub fn Logged.entry(take self, system: ident::Cause) -> LogRecord {
@@ -87,12 +106,9 @@ pub fn LogLevel.of(level: sys::LogLevel) -> LogLevel {
 test logs_reach_the_core_and_count_what_finds_no_room for Logging.log {
     let alloc = testing::world().alloc
     let task::Channel(sender: records, receiver: received) = task::Channel[Logged].bounded(1, alloc)
-    let minted = MintedLogging.of(records, instance: ident::Moniker(text: text::Fixed[59].of("fat")), alloc)
+    let minted = MintedLogging.of(records, instance: ident::Moniker(text: text::Fixed[59].of("fat")), vouching: None, alloc)
     defer take minted.close()
-    let Ok(log) = attempt sys::Log.served(minted.mint()) else {
-        expect false
-        return
-    }
+    let log = try sys::Log.served(minted.mint(isolated: false))
     log.warn("slow", value: 12u32)
     log.info("dropped", value: 0u32)
     var receiver = received
@@ -115,3 +131,30 @@ test logs_reach_the_core_and_count_what_finds_no_room for Logging.log {
     let caused = take later.entry(system)
     expect entry.origin.text.as_str() == "principal.inst.fat" and entry.cause == system and caused.cause == working
 } logs_reach_the_core_and_count_what_finds_no_room
+
+test lines_of_isolated_instances_have_the_cause_the_core_gave for Logging.log {
+    let world = testing::world()
+    let alloc = world.alloc
+    let task::Channel(sender: records, receiver: received) = task::Channel[Logged].bounded(1, alloc)
+    let vouching = os::Vouching.of(7, k1: 9).naming(3)
+    let minted = MintedLogging.of(records, instance: ident::Moniker(text: text::Fixed[59].of("fat")), vouching: Some(vouching), alloc)
+    defer take minted.close()
+    let log = try sys::Log.served(minted.mint(isolated: true))
+    let work = os::Header.of_work(cause: 5, slot: 3)
+    var receiver = received
+    try await sys::run_headed(vouching.vouched(work), body: fn() {
+        log.info("given", value: 0u32)
+    })
+    let Some(given) = try await mut receiver.receive() else {
+        expect false
+        return
+    }
+    try await sys::run_headed(work.carried(), body: fn() {
+        log.info("made up", value: 0u32)
+    })
+    let Some(made_up) = try await mut receiver.receive() else {
+        expect false
+        return
+    }
+    expect given.cause == 5 and made_up.cause == 0
+} lines_of_isolated_instances_have_the_cause_the_core_gave

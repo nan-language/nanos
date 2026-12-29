@@ -1,0 +1,332 @@
+//! The runner capability of an incarnation's component: the requests it has yet to answer, the replies it gives them and the summary it publishes, on their way to its driver.
+
+/// The limit of the cell an incarnation draws what it hands its driver through, which the incarnation's own cell bounds.
+const HANDED_LIMIT: usize = 0xFFFF_FFFF_FFFF_FFFF
+
+/// The fewest requests an incarnation's table has room for.
+const FEWEST_SLOTS: usize = 8
+
+/// The runner capability of an incarnation's component, which takes the replies to the requests it postponed, its summary and its requests for checkpoints.
+pub open struct Replier {
+} Replier
+
+impl Replier: sys::Kind[mem::Shared[Outgoing], u8]
+
+impl Replier: sys::RunnerService
+
+/// What an incarnation's component has for its driver: the requests it has yet to answer with the replies it gave, the last summary it published, and the signal telling that a reply or a summary waits; whether its checkpoints are kept and one is asked for; and where the replies' and summaries' copies are drawn from.
+struct Outgoing {
+    pending: hw::SpinLock[mem::List[Option[Pending]]]
+    summary: hw::SpinLock[Option[mem::Bytes]]
+    signal: hw::Signal[Unit]
+    keeps: bool
+    syncing: core::atomic::AtomicBool
+    alloc: mem::Alloc
+} Outgoing
+
+/// A request the component has yet to answer, by the number its driver gave it: whether its caller awaits the reply, and the reply once the component gave it, until the driver takes it.
+struct Pending {
+    request: u64
+    awaited: os::Awaited
+    reply: Option[sys::Encoded]
+} Pending
+
+/// A reply on its way to the driver, taken from the slot `slot`.
+struct Reply {
+    slot: usize
+    request: u64
+    reply: sys::Encoded
+} Reply
+
+/// Nothing yet for the driver, the requests `postponed` holds, which it takes, to be answered, copies drawn through `alloc`.
+fn Outgoing.of(keeps: bool, mut postponed: mem::List[Pending], alloc: mem::Alloc) -> Outgoing {
+    var slots = mem::List[Option[Pending]].empty(alloc)
+    loop {
+        let Some(pending) = mut postponed.pop() else {
+            break
+        }
+        mut slots.push(Some(take pending))
+    }
+    return Outgoing(pending: hw::SpinLock.of(take slots), summary: hw::SpinLock.of(None), signal: hw::Signal[Unit].empty(), keeps: keeps, syncing: core::atomic::AtomicBool.of(false), alloc: alloc)
+} Outgoing.of
+
+/// Has the component answer the call `id` when it is a request, whose caller `awaited` tells of; whether it is one.
+fn Outgoing.expects(self, id: u64, take awaited: Option[os::Awaited]) -> bool {
+    match awaited {
+        Some(asked) => {
+            self.expect_reply(request: id, awaited: take asked)
+            return true
+        }
+        None => return false
+    }
+} Outgoing.expects
+
+/// Has the component answer the request `request`, whose caller `awaited` tells of; one task at a time calls it.
+fn Outgoing.expect_reply(self, request: u64, take awaited: os::Awaited) {
+    var given = Some(Pending(request: request, awaited: take awaited, reply: None))
+    var larger: Option[mem::List[Option[Pending]]] = None
+    loop {
+        let full = hw::without_irqs(fn[mut given, mut larger](t: hw::IrqsDisabled) -> Option[usize] limits notrap, terminates {
+            return self.pending.with(t, body: fn[mut given, mut larger](mut slots: mem::List[Option[Pending]]) -> Option[usize] limits notrap, terminates, noalloc {
+                match mut larger.extract() {
+                    Some(next) => enlarge(mut slots, larger: take next)
+                    None => {
+                    }
+                }
+                for slot in mut slots {
+                    if slot.is_none() {
+                        slot = mut given.extract()
+                        return None
+                    }
+                }
+                return Some(slots.len())
+            })
+        })
+        let Some(count) = full else {
+            return
+        }
+        var next = mem::List[Option[Pending]].empty(self.alloc)
+        for _ in 0..<count.saturating_mul(2).max(FEWEST_SLOTS) {
+            mut next.push(None)
+        }
+        larger = Some(take next)
+    }
+} Outgoing.expect_reply
+
+/// Has `larger` take the place of `slots`, their requests first.
+fn enlarge(mut slots: mem::List[Option[Pending]], take larger: mem::List[Option[Pending]]) limits notrap, terminates, noalloc {
+    var next = larger
+    var index: usize = 0
+    for slot in mut slots {
+        if index < next.len() {
+            next[index] = mut slot.extract()
+        }
+        index = index.saturating_add(1)
+    }
+    slots = next
+} enlarge
+
+/// Ends the request `request`, which its handler call answered itself.
+fn Outgoing.forget(self, request: u64) {
+    hw::without_irqs(fn(t: hw::IrqsDisabled) limits notrap, terminates {
+        self.pending.with(t, body: fn(mut slots: mem::List[Option[Pending]]) limits notrap, terminates, noalloc {
+            for slot in mut slots {
+                let ended = match slot {
+                    Some(pending) => pending.request == request
+                    None => false
+                }
+                if ended {
+                    slot = None
+                }
+            }
+        })
+    })
+} Outgoing.forget
+
+/// Gives the request `request` its reply for the driver to take; false when the component has no such request to answer, or its caller gave it up, which ends it.
+fn Outgoing.reply(self, request: u64, take reply: sys::Encoded) -> bool {
+    let Some(awaited) = self.awaited_of(request) else {
+        return false
+    }
+    if not awaited.answer() {
+        self.forget(request)
+        return false
+    }
+    var given = Some(take reply)
+    return hw::without_irqs(fn[mut given](t: hw::IrqsDisabled) -> bool limits notrap {
+        let taken = self.pending.with(t, body: fn[mut given](mut slots: mem::List[Option[Pending]]) -> bool limits notrap, terminates, noalloc {
+            for slot in mut slots {
+                let Some(held) = mut slot.extract() else {
+                    continue
+                }
+                var pending = held
+                let answered = pending.request == request and pending.reply.is_none()
+                if answered {
+                    pending.reply = mut given.extract()
+                }
+                slot = Some(take pending)
+                if answered {
+                    return true
+                }
+            }
+            return false
+        })
+        if taken {
+            self.signal.post(t, value: Unit)
+        }
+        return taken
+    })
+} Outgoing.reply
+
+/// Whether the caller of the request `request` awaits its reply, none when the component has no such request to answer.
+fn Outgoing.awaited_of(self, request: u64) -> Option[os::Awaited] {
+    return hw::without_irqs(fn(t: hw::IrqsDisabled) -> Option[os::Awaited] limits notrap, terminates {
+        return self.pending.with(t, body: fn(mut slots: mem::List[Option[Pending]]) -> Option[os::Awaited] limits notrap, terminates, noalloc {
+            for slot in slots {
+                match first slot {
+                    Some(pending) if pending.request == request and pending.reply.is_none() => return Some(pending.awaited.share())
+                    else => {
+                    }
+                }
+            }
+            return None
+        })
+    })
+} Outgoing.awaited_of
+
+/// Holds `summary` for the driver, in place of one it has not taken.
+fn Outgoing.publish(self, take summary: mem::Bytes) {
+    var given = Some(take summary)
+    hw::without_irqs(fn[mut given](t: hw::IrqsDisabled) limits notrap {
+        self.summary.with(t, body: fn[mut given](mut held: Option[mem::Bytes]) limits notrap, terminates, noalloc {
+            held = mut given.extract()
+        })
+        self.signal.post(t, value: Unit)
+    })
+} Outgoing.publish
+
+/// The first reply given from the slot `from` on, which ends its request.
+fn Outgoing.take_reply(self, from: usize) -> Option[Reply] {
+    return hw::without_irqs(fn(t: hw::IrqsDisabled) -> Option[Reply] limits notrap, terminates {
+        return self.pending.with(t, body: fn(mut slots: mem::List[Option[Pending]]) -> Option[Reply] limits notrap, terminates, noalloc {
+            var index: usize = 0
+            for slot in mut slots {
+                let at = index
+                index = index.saturating_add(1)
+                if at < from {
+                    continue
+                }
+                let Some(held) = mut slot.extract() else {
+                    continue
+                }
+                var pending = held
+                match mut pending.reply.extract() {
+                    Some(reply) => return Some(Reply(slot: at, request: pending.request, reply: take reply))
+                    None => {
+                        slot = Some(take pending)
+                    }
+                }
+            }
+            return None
+        })
+    })
+} Outgoing.take_reply
+
+fn Outgoing.take_summary(self) -> Option[mem::Bytes] {
+    return hw::without_irqs(fn(t: hw::IrqsDisabled) -> Option[mem::Bytes] limits notrap, terminates {
+        return self.summary.with(t, body: fn(mut held: Option[mem::Bytes]) -> Option[mem::Bytes] limits notrap, terminates, noalloc {
+            return mut held.extract()
+        })
+    })
+} Outgoing.take_summary
+
+/// Hands the driver the replies and the summary that wait, each time the signal tells of one, until cancelled.
+fn Outgoing.hand_over(self, reports: task::Sender[Input], incarnation: u64) fails task::Cancelled uses wait {
+    loop {
+        try await self.signal.wait()
+        try await self.hand_all(reports, incarnation)
+    }
+} Outgoing.hand_over
+
+/// Hands the driver every reply and the summary that wait.
+fn Outgoing.hand_all(self, reports: task::Sender[Input], incarnation: u64) fails task::Cancelled uses wait {
+    var from: usize = 0
+    loop {
+        let Some(Reply(slot: slot, request: request, reply: reply)) = self.take_reply(from) else {
+            break
+        }
+        from = slot + 1
+        try await tell(reports, incarnation, report: Report.Answered(id: request, answer: os::Answer.Replied(take reply)))
+    }
+    match self.take_summary() {
+        Some(summary) => try await tell(reports, incarnation, report: Report.Published(summary: take summary))
+        None => {
+        }
+    }
+} Outgoing.hand_all
+
+/// A reply of `bytes` and the handles beside them, drawn through `alloc`.
+fn encoded_of(bytes: Slice[u8], handles: Slice[sys::Handle], alloc: mem::Alloc) -> sys::Encoded {
+    var reply = sys::Encoded.empty(alloc)
+    mut reply.bytes.append(bytes)
+    for handle in handles {
+        mut reply.handles.push(handle)
+    }
+    return reply
+} encoded_of
+
+/// Replies to the request `request` with `bytes` and the handles beside them; unknown when the component has no such request to answer, or its caller gave it up.
+pub fn Replier.reply(self, request: u64, bytes: Slice[u8], handles: Slice[sys::Handle]) fails sys::RunnerError limits stack 4_096 {
+    let awaited = sys::reach(self, body: fn(outgoing: mem::Shared[Outgoing], record: u8) -> bool {
+        return outgoing.contents().reply(request, reply: encoded_of(bytes, handles, alloc: outgoing.contents().alloc))
+    })
+    if awaited != Some(true) {
+        fail sys::RunnerError.Unknown
+    }
+} Replier.reply
+
+pub fn Replier.send_to(
+    self,
+    port: u64,
+    hash: sys::ProtocolHash,
+    bytes: Slice[u8],
+    handles: Slice[sys::Handle],
+    ) fails sys::RunnerError limits stack 4_096 {
+    fail sys::RunnerError.Unknown
+} Replier.send_to
+
+pub fn Replier.call(
+    self,
+    port: u64,
+    hash: sys::ProtocolHash,
+    bytes: Slice[u8],
+    handles: Slice[sys::Handle],
+    alloc: mem::Alloc,
+    ) -> sys::Encoded fails sys::RunnerError limits stack 4_096 {
+    fail sys::RunnerError.Unknown
+} Replier.call
+
+/// Hands the driver the component's summary, which it publishes with the instance's record.
+pub fn Replier.publish(self, summary: Slice[u8]) fails sys::RunnerError limits stack 4_096 {
+    let published = sys::reach(self, body: fn(outgoing: mem::Shared[Outgoing], record: u8) {
+        var bytes = mem::Bytes.empty(outgoing.contents().alloc)
+        mut bytes.append(summary)
+        outgoing.contents().publish(take bytes)
+    })
+    if published.is_none() {
+        fail sys::RunnerError.Unknown
+    }
+} Replier.publish
+
+/// Asks for a checkpoint of the component once it is idle; unknown when the instance keeps none.
+pub fn Replier.sync(self) fails sys::RunnerError limits stack 4_096 {
+    let asked = sys::reach(self, body: fn(outgoing: mem::Shared[Outgoing], record: u8) -> bool {
+        if outgoing.contents().keeps {
+            outgoing.contents().syncing.store(true)
+        }
+        return outgoing.contents().keeps
+    })
+    if asked != Some(true) {
+        fail sys::RunnerError.Unknown
+    }
+} Replier.sync
+
+pub fn Replier.capability(self, id: u64) -> sys::Handle fails sys::RunnerError limits stack 4_096 {
+    fail sys::RunnerError.Unknown
+} Replier.capability
+
+pub fn Replier.drop_capability(self, id: u64) fails sys::RunnerError limits stack 4_096 {
+    fail sys::RunnerError.Unknown
+} Replier.drop_capability
+
+pub fn Replier.resource(self, id: u64) -> sys::Held fails sys::RunnerError limits stack 8_192 {
+    fail sys::RunnerError.Unknown
+} Replier.resource
+
+pub fn Replier.take_resource(self, id: u64) -> sys::Held fails sys::RunnerError limits stack 8_192 {
+    fail sys::RunnerError.Unknown
+} Replier.take_resource
+
+pub fn Replier.put_resource(self, id: u64, take resource: sys::Held) fails sys::RunnerError limits stack 8_192 {
+    fail sys::RunnerError.Unknown
+} Replier.put_resource

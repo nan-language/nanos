@@ -1,4 +1,4 @@
-//! The operations of the egress gate's capabilities on the flows and ports they open: each is checked against the gate it arrives with, and one that must wait on the stack is answered once the stack lets it, or its capability goes.
+//! The operations of the egress gate's capabilities on the flows and ports they open: each is checked against the gate it arrives with, and one that must wait on the stack is answered once the stack lets it, or its capability goes. What an answer gives leaves the stack only when its caller awaits it, so that the next one gets it otherwise.
 
 /// The most flows an account holds.
 const MOST_FLOWS: usize = 1_024
@@ -51,12 +51,21 @@ fn called_until() -> Option[u64] {
     return Some(deadline / 1_000_000)
 } called_until
 
-/// Answers the request `request` with `result`.
-fn answer[R: Encode](request: u64, take result: Result[R, NetFailure], alloc: mem::Alloc, mut cx: sys::Cx[Network]) {
+/// Answers the request `request` with `result`; false when its caller gave it up.
+fn answer[R: Encode](request: u64, result: Result[R, NetFailure], alloc: mem::Alloc, mut cx: sys::Cx[Network]) -> bool {
     var reply = sys::Encoded.empty(alloc)
     mem::wire::Codec[Result[R, NetFailure]].encode(result, out: mut reply.bytes)
-    discard attempt mut cx.reply(request, reply)
+    return match attempt mut cx.reply(request, reply) {
+        Err(sys::RunnerError.Unknown) => false
+        else => true
+    }
 } answer
+
+/// Ends the request `request` with `failure`.
+fn refuse(request: u64, failure: NetFailure, alloc: mem::Alloc, mut cx: sys::Cx[Network]) {
+    let refused: Result[Unit, NetFailure] = Err(failure)
+    discard answer(request, result: refused, alloc, mut cx)
+} refuse
 
 /// What the gate opens, `Revoked` once it is stale.
 fn opening_of(gate: Gate, alloc: mem::Alloc) -> Opening fails NetFailure {
@@ -341,6 +350,27 @@ pub fn Networking.revoked(mut self, take grant: u64, mut env: Env, mut cx: sys::
     mut self.withdraw(Gone.Gates(grant: grant, minted_for: os::Header.current().caller), ending: stack::FlowEnding.Revoked, mut env, mut cx)
 } Networking.revoked
 
+/// The caller of `request` gave it up: it stops waiting.
+pub fn Networking.given_up(mut self, take request: u64, mut env: Env, mut cx: sys::Cx[Network]) {
+    match self.waiting.position(fn(each: Waiting) => each.request == request) {
+        Some(at) => {
+            discard mut self.waiting.remove(at)
+            refuse(request, failure: NetFailure.Timeout, alloc: env.alloc, mut cx)
+        }
+        None => {
+        }
+    }
+    match self.dials.position(fn(each: Dial) => each.request == request) {
+        Some(at) => {
+            let dial = mut self.dials.remove(at)
+            mut self.end_dial(take dial, outcome: Err(NetFailure.Timeout), mut env, mut cx)
+            mut self.after_event(mut env, mut cx)
+        }
+        None => {
+        }
+    }
+} Networking.given_up
+
 /// Ends what `gone` held: its waiting requests and opens in progress fail with `net.revoked`, its flows are reset, ending as `ending`, and its ports close.
 fn Networking.withdraw(
     mut self,
@@ -356,8 +386,7 @@ fn Networking.withdraw(
             at += 1
             continue
         }
-        let revoked: Result[Unit, NetFailure] = Err(NetFailure.Revoked)
-        answer(self.waiting[at].request, result: revoked, alloc: env.alloc, mut cx)
+        refuse(self.waiting[at].request, failure: NetFailure.Revoked, alloc: env.alloc, mut cx)
         discard mut self.waiting.remove(at)
     }
     var index: usize = 0
@@ -392,18 +421,17 @@ fn Networking.settle(mut self, mut env: Env, mut cx: sys::Cx[Network]) {
     var at: usize = 0
     while at < self.waiting.len() {
         if stack::reached(self.waiting[at].until_ms, now: now.saturating_sub(1)) {
-            let late: Result[Unit, NetFailure] = Err(NetFailure.Timeout)
-            answer(self.waiting[at].request, result: late, alloc: env.alloc, mut cx)
+            refuse(self.waiting[at].request, failure: NetFailure.Timeout, alloc: env.alloc, mut cx)
             discard mut self.waiting.remove(at)
             continue
         }
-        let answered = match self.waiting[at].wants {
+        let ended = match self.waiting[at].wants {
             Wants.Read(flow: flow, max: max) => mut self.read_for(at, flow, max, mut env, mut cx)
             Wants.Write(flow: flow) => mut self.write_for(at, flow, mut env, mut cx)
             Wants.Accept(port: port) => mut self.accept_for(at, port, mut env, mut cx)
             Wants.Receive(port: port) => mut self.receive_for(at, port, mut env, mut cx)
         }
-        if answered {
+        if ended {
             discard mut self.waiting.remove(at)
         } else {
             at += 1
@@ -428,7 +456,7 @@ fn Networking.failure_of(self, flow: u64) -> Option[NetFailure] {
     }
 } Networking.failure_of
 
-/// Answers the read `at` with bytes of the flow or its failure; false while neither is there.
+/// Answers the read `at` with bytes of the flow, which leave it, or its failure; false while neither is there.
 fn Networking.read_for(
     mut self,
     at: usize,
@@ -437,14 +465,23 @@ fn Networking.read_for(
     mut env: Env,
     mut cx: sys::Cx[Network],
     ) -> bool {
-    let read: Result[Untrusted[mem::Bytes], NetFailure] = match self.failure_of(flow) {
-        Some(failure) => Err(failure)
-        None => match mut self.network.read(flow, max, now: env.now_ms(), alloc: env.alloc) {
-            Some(bytes) => Ok(take bytes)
-            None => return false
+    let request = self.waiting[at].request
+    match self.failure_of(flow) {
+        Some(failure) => {
+            refuse(request, failure, alloc: env.alloc, mut cx)
+            return true
+        }
+        None => {
         }
     }
-    answer(self.waiting[at].request, result: take read, alloc: env.alloc, mut cx)
+    let Some(bytes) = self.network.peek(flow, max, alloc: env.alloc) else {
+        return false
+    }
+    let count = u32.truncate(bytes.byte_len())
+    let read: Result[Untrusted[mem::Bytes], NetFailure] = Ok(take bytes)
+    if answer(request, result: read, alloc: env.alloc, mut cx) {
+        mut self.network.drop_front(flow, count, now: env.now_ms(), alloc: env.alloc)
+    }
     return true
 } Networking.read_for
 
@@ -456,15 +493,30 @@ fn Networking.write_for(
     mut env: Env,
     mut cx: sys::Cx[Network],
     ) -> bool {
-    let Some(written) = mut self.written(at, flow, mut env) else {
+    let day = env.day()
+    let Some(written) = self.written(at, flow, day) else {
         return false
     }
-    answer(self.waiting[at].request, result: written, alloc: env.alloc, mut cx)
+    if not answer(self.waiting[at].request, result: written, alloc: env.alloc, mut cx) {
+        return true
+    }
+    let Ok(count) = written else {
+        return true
+    }
+    let Some(piece) = self.waiting[at].data.view().prefix(usize.widen(count)) else {
+        return true
+    }
+    let Some(held) = self.holders.get(flow) else {
+        return true
+    }
+    let claim = held.claim.copied()
+    discard mut self.network.write(flow, data: piece, now: env.now_ms(), alloc: env.alloc)
+    mut self.count_sent(claim, bytes: u64.widen(count), day)
     return true
 } Networking.write_for
 
-/// What the write `at` gives: the bytes of its data the flow took, at most its budgets allow, or its failure; `None` while the flow has no room.
-fn Networking.written(mut self, at: usize, flow: u64, mut env: Env) -> Option[Result[u32, NetFailure]] {
+/// What the write `at` gives on the day `day`: how many bytes of its data the flow takes now, at most its budgets allow, or its failure; `None` while the flow has no room.
+fn Networking.written(self, at: usize, flow: u64, day: i64) -> Option[Result[u32, NetFailure]] {
     match self.failure_of(flow) {
         Some(failure) => return Some(Err(failure))
         None => {
@@ -487,21 +539,13 @@ fn Networking.written(mut self, at: usize, flow: u64, mut env: Env) -> Option[Re
     if room == 0 {
         return None
     }
-    let claim = held.claim.copied()
-    let day = env.day()
-    let allowance = self.allowance(claim, day)
+    let allowance = self.allowance(held.claim, day)
     match allowance.refusal(1) {
         Some(failure) => return Some(Err(failure))
         None => {
         }
     }
-    let most = wanted.min(u64.widen(room)).min(allowance.grant).min(allowance.session)
-    let Some(piece) = self.waiting[at].data.view().prefix(usize.widen(most)) else {
-        return Some(Ok(0))
-    }
-    let taken = mut self.network.write(flow, data: piece, now: env.now_ms(), alloc: env.alloc)
-    mut self.count_sent(claim, bytes: u64.widen(taken), day)
-    return Some(Ok(taken))
+    return Some(Ok(u32.truncate(wanted.min(u64.widen(room)).min(allowance.grant).min(allowance.session))))
 } Networking.written
 
 /// The cause of a connection accepted from `peer`, as a header holds it, opened now and told to the journal; this work's own once the core opens none.
@@ -532,30 +576,30 @@ fn Networking.accept_for(
     }
     match refused {
         Some(failure) => {
-            let failed: Result[Accepted, NetFailure] = Err(failure)
-            answer(request, result: take failed, alloc: env.alloc, mut cx)
+            refuse(request, failure, alloc: env.alloc, mut cx)
             return true
         }
         None => {
         }
     }
-    let Some(flow) = mut self.network.accept(port, lane: claim.lane) else {
+    let Some(flow) = self.network.acceptable(port) else {
         return false
     }
     let Some(index) = self.network.flow_at(flow) else {
         return false
     }
     let transport = transport_of(self.network.flows[index].kind)
-    claim.lane.cause = mut self.connection_cause(end_text(self.network.flows[index].peer, transport, alloc: env.alloc), mut env)
-    self.network.flows[index].lane.cause = claim.lane.cause
     let nic = self.network.flows[index].nic
     let driver = match self.attachments.position(fn(each: Attachment) => each.interface_id == Some(nic)) {
         Some(attached) => Some(ident::Moniker(text: self.attachments[attached].driver.text))
         None => None
     }
     let accepted: Result[Accepted, NetFailure] = Ok(Accepted(flow: flow, peer: socket_of(self.network.flows[index].peer, transport, alloc: env.alloc), transport: transport, driver: take driver))
-    mut self.hold(flow, take claim, name: None, mut env)
-    answer(request, result: take accepted, alloc: env.alloc, mut cx)
+    if answer(request, result: accepted, alloc: env.alloc, mut cx) {
+        claim.lane.cause = mut self.connection_cause(end_text(self.network.flows[index].peer, transport, alloc: env.alloc), mut env)
+        mut self.network.accept(port, id: flow, lane: claim.lane)
+        mut self.hold(flow, take claim, name: None, mut env)
+    }
     return true
 } Networking.accept_for
 
@@ -576,14 +620,13 @@ fn Networking.receive_for(
     }
     match failure {
         Some(refused) => {
-            let failed: Result[Datagram, NetFailure] = Err(refused)
-            answer(request, result: take failed, alloc: env.alloc, mut cx)
+            refuse(request, failure: refused, alloc: env.alloc, mut cx)
             return true
         }
         None => {
         }
     }
-    let Some(stack::Received(peer: peer, data: data)) = mut self.network.port_receive(port) else {
+    let Some(stack::Received(peer: peer, data: data)) = self.network.port_peek(port, alloc: env.alloc) else {
         return false
     }
     match first env.receivers[port] {
@@ -592,7 +635,9 @@ fn Networking.receive_for(
         }
     }
     let received: Result[Datagram, NetFailure] = Ok(Datagram(peer: socket_of(peer, transport: FlowTransport.Udp, alloc: env.alloc), data: take data))
-    answer(request, result: take received, alloc: env.alloc, mut cx)
+    if answer(request, result: received, alloc: env.alloc, mut cx) {
+        mut self.network.port_drop(port)
+    }
     return true
 } Networking.receive_for
 

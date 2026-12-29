@@ -9,16 +9,16 @@ pub open struct Port[P: sys::Protocol] derives Copy, Send {
 pub open struct PortHandle {
 } PortHandle
 
-impl PortHandle: sys::Kind[Route, u8]
+impl PortHandle: sys::Kind[mem::Shared[Route], u8]
 
 impl PortHandle: sys::Crossing
 
-/// The operations through which the kernel holding a port carries out the calls of the port an isolated space holds in its place: posting, offering and calling.
-const CROSS_POST: u64 = 0
+/// The operations through which the kernel holding a port, or a capability whose calls go through one, makes the calls of the one an isolated space holds in its place: posting, offering and requesting.
+pub const CROSS_POST: u64 = 0
 
-const CROSS_OFFER: u64 = 1
+pub const CROSS_OFFER: u64 = 1
 
-const CROSS_REQUEST: u64 = 2
+pub const CROSS_REQUEST: u64 = 2
 
 /// A call through a port of an isolated space: the hash of its protocol and its bytes.
 struct Crossed derives Encode {
@@ -41,23 +41,46 @@ pub closed enum Relayed derives Eq, Encode {
 
 /// A minted port: the root entry its ports derive from, revoked when it closes.
 pub open linear struct MintedPort derives Send {
-    minter: sys::Minter[PortHandle, Route, u8]
+    minter: sys::Minter[PortHandle, mem::Shared[Route], u8]
     root: PortHandle
 } MintedPort
 
-/// Whether an instance takes calls: closed while it is stopped, failed, removed or stopping other than to restart.
+/// What an instance's runner and the senders of its calls tell each other: whether the instance takes calls, closed while it is stopped, failed, removed or stopping other than to restart, and whether a caller gave a request up since the runner last asked.
 pub open struct Gate derives Send {
-    open: mem::Shared[core::atomic::AtomicU8]
+    gating: mem::Shared[Gating]
 } Gate
+
+struct Gating {
+    open: core::atomic::AtomicBool
+    given_up: core::atomic::AtomicBool
+} Gating
 
 /// A call on its way to an instance's handlers, with the header of the work that sent it.
 pub closed struct Call {
     pub hash: sys::ProtocolHash
     pub encoded: sys::Encoded
-    pub reply: Option[task::Sender[Answer]]
+    pub reply: Option[Asker]
     pub lease: Lease
     pub header: Header
 } Call
+
+/// Where a request's answer goes, and whether its caller still awaits it.
+pub open struct Asker derives Send {
+    answers: task::Sender[Answer]
+    pub awaited: Awaited
+} Asker
+
+/// Whether the caller of a request awaits its answer, until its instance answers it or its caller gives it up, whichever comes first.
+pub open struct Awaited derives Send {
+    state: mem::Shared[core::atomic::AtomicU8]
+} Awaited
+
+/// The states of an `Awaited`: nobody ended the request yet, its instance answered it, or its caller gave it up.
+const STATE_AWAITED: u8 = 0
+
+const STATE_ANSWERED: u8 = 1
+
+const STATE_GIVEN_UP: u8 = 2
 
 /// How an instance's runner answers a request: a driver's request pending when its domain ends fails as reset, or as unplugged when its device left.
 pub closed enum Answer {
@@ -107,7 +130,10 @@ pub closed struct Protocols derives Copy, Eq {
     pub serves: Option[sys::ProtocolHash]
 } Protocols
 
-/// Where a minted port's calls go: the target's intake, gate and protocols, the operations it may call, every one when `None`, its credit, and the monotonic clock on which its senders' deadlines are read.
+/// Whether an instance of these protocols serves the calls of the one of hash `hash`.
+fn Protocols.serve(self, hash: sys::ProtocolHash) -> bool = self.own == hash or self.serves == Some(hash)
+
+/// Where a minted port's calls go: the target's intake, gate and protocols, the operations it may call, every one when `None`, its credit, the monotonic clock on which its senders' deadlines are read, and what vouches for the headers its sender has in an isolated space.
 struct Route {
     intake: task::Sender[Call]
     gate: Gate
@@ -115,6 +141,7 @@ struct Route {
     operations: Option[mem::Set[text::String]]
     credits: task::Cown[Credits]
     clock: sys::Clock
+    vouching: Option[Vouching]
     alloc: mem::Alloc
 } Route
 
@@ -122,16 +149,26 @@ struct Route {
 struct Credits {
     messages: u16
     calls: u16
-    waiting_messages: mem::List[task::Sender[Unit]]
-    waiting_calls: mem::List[task::Sender[Unit]]
+    waiting_messages: mem::List[Waiter]
+    waiting_calls: mem::List[Waiter]
 } Credits
 
-/// What a call through a port needs from its minted port.
+/// A sender waiting for credit: what wakes it, and whether it still awaits the credit.
+struct Waiter {
+    wakes: task::Sender[Unit]
+    awaited: Awaited
+} Waiter
+
+/// What a caller awaiting its answer, or a sender awaiting credit, holds: what it is given through, and whether it still awaits it.
+struct Awaiting[T: Send] {
+    given: task::Receiver[T]
+    awaited: Awaited
+} Awaiting
+
+/// What a call through a port needs: where its minted port's calls go, and the work that sends it.
 struct Reached {
-    intake: task::Sender[Call]
-    credits: task::Cown[Credits]
-    clock: sys::Clock
-    alloc: mem::Alloc
+    route: mem::Shared[Route]
+    work: Header
 } Reached
 
 enum Refusal {
@@ -142,26 +179,74 @@ enum Refusal {
 
 /// A gate, closed.
 pub fn Gate.of(alloc: mem::Alloc) -> Gate {
-    return Gate(open: mem::Shared.of(core::atomic::AtomicU8.of(0), alloc))
+    return Gate(gating: mem::Shared.of(Gating(open: core::atomic::AtomicBool.of(false), given_up: core::atomic::AtomicBool.of(false)), alloc))
 } Gate.of
 
 pub fn Gate.share(self) -> Gate {
-    return Gate(open: self.open.share())
+    return Gate(gating: self.gating.share())
 } Gate.share
 
 pub fn Gate.set(self, open: bool) {
-    if open {
-        self.open.contents().store(1)
-    } else {
-        self.open.contents().store(0)
-    }
+    self.gating.contents().open.store(open)
 } Gate.set
 
 pub fn Gate.is_open(self) -> bool {
-    return self.open.contents().load() == 1
+    return self.gating.contents().open.load()
 } Gate.is_open
 
-/// A port minted for one sender: its calls of the operations `operations` names, all when `None`, go to `intake` while `gate` is open, under `credit`, to an instance serving `protocols`, each carrying its sending task's deadline as `clock` reads it.
+/// Whether a caller gave up a request of the instance since this was last asked.
+pub fn Gate.take_given_up(self) -> bool {
+    let given_up = self.gating.contents().given_up
+    return given_up.load() and given_up.swap(false)
+} Gate.take_given_up
+
+/// A request nobody answered or gave up yet.
+fn Awaited.of(alloc: mem::Alloc) -> Awaited {
+    return Awaited(state: mem::Shared.of(core::atomic::AtomicU8.of(STATE_AWAITED), alloc))
+} Awaited.of
+
+pub fn Awaited.share(self) -> Awaited {
+    return Awaited(state: self.state.share())
+} Awaited.share
+
+/// Marks the request answered unless its caller gave it up; whether its caller awaits the answer, which it then does until it comes.
+pub fn Awaited.answer(self) -> bool {
+    return self.state.contents().compare_swap(STATE_AWAITED, replacement: STATE_ANSWERED) != Err(STATE_GIVEN_UP)
+} Awaited.answer
+
+/// Gives the request up unless it was answered; whether it was given up.
+fn Awaited.give_up(self) -> bool {
+    return self.state.contents().compare_swap(STATE_AWAITED, replacement: STATE_GIVEN_UP).is_ok()
+} Awaited.give_up
+
+pub fn Awaited.is_given_up(self) -> bool {
+    return self.state.contents().load() == STATE_GIVEN_UP
+} Awaited.is_given_up
+
+/// Whether the caller gave the call up, never one a sender posted.
+pub fn Call.is_given_up(self) -> bool {
+    return match self.reply {
+        Some(asker) => asker.awaited.is_given_up()
+        None => false
+    }
+} Call.is_given_up
+
+/// Ends a call of the credit `lease`: a request is answered with `answer`, unless its caller gave it up and its credit back.
+pub fn Lease.end(take self, take reply: Option[Asker], take answer: Answer) fails task::Cancelled uses wait {
+    match reply {
+        Some(Asker(answers: answers, awaited: awaited)) => {
+            if not awaited.answer() {
+                return
+            }
+            discard answers.offer(take answer)
+        }
+        None => {
+        }
+    }
+    try await take self.release()
+} Lease.end
+
+/// A port minted for one sender: its calls of the operations `operations` names, all when `None`, go to `intake` while `gate` is open, under `credit`, to an instance serving `protocols`, each carrying its sending task's deadline as `clock` reads it. Those of a sender in an isolated space carry the work `vouching` reads; without it, they are refused as revoked.
 pub fn MintedPort.of(
     intake: task::Sender[Call],
     gate: Gate,
@@ -169,11 +254,12 @@ pub fn MintedPort.of(
     take operations: Option[mem::Set[text::String]],
     credit: Credit,
     clock: sys::Clock,
+    vouching: Option[Vouching],
     alloc: mem::Alloc,
     ) -> MintedPort {
     let credits = task::Cown.of(Credits(messages: credit.messages, calls: credit.calls, waiting_messages: mem::List.empty(alloc), waiting_calls: mem::List.empty(alloc)), alloc)
-    let route = Route(intake: intake.split(), gate: gate.share(), protocols: protocols, operations: take operations, credits: take credits, clock: clock, alloc: alloc)
-    let minter = sys::Minter[PortHandle, Route, u8].of(take route, alloc)
+    let route = Route(intake: intake.split(), gate: gate.share(), protocols: protocols, operations: take operations, credits: take credits, clock: clock, vouching: vouching, alloc: alloc)
+    let minter = sys::Minter[PortHandle, mem::Shared[Route], u8].of(mem::Shared.of(take route, alloc), alloc)
     let root = minter.mint(0)
     return MintedPort(minter: take minter, root: root)
 } MintedPort.of
@@ -189,7 +275,7 @@ pub fn MintedPort.close(take self) {
 /// The port of protocol P a handle gives, `None` when it is stale or its instance serves neither P nor P's calls; in an isolated space, which reaches no instance, every live handle gives one, and each call through it is refused as revoked when its instance serves neither.
 pub fn Port.of(handle: PortHandle) -> Option[Port[P]] {
     let wanted = sys::Wire[P].hash()
-    let serves = sys::reach(handle, body: fn(state: Route, record: u8) => state.protocols.own == wanted or state.protocols.serves == Some(wanted))
+    let serves = sys::reach(handle, body: fn(state: mem::Shared[Route], record: u8) => state.contents().protocols.serve(wanted))
     let given = match serves {
         Some(served) => served
         None => sys::Handle.of(handle).crosses()
@@ -207,39 +293,28 @@ pub fn Port.post(self, take call: sys::Encoded, alloc: mem::Alloc) fails PortErr
 
 /// Posts the one-way call `call` of the protocol of hash `hash` through this handle, waiting for credit, and returns once it is in the instance's intake.
 pub fn PortHandle.post(self, hash: sys::ProtocolHash, take call: sys::Encoded, alloc: mem::Alloc) fails PortError[Never] uses wait {
-    match self.reach(hash, encoded: call.bytes.view()) {
+    match self.reach(hash, encoded: call.bytes.view(), from_space: false) {
         Ok(reached) => try await reached.post(hash, take call)
         Err(Refusal.Unreached) => {
-            let answer = try await self.relayed(CROSS_POST, hash, take call, alloc)
-            try settled(try relayed_of(answer, alloc))
+            discard try replied(try await self.relayed(CROSS_POST, hash, take call, alloc), alloc)
         }
         Err(Refusal.Revoked) => fail PortError.Revoked
         Err(Refusal.Stopped) => fail PortError.Stopped
     }
 } PortHandle.post
 
-/// Posts the one-way call `call` of the protocol of hash `hash` through a port this kernel holds, as `post` does; a port an isolated space holds is refused as revoked.
-pub fn PortHandle.post_held(self, hash: sys::ProtocolHash, take call: sys::Encoded) fails PortError[Never] uses wait {
-    match first self.reach(hash, encoded: call.bytes.view()) {
-        Ok(reached) => try await reached.post(hash, take call)
-        Err(Refusal.Stopped) => fail PortError.Stopped
-        Err(_) => fail PortError.Revoked
-    }
-} PortHandle.post_held
-
 /// Posts the one-way call `call` when the port has a message's credit left, giving whether it did, once it is in the instance's intake.
 pub fn Port.offer(self, take call: sys::Encoded, alloc: mem::Alloc) -> bool fails PortError[Never] uses wait {
     let hash = sys::Wire[P].hash()
-    return match self.handle.reach(hash, encoded: call.bytes.view()) {
+    return match self.handle.reach(hash, encoded: call.bytes.view(), from_space: false) {
         Ok(reached) => try await reached.offer(hash, take call)
         Err(Refusal.Unreached) => {
             let answer = try await self.handle.relayed(CROSS_OFFER, hash, take call, alloc)
-            let relayed = try relayed_of(answer, alloc)
-            if relayed == Relayed.Declined {
-                return false
+            match first try relayed_of(answer, alloc) {
+                Relayed.Taken => return true
+                Relayed.Declined => return false
+                failed => fail failed.failure()
             }
-            try settled(relayed)
-            return true
         }
         Err(Refusal.Revoked) => fail PortError.Revoked
         Err(Refusal.Stopped) => fail PortError.Stopped
@@ -267,7 +342,7 @@ pub fn Port.call[R: Send, E: Send](self, take call: sys::Encoded, reply: sys::Re
 
 /// Calls the request `call` of the protocol of hash `hash` through this handle, waiting for credit, and gives the encoding of its reply; a handle whose instance serves no protocol of that hash refuses it as revoked.
 pub fn PortHandle.request(self, hash: sys::ProtocolHash, take call: sys::Encoded, alloc: mem::Alloc) -> sys::Encoded fails PortError[Never] uses wait {
-    let reached = match self.reach(hash, encoded: call.bytes.view()) {
+    let reached = match self.reach(hash, encoded: call.bytes.view(), from_space: false) {
         Ok(given) => given
         Err(Refusal.Unreached) => return try replied(try await self.relayed(CROSS_REQUEST, hash, take call, alloc), alloc)
         Err(Refusal.Revoked) => fail PortError.Revoked
@@ -275,16 +350,6 @@ pub fn PortHandle.request(self, hash: sys::ProtocolHash, take call: sys::Encoded
     }
     return try await reached.request(hash, take call, alloc)
 } PortHandle.request
-
-/// Calls the request `call` of the protocol of hash `hash` through a port this kernel holds, as `request` does; a port an isolated space holds is refused as revoked.
-pub fn PortHandle.request_held(self, hash: sys::ProtocolHash, take call: sys::Encoded, alloc: mem::Alloc) -> sys::Encoded fails PortError[Never] uses wait {
-    let reached = match first self.reach(hash, encoded: call.bytes.view()) {
-        Ok(given) => given
-        Err(Refusal.Stopped) => fail PortError.Stopped
-        Err(_) => fail PortError.Revoked
-    }
-    return try await reached.request(hash, take call, alloc)
-} PortHandle.request_held
 
 /// The answer the kernel holding this port gives `call` of the protocol of hash `hash`, which it carries out as the operation `operation` for a port of an isolated space, the capabilities of the call crossing beside its bytes.
 fn PortHandle.relayed(
@@ -313,32 +378,14 @@ fn relayed_of(answer: sys::Encoded, alloc: mem::Alloc) -> Relayed fails PortErro
     }
 } relayed_of
 
-/// The failure of a one-way call whose answer is `relayed`, nothing when its instance took it.
-fn settled(relayed: Relayed) fails PortError[Never] {
-    match relayed {
-        Relayed.Taken => {
-        }
-        Relayed.Revoked => fail PortError.Revoked
-        Relayed.Stopped => fail PortError.Stopped
-        Relayed.ServerStopped => fail PortError.ServerStopped
-        Relayed.Reset => fail PortError.Reset
-        Relayed.Unplugged => fail PortError.Unplugged
-        else => fail PortError.Malformed
-    }
-} settled
-
-/// The reply the answer `answer` of the kernel carrying out a call in place of a capability an isolated space holds gives, with the capabilities that crossed beside it, or the failure of the call.
+/// The reply the answer `answer` of the kernel carrying out a call in place of a capability an isolated space holds gives, with the capabilities that crossed beside it, an empty one for a one-way call, or the failure of the call.
 pub fn replied(take answer: sys::Encoded, alloc: mem::Alloc) -> sys::Encoded fails PortError[Never] {
     let relayed = try relayed_of(answer, alloc)
     let sys::Encoded(bytes: _, handles: handles) = answer
-    return match relayed {
+    return match first relayed {
         Relayed.Replied(bytes) => sys::Encoded(bytes: take bytes, handles: take handles)
-        Relayed.Revoked => fail PortError.Revoked
-        Relayed.Stopped => fail PortError.Stopped
-        Relayed.ServerStopped => fail PortError.ServerStopped
-        Relayed.Reset => fail PortError.Reset
-        Relayed.Unplugged => fail PortError.Unplugged
-        else => fail PortError.Malformed
+        Relayed.Taken => sys::Encoded.empty(alloc)
+        failed => fail failed.failure()
     }
 } replied
 
@@ -353,7 +400,7 @@ pub fn PortHandle.invoke(
     fail sys::CrossError.Refused
 } PortHandle.invoke
 
-/// Carries out, in place of the port an isolated space holds, the operation `operation` on the call its arguments encode with the capabilities `handles` names: posting it, offering it or calling it, and answers what came of it, with the capabilities of its reply.
+/// Makes, in place of the port an isolated space holds, the call its arguments encode with the capabilities `handles` names, as the operation `operation` says.
 pub fn PortHandle.call(
     self,
     operation: u64,
@@ -361,41 +408,77 @@ pub fn PortHandle.call(
     handles: Slice[sys::Handle],
     alloc: mem::Alloc,
     ) -> sys::Encoded fails sys::CrossError uses wait limits stack 4_096 {
-    let Ok(crossed) = attempt mem::wire::Codec[Crossed].decode(args, alloc) else {
+    let Ok(Crossed(hash: hash, bytes: bytes)) = attempt mem::wire::Codec[Crossed].decode(args, alloc) else {
         fail sys::CrossError.Refused
     }
-    let Crossed(hash: hash, bytes: bytes) = crossed
     var call = sys::Encoded(bytes: take bytes, handles: mem::List.empty(alloc))
     for handle in handles {
         mut call.handles.push(handle)
     }
-    let reached = match self.reach(hash, encoded: call.bytes.view()) {
-        Ok(given) => given
-        Err(Refusal.Unreached) => fail sys::CrossError.Revoked(sys::Revoked.Stale)
-        Err(Refusal.Revoked) => return Relayed.Revoked.answer(alloc)
-        Err(Refusal.Stopped) => return Relayed.Stopped.answer(alloc)
-    }
-    let relayed = match operation {
-        CROSS_POST => match first attempt await reached.post(hash, take call) {
-            Ok(_) => Relayed.Taken
-            Err(PortError.Cancelled(cancelled)) => fail cancelled
-            Err(failure) => Relayed.of_failure(failure)
-        }
-        CROSS_OFFER => match first attempt await reached.offer(hash, take call) {
-            Ok(true) => Relayed.Taken
-            Ok(false) => Relayed.Declined
-            Err(PortError.Cancelled(cancelled)) => fail cancelled
-            Err(failure) => Relayed.of_failure(failure)
-        }
-        CROSS_REQUEST => match first attempt await reached.request(hash, take call, alloc) {
-            Ok(reply) => return Relayed.answered(take reply, alloc)
-            Err(PortError.Cancelled(cancelled)) => fail cancelled
-            Err(failure) => Relayed.of_failure(failure)
-        }
-        else => fail sys::CrossError.Refused
-    }
-    return take relayed.answer(alloc)
+    return try await self.carry(operation, hash, take call, alloc)
 } PortHandle.call
+
+/// Makes `call` of the protocol of hash `hash` through this port, which this kernel holds, for its sender in an isolated space: posts, offers or requests it as `operation` says, and gives the answer telling the space what came of it, with the capabilities of its reply.
+pub fn PortHandle.carry(
+    self,
+    operation: u64,
+    hash: sys::ProtocolHash,
+    take call: sys::Encoded,
+    alloc: mem::Alloc,
+    ) -> sys::Encoded fails sys::CrossError uses wait {
+    if operation > CROSS_REQUEST {
+        fail sys::CrossError.Refused
+    }
+    match self.reach(hash, encoded: call.bytes.view(), from_space: true) {
+        Ok(reached) => return try Relayed.outcome(attempt await reached.make(operation, hash, take call, alloc), alloc)
+        Err(refusal) => return try refusal.answer(alloc)
+    }
+} PortHandle.carry
+
+/// The answer telling an isolated space why its call reached no instance.
+fn Refusal.answer(self, alloc: mem::Alloc) -> sys::Encoded fails sys::CrossError {
+    return match self {
+        Refusal.Unreached => fail sys::CrossError.Revoked(sys::Revoked.Stale)
+        Refusal.Revoked => Relayed.Revoked.answer(alloc)
+        Refusal.Stopped => Relayed.Stopped.answer(alloc)
+    }
+} Refusal.answer
+
+/// Posts, offers or requests `call` of the protocol of hash `hash` as `operation` says, giving the answer of what came of it.
+fn Reached.make(
+    self,
+    operation: u64,
+    hash: sys::ProtocolHash,
+    take call: sys::Encoded,
+    alloc: mem::Alloc,
+    ) -> sys::Encoded fails PortError[Never] uses wait {
+    if operation == CROSS_REQUEST {
+        return Relayed.answered(try await self.request(hash, take call, alloc), alloc)
+    }
+    var taken = true
+    if operation == CROSS_POST {
+        try await self.post(hash, take call)
+    } else {
+        taken = try await self.offer(hash, take call)
+    }
+    return Relayed.of_taken(taken).answer(alloc)
+} Reached.make
+
+fn Relayed.of_taken(taken: bool) -> Relayed {
+    return match taken {
+        true => Relayed.Taken
+        false => Relayed.Declined
+    }
+} Relayed.of_taken
+
+/// The answer telling an isolated space what came of its call.
+fn Relayed.outcome(take outcome: Result[sys::Encoded, PortError[Never]], alloc: mem::Alloc) -> sys::Encoded fails sys::CrossError {
+    return match first outcome {
+        Ok(answer) => answer
+        Err(PortError.Cancelled(cancelled)) => fail cancelled
+        Err(failure) => Relayed.of_failure(failure).answer(alloc)
+    }
+} Relayed.outcome
 
 /// This answer, with no capability beside it.
 pub fn Relayed.answer(take self, alloc: mem::Alloc) -> sys::Encoded {
@@ -405,14 +488,26 @@ pub fn Relayed.answer(take self, alloc: mem::Alloc) -> sys::Encoded {
 } Relayed.answer
 
 /// The answer of a call whose reply is `reply`, the capabilities of the reply beside it.
-pub fn Relayed.answered(take reply: sys::Encoded, alloc: mem::Alloc) -> sys::Encoded {
+fn Relayed.answered(take reply: sys::Encoded, alloc: mem::Alloc) -> sys::Encoded {
     let sys::Encoded(bytes: bytes, handles: handles) = reply
     let sys::Encoded(bytes: answer, handles: _) = Relayed.Replied(take bytes).answer(alloc)
     return sys::Encoded(bytes: take answer, handles: take handles)
 } Relayed.answered
 
+/// Why the call this answers failed.
+fn Relayed.failure(self) -> PortError[Never] {
+    return match self {
+        Relayed.Revoked => PortError.Revoked
+        Relayed.Stopped => PortError.Stopped
+        Relayed.ServerStopped => PortError.ServerStopped
+        Relayed.Reset => PortError.Reset
+        Relayed.Unplugged => PortError.Unplugged
+        else => PortError.Malformed
+    }
+} Relayed.failure
+
 /// The answer of a call through a port that failed with `failure`.
-pub fn Relayed.of_failure(failure: PortError[Never]) -> Relayed {
+fn Relayed.of_failure(failure: PortError[Never]) -> Relayed {
     return match failure {
         PortError.Revoked => Relayed.Revoked
         PortError.Stopped => Relayed.Stopped
@@ -423,72 +518,118 @@ pub fn Relayed.of_failure(failure: PortError[Never]) -> Relayed {
     }
 } Relayed.of_failure
 
-/// Posts `call` of the protocol of hash `hash` once the port has a message's credit, giving it back when its instance takes it.
-fn Reached.post(self, hash: sys::ProtocolHash, take call: sys::Encoded) fails PortError[Never] uses wait {
-    let lease = try await Lease.acquire(self.credits, request: false, alloc: self.alloc)
-    let header = Header.sent(request: false, capabilities: call.handles.len() > 0, deadline_ns: task::deadline_ns(self.clock))
-    match attempt await self.intake.send(Call(hash: hash, encoded: take call, reply: None, lease: take lease, header: header)) {
-        Ok(_) => {
-        }
-        Err(task::SendError.Closed) => fail PortError.Stopped
-        Err(task::SendError.Cancelled(cancelled)) => fail cancelled
+/// Puts the call `encoded` of the protocol of hash `hash`, whose credit its sender took, in the instance's intake, a request when `reply` awaits its answer; gives the credit back when the intake does not take it.
+fn Reached.deliver(self, hash: sys::ProtocolHash, take encoded: sys::Encoded, take reply: Option[Asker]) fails PortError[Never] uses wait {
+    let route = self.route.contents()
+    let request = reply.is_some()
+    let header = self.work.sent(request, capabilities: encoded.handles.len() > 0, deadline_ns: task::deadline_ns(route.clock))
+    let sent = attempt await route.intake.send(Call(hash: hash, encoded: take encoded, reply: take reply, lease: route.lease(request), header: header))
+    if sent.is_ok() {
+        return
     }
+    try await route.lease(request).release()
+    match sent {
+        Err(task::SendError.Cancelled(cancelled)) => fail cancelled
+        else => fail PortError.Stopped
+    }
+} Reached.deliver
+
+/// Posts `call` of the protocol of hash `hash` once the port has a message's credit.
+fn Reached.post(self, hash: sys::ProtocolHash, take call: sys::Encoded) fails PortError[Never] uses wait {
+    let route = self.route.contents()
+    try await acquire(route.credits, request: false, alloc: route.alloc)
+    try await self.deliver(hash, encoded: take call, reply: None)
 } Reached.post
 
 /// Posts `call` of the protocol of hash `hash` when the port has a message's credit left, giving whether it did.
 fn Reached.offer(self, hash: sys::ProtocolHash, take call: sys::Encoded) -> bool fails PortError[Never] uses wait {
     var granted = false
-    let credits = self.credits
+    let credits = self.route.contents().credits
     await when mut credits {
         granted = mut credits.take_one(request: false)
     }
-    if not granted {
-        return false
+    if granted {
+        try await self.deliver(hash, encoded: take call, reply: None)
     }
-    let header = Header.sent(request: false, capabilities: call.handles.len() > 0, deadline_ns: task::deadline_ns(self.clock))
-    return match attempt await self.intake.send(Call(hash: hash, encoded: take call, reply: None, lease: Lease(credits: credits.share(), request: false), header: header)) {
-        Ok(_) => true
-        Err(task::SendError.Closed) => fail PortError.Stopped
-        Err(task::SendError.Cancelled(cancelled)) => fail cancelled
-    }
+    return granted
 } Reached.offer
 
-/// Calls `call` of the protocol of hash `hash` once the port has a call's credit, and gives the encoding of its reply.
+/// Calls `call` of the protocol of hash `hash` once the port has a call's credit, and gives the encoding of its reply; cancelled, gives the request up with its credit unless its instance answered it.
 fn Reached.request(self, hash: sys::ProtocolHash, take call: sys::Encoded, alloc: mem::Alloc) -> sys::Encoded fails PortError[Never] uses wait {
-    let lease = try await Lease.acquire(self.credits, request: true, alloc)
-    let task::Channel(sender: answer, receiver: answers) = task::Channel[Answer].bounded(1, alloc)
-    let header = Header.sent(request: true, capabilities: call.handles.len() > 0, deadline_ns: task::deadline_ns(self.clock))
-    match attempt await self.intake.send(Call(hash: hash, encoded: take call, reply: Some(take answer), lease: take lease, header: header)) {
-        Ok(_) => {
-        }
-        Err(task::SendError.Closed) => fail PortError.Stopped
-        Err(task::SendError.Cancelled(cancelled)) => fail cancelled
-    }
-    var receiver = answers
-    let Some(answered) = try await mut receiver.receive() else {
-        fail PortError.ServerStopped
-    }
-    return match answered {
-        Answer.Replied(encoded) => encoded
-        Answer.Malformed => fail PortError.Malformed
-        Answer.Stopped => fail PortError.Stopped
-        Answer.ServerStopped => fail PortError.ServerStopped
-        Answer.Reset => fail PortError.Reset
-        Answer.Unplugged => fail PortError.Unplugged
-    }
+    let asked = try await self.ask(hash, take call, alloc)
+    return try Answer.reply(try await self.answer(take asked))
 } Reached.request
 
-/// What a call `encoded` of the protocol of hash `hash` through this handle needs: unreached when the handle is stale or held in an isolated space, refused as revoked when its instance serves no protocol of that hash or it lacks the call's operation, or as stopped when the instance takes no calls.
-fn PortHandle.reach(self, hash: sys::ProtocolHash, encoded: Slice[u8]) -> Result[Reached, Refusal] {
-    let reached = sys::reach(self, body: fn(state: Route, record: u8) -> Result[Reached, Refusal] {
-        let served = state.protocols.own == hash or state.protocols.serves == Some(hash)
-        if not served or not allows(state.operations, encoded) {
+/// Waits for the answer to the request `asked`, `None` when its instance stopped; cancelled, gives the request up with its credit unless its instance answered it.
+fn Reached.answer(self, take asked: Awaiting[Answer]) -> Option[Answer] fails task::Cancelled uses wait {
+    match attempt await take asked.receive() {
+        Ok(answer) => return answer
+        Err(cancelled) => {
+            self.route.contents().gate.gating.contents().given_up.store(true)
+            try await self.route.contents().lease(request: true).release()
+            fail cancelled
+        }
+    }
+} Reached.answer
+
+/// The reply `answer` gives its caller, of an instance that stopped when it is `None`.
+fn Answer.reply(take answer: Option[Answer]) -> sys::Encoded fails PortError[Never] {
+    return match answer {
+        Some(Answer.Replied(encoded)) => encoded
+        Some(Answer.Malformed) => fail PortError.Malformed
+        Some(Answer.Stopped) => fail PortError.Stopped
+        Some(Answer.Reset) => fail PortError.Reset
+        Some(Answer.Unplugged) => fail PortError.Unplugged
+        Some(Answer.ServerStopped) or None => fail PortError.ServerStopped
+    }
+} Answer.reply
+
+/// Sends `call` of the protocol of hash `hash` as a request once the port has a call's credit, giving what its answer comes through.
+fn Reached.ask(self, hash: sys::ProtocolHash, take call: sys::Encoded, alloc: mem::Alloc) -> Awaiting[Answer] fails PortError[Never] uses wait {
+    try await acquire(self.route.contents().credits, request: true, alloc)
+    let task::Channel(sender: answers, receiver: given) = task::Channel[Answer].bounded(1, alloc)
+    let awaited = Awaited.of(alloc)
+    try await self.deliver(hash, encoded: take call, reply: Some(Asker(answers: take answers, awaited: awaited.share())))
+    return Awaiting(given: take given, awaited: take awaited)
+} Reached.ask
+
+/// Waits for what this awaits, `None` when nothing is left to give it; cancelled, gives it up unless it was given already.
+fn Awaiting.receive(take self) -> Option[T] fails task::Cancelled uses wait {
+    let Awaiting(given: given, awaited: awaited) = self
+    var receiver = given
+    match attempt await mut receiver.receive() {
+        Ok(value) => return value
+        Err(cancelled) => {
+            if awaited.give_up() {
+                fail cancelled
+            }
+        }
+    }
+    var value: Option[T] = None
+    discard attempt await take receiver.drain(visit: fn[mut value](take one: T) {
+        value = Some(take one)
+    })
+    return value
+} Awaiting.receive
+
+/// What a call `encoded` of the protocol of hash `hash` through this handle needs, sent by the running task's work, or `from_space` by the work its port's vouching reads: unreached when the handle is stale or held in an isolated space, refused as revoked when its instance serves no protocol of that hash, it lacks the call's operation or nothing vouches for its sender, or as stopped when the instance takes no calls.
+fn PortHandle.reach(self, hash: sys::ProtocolHash, encoded: Slice[u8], from_space: bool) -> Result[Reached, Refusal] {
+    let reached = sys::reach(self, body: fn(state: mem::Shared[Route], record: u8) -> Result[Reached, Refusal] {
+        let route = state.contents()
+        if not route.protocols.serve(hash) or not allows(route.operations, encoded) {
             return Err(Refusal.Revoked)
         }
-        if not state.gate.is_open() {
+        if not route.gate.is_open() {
             return Err(Refusal.Stopped)
         }
-        return Ok(Reached(intake: state.intake.split(), credits: state.credits.share(), clock: state.clock, alloc: state.alloc))
+        var work = Header.current()
+        if from_space {
+            let Some(vouching) = route.vouching else {
+                return Err(Refusal.Revoked)
+            }
+            work = vouching.current()
+        }
+        return Ok(Reached(route: state.share(), work: work))
     })
     let Some(outcome) = reached else {
         return Err(Refusal.Unreached)
@@ -518,53 +659,39 @@ fn allows(operations: Option[mem::Set[text::String]], encoded: Slice[u8]) -> boo
     return false
 } allows
 
-/// Waits until the minted port has a message's credit left, or a call's when `request`, and takes it.
-fn Lease.acquire(credits: task::Cown[Credits], request: bool, alloc: mem::Alloc) -> Lease fails task::Cancelled uses wait {
-    var granted = false
-    await when mut credits {
-        granted = mut credits.take_one(request)
-    }
-    if not granted {
-        let task::Channel(sender: waiter, receiver: wakes) = task::Channel[Unit].bounded(1, alloc)
-        var held = Some(take waiter)
-        await when mut credits {
-            granted = mut credits.take_one(request)
-            if not granted {
-                match mut held.extract() {
-                    Some(registered) => mut credits.wait(request, waiter: take registered)
-                    None => {
-                    }
-                }
-            }
-        }
-        if not granted {
-            var woken = wakes
-            discard try await mut woken.receive()
-        }
-    }
-    return Lease(credits: credits.share(), request: request)
-} Lease.acquire
+/// The credit of a message sent through the route, or of a call when `request`.
+fn Route.lease(self, request: bool) -> Lease {
+    return Lease(credits: self.credits.share(), request: request)
+} Route.lease
 
-/// Gives the credit back to the minted port: to the first sender still waiting for it, else to the port.
+/// Waits until a minted port has a message's credit left in `credits`, or a call's when `request`, and takes it.
+fn acquire(credits: task::Cown[Credits], request: bool, alloc: mem::Alloc) fails task::Cancelled uses wait {
+    var waiting: Option[Awaiting[Unit]] = None
+    await when mut credits {
+        if not mut credits.take_one(request) {
+            waiting = Some(mut credits.wait(request, alloc))
+        }
+    }
+    match waiting {
+        Some(awaiting) => {
+            discard try await take awaiting.receive()
+        }
+        None => {
+        }
+    }
+} acquire
+
 /// A lease of no port's credit, for a message the runner itself queues.
 pub fn Lease.free(alloc: mem::Alloc) -> Lease {
     let credits = Credits(messages: 0, calls: 0, waiting_messages: mem::List.empty(alloc), waiting_calls: mem::List.empty(alloc))
     return Lease(credits: task::Cown.of(take credits, alloc), request: false)
 } Lease.free
 
+/// Gives the credit back to the minted port: to the first sender still waiting for it, else to the port.
 pub fn Lease.release(take self) fails task::Cancelled uses wait {
     let Lease(credits: credits, request: request) = self
-    loop {
-        var next: Option[task::Sender[Unit]] = None
-        await when mut credits {
-            next = mut credits.hand_over(request)
-        }
-        let Some(waiter) = next else {
-            return
-        }
-        if (attempt await waiter.send(Unit)).is_ok() {
-            return
-        }
+    await when mut credits {
+        mut credits.give_back(request)
     }
 } Lease.release
 
@@ -580,29 +707,43 @@ fn Credits.take_one(mut self, request: bool) -> bool {
     return false
 } Credits.take_one
 
-fn Credits.wait(mut self, request: bool, take waiter: task::Sender[Unit]) {
+/// Has the sender holding what this gives wait for a credit after those waiting for one.
+fn Credits.wait(mut self, request: bool, alloc: mem::Alloc) -> Awaiting[Unit] {
+    let task::Channel(sender: wakes, receiver: given) = task::Channel[Unit].bounded(1, alloc)
+    let awaited = Awaited.of(alloc)
+    let waiter = Waiter(wakes: take wakes, awaited: awaited.share())
     if request {
+        mut self.waiting_calls.retain(keep: fn(each: Waiter) => not each.awaited.is_given_up())
         mut self.waiting_calls.push(take waiter)
     } else {
+        mut self.waiting_messages.retain(keep: fn(each: Waiter) => not each.awaited.is_given_up())
         mut self.waiting_messages.push(take waiter)
     }
+    return Awaiting(given: take given, awaited: take awaited)
 } Credits.wait
 
-/// The first sender waiting for this credit, which takes it, or `None` once the credit has returned to the port.
-fn Credits.hand_over(mut self, request: bool) -> Option[task::Sender[Unit]] {
+/// Hands a credit to the first sender still waiting for one, else returns it to the port.
+fn Credits.give_back(mut self, request: bool) {
     if request {
-        if self.waiting_calls.len() > 0 {
-            return Some(mut self.waiting_calls.remove(0))
+        if not hand_over(mut self.waiting_calls) {
+            self.calls += 1
         }
-        self.calls += 1
-        return None
+    } else if not hand_over(mut self.waiting_messages) {
+        self.messages += 1
     }
-    if self.waiting_messages.len() > 0 {
-        return Some(mut self.waiting_messages.remove(0))
+} Credits.give_back
+
+/// Wakes the first of `waiting` that still awaits its credit; whether one did.
+fn hand_over(mut waiting: mem::List[Waiter]) -> bool {
+    while waiting.len() > 0 {
+        let Waiter(wakes: wakes, awaited: awaited) = mut waiting.remove(0)
+        if awaited.answer() {
+            discard wakes.offer(Unit)
+            return true
+        }
     }
-    self.messages += 1
-    return None
-} Credits.hand_over
+    return false
+} hand_over
 
 protocol Pinging {
     pub fn ping() limits traceless
@@ -614,7 +755,7 @@ test offers_take_the_credit_left_and_refuse_once_it_is_spent for Port.offer {
     let task::Channel(sender: intake, receiver: calls) = task::Channel[Call].bounded(4, alloc)
     let gate = Gate.of(alloc)
     gate.set(open: true)
-    let minted = MintedPort.of(intake, gate: gate.share(), protocols: Protocols(own: sys::Wire[Pinging].hash(), serves: None), operations: None, credit: Credit(messages: 1, calls: 1), clock: world.clock, alloc)
+    let minted = MintedPort.of(intake, gate: gate.share(), protocols: Protocols(own: sys::Wire[Pinging].hash(), serves: None), operations: None, credit: Credit(messages: 1, calls: 1), clock: world.clock, vouching: None, alloc)
     defer take minted.close()
     let Some(port) = Port[Pinging].of(minted.handle()) else {
         expect false
@@ -646,9 +787,10 @@ test ports_carry_out_the_calls_of_isolated_spaces_their_kernels_relay for PortHa
     let gate = Gate.of(alloc)
     gate.set(open: true)
     let protocols = Protocols(own: sys::Wire[Pinging].hash(), serves: None)
-    let minted = MintedPort.of(intake.split(), gate: gate.share(), protocols, operations: None, credit: Credit(messages: 1, calls: 1), clock: world.clock, alloc)
+    let vouching = Vouching.of(7, k1: 9).naming(4)
+    let minted = MintedPort.of(intake.split(), gate: gate.share(), protocols, operations: None, credit: Credit(messages: 1, calls: 1), clock: world.clock, vouching: Some(vouching), alloc)
     defer take minted.close()
-    let gone = MintedPort.of(intake, gate: gate.share(), protocols, operations: None, credit: Credit(messages: 1, calls: 1), clock: world.clock, alloc)
+    let gone = MintedPort.of(intake, gate: gate.share(), protocols, operations: None, credit: Credit(messages: 1, calls: 1), clock: world.clock, vouching: Some(vouching), alloc)
     let stale = gone.handle()
     take gone.close()
     var ping = sys::Encoded.empty(alloc)
@@ -684,6 +826,41 @@ test ports_carry_out_the_calls_of_isolated_spaces_their_kernels_relay for PortHa
     expect revoked
 } ports_carry_out_the_calls_of_isolated_spaces_their_kernels_relay
 
+test calls_from_a_space_carry_the_work_the_core_gave_their_sender for PortHandle.call {
+    let world = testing::world()
+    let alloc = world.alloc
+    let task::Channel(sender: intake, receiver: calls) = task::Channel[Call].bounded(4, alloc)
+    let gate = Gate.of(alloc)
+    gate.set(open: true)
+    let hash = sys::Wire[Pinging].hash()
+    let vouching = Vouching.of(7, k1: 9).naming(4)
+    let minted = MintedPort.of(intake, gate, protocols: Protocols(own: hash, serves: None), operations: None, credit: Credit(messages: 2, calls: 1), clock: world.clock, vouching: Some(vouching), alloc)
+    defer take minted.close()
+    let handle = sys::Handle.of(minted.handle())
+    let none = mem::List[sys::Handle].empty(alloc)
+    var args = mem::Bytes.empty(alloc)
+    mem::wire::Codec[Crossed].encode(Crossed(hash: hash, bytes: mem::Bytes.empty(alloc)), out: mut args)
+    let work = Header.of_work(cause: 12, slot: 6).handled_by(4)
+    var receiver = calls
+    var seen = Array[Header, 2].filled(work)
+    for at in 0usize..<2 {
+        let given = match at {
+            0 => vouching.vouched(work)
+            else => work.carried()
+        }
+        discard try await sys::run_headed(given, body: fn() -> sys::Encoded fails sys::CrossError uses wait {
+            return try await handle.call(CROSS_POST, args: args.view(), handles: none.view(), alloc)
+        })
+        let Some(Call(hash: _, encoded: _, reply: _, lease: _, header: header)) = try await mut receiver.receive() else {
+            expect false
+            return
+        }
+        seen[at] = header
+    }
+    expect seen[0].cause == 12 and seen[0].account == 6 and seen[0].sender == 4
+    expect seen[1].cause == 0 and seen[1].account == 4 and seen[1].sender == 4
+} calls_from_a_space_carry_the_work_the_core_gave_their_sender
+
 test replies_of_relayed_calls_keep_their_capabilities for replied {
     let world = testing::world()
     let alloc = world.alloc
@@ -700,3 +877,69 @@ test replies_of_relayed_calls_keep_their_capabilities for replied {
     }
     expect back.bytes.view() == b"total" and back.handles.len() == 1 and refused
 } replies_of_relayed_calls_keep_their_capabilities
+
+test requests_given_up_return_their_credit_and_those_answered_give_their_reply for PortHandle.request {
+    let world = testing::world()
+    let alloc = world.alloc
+    let clock = world.clock
+    let hash = sys::Wire[Pinging].hash()
+    let task::Channel(sender: intake, receiver: calls) = task::Channel[Call].bounded(4, alloc)
+    let gate = Gate.of(alloc)
+    gate.set(open: true)
+    let minted = MintedPort.of(intake, gate: gate.share(), protocols: Protocols(own: hash, serves: None), operations: None, credit: Credit(messages: 1, calls: 1), clock, vouching: None, alloc)
+    defer take minted.close()
+    let port = minted.handle()
+    let untold = gate.take_given_up()
+    let unanswered = try await task::within(clock, ms: 20, body: fn() -> sys::Encoded fails PortError[Never] uses wait {
+        return try await port.request(hash, call: sys::Encoded.empty(alloc), alloc)
+    })
+    let told = gate.take_given_up()
+    expect unanswered.is_none() and told and not untold
+    var receiver = calls
+    let Some(Call(hash: _, encoded: _, reply: Some(dropped), lease: spent, header: _)) = try await mut receiver.receive() else {
+        expect false
+        return
+    }
+    let given_up = dropped.awaited.is_given_up()
+    try await take spent.end(Some(take dropped), answer: Answer.Malformed)
+    var answered: Option[usize] = None
+    try await task::scope(world.exec, body: fn[mut receiver, mut answered](s: task::Scope) fails PortError[Never] uses wait {
+        let asking = s.spawn(fn() -> Option[sys::Encoded] fails PortError[Never] uses wait {
+            return try await task::within(clock, ms: 20, body: fn() -> sys::Encoded fails PortError[Never] uses wait {
+                return try await port.request(hash, call: sys::Encoded.empty(alloc), alloc)
+            })
+        })
+        let Some(Call(hash: _, encoded: _, reply: Some(second), lease: lease, header: _)) = try await mut receiver.receive() else {
+            return
+        }
+        if second.awaited.answer() {
+            try await clock.sleep(ms: 60)
+            var reply = sys::Encoded.empty(alloc)
+            mut reply.bytes.append(b"pong")
+            try await take lease.end(Some(take second), answer: Answer.Replied(take reply))
+        }
+        match try await take asking.join() {
+            Some(given) => {
+                answered = Some(given.bytes.len())
+            }
+            None => {
+            }
+        }
+    })
+    expect given_up and answered == Some(4)
+} requests_given_up_return_their_credit_and_those_answered_give_their_reply
+
+test credit_passes_over_the_senders_that_stopped_waiting_for_it for acquire {
+    let world = testing::world()
+    let alloc = world.alloc
+    let credits = task::Cown.of(Credits(messages: 1, calls: 0, waiting_messages: mem::List.empty(alloc), waiting_calls: mem::List.empty(alloc)), alloc)
+    try await acquire(credits, request: false, alloc)
+    let held = Lease(credits: credits.share(), request: false)
+    let refused = try await task::within(world.clock, ms: 20, body: fn() fails task::Cancelled uses wait {
+        try await acquire(credits, request: false, alloc)
+    })
+    expect refused.is_none()
+    try await take held.release()
+    let left = await when credits => credits.messages
+    expect left == 1
+} credit_passes_over_the_senders_that_stopped_waiting_for_it
