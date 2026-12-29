@@ -17,11 +17,12 @@ Only what an agent needs to place a change correctly. The why is in ADRs.
 | `ident/` | The `ident` package: the names, identifiers, hashes and times of NaN OS records |
 | `bootfmt/` | The `bootfmt` package: the boot record with the loader's choice among generations, the handoff record, the kernel image and the generation manifest |
 | `acpi/` | The `acpi` package: the ACPI tables NaN OS reads |
-| `crypto/` | The `crypto` package: ChaCha20-Poly1305 and XChaCha20-Poly1305 sealing and opening, BLAKE3 key derivation, BLAKE2s, SHA-512, X25519, the Noise_IK handshake and Argon2id on secret values |
+| `crypto/` | The `crypto` package: on secret values, ChaCha20-Poly1305, XChaCha20-Poly1305, AES-GCM and AES-SIV sealing and opening, BLAKE3 key derivation, BLAKE2s, SHA-2, X25519, the Noise_IK handshake and Argon2id; the verification of RSA and ECDSA signatures |
+| `tls/` | The `tls` package: a TLS 1.3 client that performs no I/O, and the authorities it trusts |
 | `tpm/` | The `tpm` package: the TPM 2.0 commands the `tpm-crb` driver sends, and the responses it reads |
 | `code/` | The `code` package: the records of bundle files, their code hash and their admission, reading their artefacts, gathering the sources they carry, making a bundle from what a bundle build writes, the `nan` job's request and report, the capability running its toolchain with the file system the toolchain reaches, and the capability reading the running kernel's interface file |
 | `admission/` | The `admission` package: the `admission` instance, judging bundles by the steps of admission, and checking them from their sources with the `nan` job's toolchain |
-| `os/` | The `os` package: the records instances and the core share, message headers, and the capability kinds `Port`, `Control`, `Live`, `Callers`, `Accounts` and `Meter` |
+| `os/` | The `os` package: the records instances and the core share, message headers, and the capability kinds `Port`, `Control`, `Live`, `Callers`, `Accounts`, `Meter` and `WallClock` |
 | `runner/` | The `runner` package: instances in their own domains, their intakes, lifecycles, restarts, Envs, checkpoints, dead letters, flight recorders, forks, pauses, replays, hibernations, updates and their probations, jobs with their streams and file views, and the accounts of sessions |
 | `supervisor/` | The `supervisor` package: the base instance that starts the others in their order |
 | `devices/` | The `devices` package: the device protocols and `fat`'s, the `drivers` registry and the capability through which the core previews and holds bundles' contributions, the AML evaluator, partition tables, volume views and the device manager |
@@ -35,7 +36,7 @@ Only what an agent needs to place a change correctly. The why is in ADRs.
 | `policy/` | The `policy` package: the policy's records, presets, patterns and evaluation, approvals and proposals, the emergency controls' requests, and the `policy` instance |
 | `genesis/` | The `genesis` package: a kernel image's genesis record, its base components with their protocols and state schemas, and their specifications, grants and admission records |
 | `generations/` | The `generations` package: the `boot` instance, recording each boot in the boot record, `/sys/boot` and `/live/boot`, its operations on the boot volume, and the health gate |
-| `clock/` | The `clock` package: the `clock` instance and its time sources |
+| `clock/` | The `clock` package: the `clock` instance and its time sources, the network ones queried over NTS |
 | `infer/` | The `infer` package: the `infer` instance and the protocol of the servers of its models |
 | `power/` | The `power` package: the `power` instance, the power settings and the switch the core carries out |
 | `link/` | The `link` package: requests, blocks in canonical rendering and JSON, sessions under their principals' grants, queries, watches, plans with their previews, applies and undos, uploads, request keys, approvals, delegations, extractions and freezes, the primer, the code catalogue and the `link` instance on the serial, vsock, TCP and port transports; in `transcripts/` the link transcripts `tools/transcripts` runs |

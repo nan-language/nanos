@@ -23,7 +23,7 @@ A **base instance** is an instance whose component is linked into the [kernel im
 | `policy` | decisions and approvals | `checkpointed` | step 6 | one timer per pending approval |
 | `boot` | generations and the boot record | `volatile` | step 7 | none |
 | `net` | the network stack and vsock, on a machine with `nic` or a vsock device | `checkpointed` | step 9 | the timers of [address configuration](16-network.md#address-configuration) |
-| `link` | the link | `checkpointed` | step 9 | one timer per detached session |
+| `link` | the link | `checkpointed` | step 9 | one timer per detached session and per awaited expiry |
 | `console` | the human's console | `volatile` | step 9 | none |
 | `admission` | admission and lowering | `volatile` | lazy | none |
 | `clock` | wall time | `volatile` | lazy | the polls of its network time sources |
@@ -192,14 +192,36 @@ Generations, slots, the floor, owner and loader requests and the health gate ([B
 
 ## `clock`
 
-Wall time ([wall clock](08-scheduling.md#wall-clock)), configured by `ClockConfig { sources: mem::List[text::String] }` at `/sys/config/clock`, the network time sources, empty by default. Each source is the host name of a Network Time Security key establishment server (RFC 8915), which `clock` queries with NTPv4 protected by NTS through its `Egress` grant; a reading's uncertainty is its round-trip time plus the source's root dispersion.
+Wall time ([wall clock](08-scheduling.md#wall-clock)), configured by `ClockConfig { sources: mem::List[text::String], authorities: mem::List[mem::Bytes] }` at `/sys/config/clock`: the host names of the network time sources, empty by default, and the DER certificates of the authorities trusted for them beside the public ones.
 
 | Operation | Arguments | Result | Failures | Reversibility |
 | --- | --- | --- | --- | --- |
 | `set` | `utc_ns: i64` | — | — | `restorable` |
-| `sources` | — | each source with its offset, uncertainty and last reading | — | `none` |
+| `sources` | — | each source with its offset, uncertainty, last reading and failure since | — | `none` |
 
-Outside an owner session, `set` asks the owner ([evaluation](19-oversight.md#evaluation)). Wiring: the `rtc` role; an `Egress` grant per source.
+- A network time source is a Network Time Security key establishment server (RFC 8915), on TCP port 4460 behind TLS 1.3. `clock` queries the NTP server it names, the source itself by default, with NTPv4 protected by NTS. A reading's uncertainty is its round-trip time plus the server's root dispersion.
+- Each source is reached through the `Egress` grant the specification of `clock` holds under the source's host name, whose ports cover the key establishment's and the NTP server's.
+- `clock` polls each source from its start on, 64 s after the first reading, then twice as long each time up to 1,024 s. It establishes keys again once the server knows none of its cookies; after an establishment that gave no reading it waits 10 s, then half as long again each time up to 5 days. A server asking for it (`DENY`, `RSTR`) is polled no more.
+- Lazy as it is, `clock` starts at each boot of a machine that configures it.
+- Outside an owner session, `set` asks the owner ([evaluation](19-oversight.md#evaluation)). Wiring: the `rtc` role.
+
+A source's failure is a `net` code ([codes](16-network.md#codes)) or one of these:
+
+| Code | Condition |
+| --- | --- |
+| `nts.malformed` | an answer breaking RFC 8915 |
+| `nts.refused` | a key establishment answered with an error or a warning |
+| `nts.unsupported` | a server without NTPv4 or AEAD_AES_SIV_CMAC_256, or a critical record `clock` does not know |
+| `nts.timeout` | no answer: 20 s for a key establishment, 5 s for a query |
+| `nts.unsynchronized` | an NTP server without synchronized time |
+| `nts.stopped` | an NTP server asking to be polled no more |
+| `tls.malformed`, `tls.unexpected` | bytes breaking the form or the order of TLS 1.3 |
+| `tls.unsupported` | a server without X25519, `TLS_AES_128_GCM_SHA256` and `TLS_CHACHA20_POLY1305_SHA256`, or the protocol asked for |
+| `tls.forged` | a signature, tag or MAC that does not verify |
+| `tls.unknown-authority` | a certificate no trusted authority issued |
+| `tls.certificate-expired` | a certificate out of its validity by more than the clock's uncertainty |
+| `tls.certificate-refused` | a certificate not made for the server's name or for this use |
+| `tls.alert` | an alert of the server |
 
 ## `power`
 
