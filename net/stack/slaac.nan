@@ -1,0 +1,265 @@
+//! Stateless address configuration of RFC 4862 on an interface: the stable identifiers of RFC 7217, router solicitations, and what router advertisements give: default routes, prefixes, the MTU and the DNS servers of RFC 8106.
+
+/// Router solicitations: their count and the gap between them.
+const SOLICITATIONS: u32 = 3
+
+const SOLICITATION_GAP_MS: u64 = 4_000
+
+/// The times an identifier is made again after a duplicate, as RFC 7217 §6 bounds it.
+const MOST_DUPLICATES: u8 = 3
+
+/// The lifetime of 2 hours under which RFC 4862 §5.5.3 does not shorten a valid lifetime from an advertisement.
+const TWO_HOURS_MS: u64 = 7_200_000
+
+/// The lifetime advertisements use for infinity.
+const INFINITE: u32 = 0xFFFF_FFFF
+
+/// The state of SLAAC on an interface: the router solicitations sent and when the next is due, the MTU routers advertise, and whether the link was lost since a router advertised, its prefixes then kept only if it does again.
+pub closed struct Slaac derives Copy, Eq, Encode {
+    pub solicited: u32
+    pub solicit_due: Option[u64]
+    pub mtu: Option[u32]
+    pub lost: bool
+} Slaac
+
+fn Slaac.fresh() -> Slaac = Slaac(solicited: 0, solicit_due: None, mtu: None, lost: false)
+
+/// Asks for routers from `now` on.
+fn Slaac.solicit(mut self, now: u64) {
+    self.solicited = 0
+    self.solicit_due = Some(now)
+} Slaac.solicit
+
+/// Stops asking for routers, the link they are on lost.
+fn Slaac.lose_link(mut self) {
+    self.solicit_due = None
+    self.lost = true
+} Slaac.lose_link
+
+/// `fe80::/64`.
+fn link_local_prefix() -> frames::Prefix {
+    var bytes = Array[u8, 16].filled(0)
+    bytes[0] = 0xFE
+    bytes[1] = 0x80
+    return frames::Prefix(address: frames::Address.Ipv6(bytes), length: 64)
+} link_local_prefix
+
+/// The address of the stable identifier of RFC 7217 in `prefix` for the interface `name` after `duplicates` of its identifiers were duplicates: the first 64 bits of the BLAKE3 key derivation of the stack's secret, the prefix, the interface's name and that count.
+fn Stack.stable_address(
+    self,
+    prefix: frames::Prefix,
+    name: Str,
+    duplicates: u8,
+    alloc: mem::Alloc,
+    ) -> frames::Address {
+    var material = mem::List[core::Secret[u8]].empty(alloc)
+    for byte in self.secret {
+        mut material.push(core::Secret.of(byte))
+    }
+    for at in 0..<8usize {
+        mut material.push(core::Secret.of(prefix.address.byte(at)))
+    }
+    for byte in name.as_bytes() {
+        mut material.push(core::Secret.of(byte))
+    }
+    mut material.push(core::Secret.of(duplicates))
+    let key = crypto::derive_key("NaN OS net stable interface identifier 1", material: material.view(), alloc)
+    var bytes = Array[u8, 16].filled(0)
+    for at in 0..<8usize {
+        bytes[at] = prefix.address.byte(at)
+        bytes[8 + at] = key.bytes[at].reveal()
+    }
+    return frames::Address.Ipv6(bytes)
+} Stack.stable_address
+
+/// Gives the interface its stable address in the /64 `prefix` from `origin`, valid and preferred until `valid` and `preferred`, unless it has one there.
+fn Stack.assign_stable(
+    mut self,
+    index: usize,
+    prefix: frames::Prefix,
+    origin: Origin,
+    preferred: Option[u64],
+    valid: Option[u64],
+    now: u64,
+    alloc: mem::Alloc,
+    ) {
+    if self.interfaces[index].addresses.position(fn(assigned: Assigned) => assigned.origin == origin and assigned.prefix.network() == prefix).is_some() {
+        return
+    }
+    let address = self.stable_address(prefix, name: self.interfaces[index].name.as_str(), duplicates: 0, alloc)
+    var assigned = Assigned.tentative(frames::Prefix(address: address, length: prefix.length), origin, now)
+    assigned.preferred_until = preferred
+    assigned.valid_until = valid
+    mut self.assign(index, address: assigned)
+} Stack.assign_stable
+
+/// Gives the interface the address of the next identifier after `failed`'s, a duplicate, unless `MOST_DUPLICATES` were.
+fn Stack.regenerate(
+    mut self,
+    index: usize,
+    failed: Assigned,
+    now: u64,
+    alloc: mem::Alloc,
+    ) {
+    if failed.duplicates >= MOST_DUPLICATES {
+        return
+    }
+    let address = self.stable_address(prefix: failed.prefix.network(), name: self.interfaces[index].name.as_str(), duplicates: failed.duplicates + 1, alloc)
+    var next = Assigned.tentative(frames::Prefix(address: address, length: failed.prefix.length), origin: failed.origin, now)
+    next.preferred_until = failed.preferred_until
+    next.valid_until = failed.valid_until
+    next.duplicates = failed.duplicates + 1
+    mut self.assign(index, address: next)
+} Stack.regenerate
+
+/// Sends the router solicitation due, up to `SOLICITATIONS` of them `SOLICITATION_GAP_MS` apart.
+fn Stack.solicitation_timers(mut self, index: usize, now: u64, alloc: mem::Alloc) {
+    if not reached(self.interfaces[index].slaac.solicit_due, now) {
+        return
+    }
+    if self.interfaces[index].slaac.solicited == SOLICITATIONS {
+        self.interfaces[index].slaac.solicit_due = None
+        return
+    }
+    self.interfaces[index].slaac.solicited += 1
+    self.interfaces[index].slaac.solicit_due = Some(now + SOLICITATION_GAP_MS)
+    let source = self.interfaces[index].link_source()
+    let destination = frames::all_routers()
+    var body = mem::Bytes.empty(alloc)
+    if not source.is_unspecified() {
+        body = frames::router_solicitation_body(self.interfaces[index].mac, alloc)
+    }
+    let message = frames::icmp_message(kind: frames::ROUTER_SOLICITATION, code: 0, rest: 0, body: body.view(), source, destination, alloc)
+    mut self.send_link(index, source, destination, hop_limit: frames::NEIGHBOUR_HOP_LIMIT, router_alert: false, payload: message.view(), alloc)
+} Stack.solicitation_timers
+
+/// Takes the advertisement of the router `router`: a default route through it for its lifetime, its prefixes, its MTU and its DNS servers. The first after the link was lost, from a router the interface has no route through, drops what the routers before it gave.
+fn Stack.router_advertised(
+    mut self,
+    index: usize,
+    router: frames::Address,
+    body: Untrusted[Slice[u8]],
+    now: u64,
+    random: sys::Random,
+    alloc: mem::Alloc,
+    ) {
+    let Ok(advertised) = attempt frames::advertisement(body, alloc) else {
+        return
+    }
+    let known = self.interfaces[index].routes.position(fn(route: Route) => route.origin == Origin.Slaac and route.gateway == router).is_some()
+    if self.interfaces[index].slaac.lost and not known {
+        mut self.forget_routers(index, now, random, alloc)
+    }
+    self.interfaces[index].slaac.lost = false
+    self.interfaces[index].slaac.solicit_due = None
+    mut self.set_learned(index, route: Route.learned(router.everywhere(), gateway: router, origin: Origin.Slaac, until: Some(now + u64.widen(advertised.lifetime_s) * 1_000)), holds: advertised.lifetime_s > 0)
+    match advertised.mac {
+        Some(mac) => mut self.learn_neighbour(index, address: router, mac, answered: false, create: true, now, alloc)
+        None => {
+        }
+    }
+    match advertised.mtu {
+        Some(mtu) => {
+            if mtu >= LEAST_V6_MTU {
+                self.interfaces[index].slaac.mtu = Some(mtu)
+            }
+        }
+        None => {
+        }
+    }
+    for information in advertised.prefixes {
+        mut self.take_prefix(index, information, now, alloc)
+    }
+    for server in advertised.servers {
+        mut self.interfaces[index].servers.retain(fn(held: Server) => held.address != server.address)
+        if server.lifetime_s > 0 {
+            mut self.interfaces.at_mut(index).servers.push(Server(address: server.address, until: lifetime_end(seconds: server.lifetime_s, now)))
+        }
+    }
+    self.changed = true
+} Stack.router_advertised
+
+/// Drops the addresses, routes, servers and MTU routers gave the interface.
+fn Stack.forget_routers(
+    mut self,
+    index: usize,
+    now: u64,
+    random: sys::Random,
+    alloc: mem::Alloc,
+    ) {
+    var at: usize = 0
+    while at < self.interfaces[index].addresses.len() {
+        if self.interfaces[index].addresses[at].origin == Origin.Slaac {
+            mut self.unassign(index, at, now, random, alloc)
+        } else {
+            at += 1
+        }
+    }
+    mut self.interfaces[index].routes.retain(fn(route: Route) => route.origin != Origin.Slaac)
+    mut self.interfaces[index].servers.retain(fn(server: Server) => server.address.is_v4())
+    self.interfaces[index].slaac.mtu = None
+} Stack.forget_routers
+
+/// Records the learned route `route` in place of the one it renews, or, unless it `holds`, drops that one.
+fn Stack.set_learned(mut self, index: usize, route: Route, holds: bool) {
+    mut self.interfaces[index].routes.retain(fn(held: Route) => held.origin != route.origin or held.destination != route.destination or held.gateway != route.gateway)
+    if holds {
+        mut self.interfaces[index].routes.push(route)
+    }
+} Stack.set_learned
+
+/// Takes a prefix information option: a prefix on the link is a route to it, and an autonomous /64 one gives a stable address, whose lifetimes later options renew as RFC 4862 §5.5.3 has it.
+fn Stack.take_prefix(
+    mut self,
+    index: usize,
+    information: frames::PrefixInfo,
+    now: u64,
+    alloc: mem::Alloc,
+    ) {
+    let network = information.prefix.network()
+    if network.address.is_link_local() or network.address.is_multicast() {
+        return
+    }
+    let valid = lifetime_end(seconds: information.valid_s, now)
+    let preferred = lifetime_end(seconds: information.preferred_s, now)
+    if information.on_link {
+        mut self.set_learned(index, route: Route.learned(network, gateway: frames::Address.Ipv6(Array[u8, 16].filled(0)), origin: Origin.Slaac, until: valid), holds: information.valid_s > 0)
+    }
+    if not information.autonomous or network.length != 64 or information.preferred_s > information.valid_s {
+        return
+    }
+    if information.valid_s > 0 {
+        mut self.assign_stable(index, prefix: network, origin: Origin.Slaac, preferred, valid, now, alloc)
+    }
+    for at in 0..<self.interfaces[index].addresses.len() {
+        let held = self.interfaces[index].addresses[at]
+        if held.origin != Origin.Slaac or held.prefix.network() != network {
+            continue
+        }
+        self.interfaces[index].addresses[at].valid_until = renewed(held: held.valid_until, offered: valid, now)
+        self.interfaces[index].addresses[at].preferred_until = preferred
+        if held.state == AddressState.Deprecated and information.preferred_s > 0 {
+            self.interfaces[index].addresses[at].state = AddressState.Preferred
+        }
+    }
+} Stack.take_prefix
+
+/// The end of the valid lifetime an address valid until `held` takes when an advertisement offers `offered`: shortened no further than two hours from `now`.
+fn renewed(held: Option[u64], offered: Option[u64], now: u64) -> Option[u64] {
+    let Some(end) = offered else {
+        return None
+    }
+    let floor = match held {
+        Some(until) => until.min(now + TWO_HOURS_MS)
+        None => now + TWO_HOURS_MS
+    }
+    return Some(end.max(floor))
+} renewed
+
+/// When a lifetime of `seconds` from `now` ends, `None` for infinity.
+fn lifetime_end(seconds: u32, now: u64) -> Option[u64] {
+    if seconds == INFINITE {
+        return None
+    }
+    return Some(now + u64.widen(seconds) * 1_000)
+} lifetime_end

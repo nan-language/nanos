@@ -1,0 +1,246 @@
+//! The addresses of an interface: probed before their use, by the address conflict detection of RFC 5227 for IPv4 and the duplicate address detection of RFC 4862 for IPv6, chosen as sources, defended once against another host's use and given up then, and ended with their lifetimes.
+
+/// How long after an address was defended another claim to it takes it away.
+const DEFENDED_MS: u64 = 10_000
+
+/// An address of an interface: its prefix, origin and state, when it stops being preferred and valid, the probes sent since its use was last in doubt and when the next is due, how many identifiers of its prefix were duplicates before its own, when it was last defended, and whether its use was told.
+pub closed struct Assigned derives Copy, Eq, Encode {
+    pub prefix: frames::Prefix
+    pub origin: Origin
+    pub state: AddressState
+    pub preferred_until: Option[u64]
+    pub valid_until: Option[u64]
+    pub probes: u32
+    pub probe_due: Option[u64]
+    pub duplicates: u8
+    pub defended_ms: Option[u64]
+    pub told: bool
+} Assigned
+
+/// The address of `prefix` from `origin`, probed from `now` on.
+fn Assigned.tentative(prefix: frames::Prefix, origin: Origin, now: u64) -> Assigned {
+    return Assigned(prefix: prefix, origin: origin, state: AddressState.Tentative, preferred_until: None, valid_until: None, probes: 0, probe_due: Some(now), duplicates: 0, defended_ms: None, told: false)
+} Assigned.tentative
+
+/// Whether packets leave from the address and reach it.
+pub fn Assigned.usable(self) -> bool = self.state == AddressState.Preferred or self.state == AddressState.Deprecated
+
+/// Has the address probed from `now` on, as if new.
+fn Assigned.probe_again(mut self, now: u64) {
+    self.state = AddressState.Tentative
+    self.probes = 0
+    self.probe_due = Some(now)
+} Assigned.probe_again
+
+/// The place of `address` among the interface's.
+fn Interface.address_at(self, address: frames::Address) -> Option[usize] {
+    return self.addresses.position(fn(assigned: Assigned) => assigned.prefix.address == address)
+} Interface.address_at
+
+/// Whether `address` is one the interface sends from and receives at.
+pub fn Interface.holds(self, address: frames::Address) -> bool {
+    return match self.address_at(address) {
+        Some(at) => self.addresses[at].usable()
+        None => false
+    }
+} Interface.holds
+
+/// The interface's address for traffic to `toward`, of its family and link-local as it is: a preferred one before a deprecated one, then one whose prefix holds `toward`; `None` when it has none.
+pub fn Interface.source_for(self, toward: frames::Address) -> Option[frames::Address] {
+    var chosen: Option[frames::Address] = None
+    var best: u32 = 0
+    for assigned in self.addresses {
+        let address = assigned.prefix.address
+        if not assigned.usable() or address.is_v4() != toward.is_v4() or address.is_link_local() != toward.is_link_local() {
+            continue
+        }
+        var rank: u32 = 1
+        if assigned.prefix.holds(toward) {
+            rank += 1
+        }
+        if assigned.state == AddressState.Preferred {
+            rank += 2
+        }
+        if rank > best {
+            best = rank
+            chosen = Some(address)
+        }
+    }
+    return chosen
+} Interface.source_for
+
+/// Gives the interface the address `address`, unless it has it.
+fn Stack.assign(mut self, index: usize, address: Assigned) {
+    if self.interfaces[index].address_at(address.prefix.address).is_some() {
+        return
+    }
+    mut self.interfaces[index].addresses.push(address)
+    self.changed = true
+} Stack.assign
+
+/// Takes away the address at `at` of the interface, ending the flows from it as unreachable.
+fn Stack.unassign(
+    mut self,
+    index: usize,
+    at: usize,
+    now: u64,
+    random: sys::Random,
+    alloc: mem::Alloc,
+    ) {
+    let gone = mut self.interfaces[index].addresses.remove(at)
+    self.changed = true
+    if gone.told {
+        mut self.notices.push(Notice.AddressRemoved(nic: text::String.of(self.interfaces[index].name.as_str(), alloc), address: gone.prefix, origin: gone.origin))
+    }
+    if not gone.prefix.address.is_v4() {
+        mut self.leave(index, address: gone.prefix.address, now, random, alloc)
+    }
+    mut self.lose_address(gone.prefix.address, now, alloc)
+} Stack.unassign
+
+/// Takes the address at `at` into use once its probes passed: it is told added the first time, the groups are reported from a link-local one, and a lease's binds it.
+fn Stack.prefer(
+    mut self,
+    index: usize,
+    at: usize,
+    now: u64,
+    alloc: mem::Alloc,
+    ) {
+    let assigned = self.interfaces[index].addresses[at]
+    self.interfaces[index].addresses[at].state = match reached(assigned.preferred_until, now) {
+        true => AddressState.Deprecated
+        false => AddressState.Preferred
+    }
+    self.interfaces[index].addresses[at].probe_due = None
+    self.interfaces[index].addresses[at].told = true
+    self.changed = true
+    if not assigned.told {
+        mut self.notices.push(Notice.AddressAdded(nic: text::String.of(self.interfaces[index].name.as_str(), alloc), address: assigned.prefix, origin: assigned.origin))
+    }
+    if assigned.origin == Origin.LinkLocal {
+        mut self.interfaces[index].groups.tell_all(now)
+    }
+    if assigned.origin == Origin.Dhcp and self.interfaces[index].dhcp.phase == Phase.Probing {
+        mut self.bind(index)
+    }
+} Stack.prefer
+
+/// Runs the probes of the tentative addresses, each preferred once they passed unanswered.
+fn Stack.probe_timers(
+    mut self,
+    index: usize,
+    now: u64,
+    random: sys::Random,
+    alloc: mem::Alloc,
+    ) {
+    for at in 0..<self.interfaces[index].addresses.len() {
+        let assigned = self.interfaces[index].addresses[at]
+        if not reached(assigned.probe_due, now) {
+            continue
+        }
+        let next = match assigned.prefix.address.is_v4() {
+            true => mut self.probe_v4(index, candidate: assigned.prefix.address, sent: assigned.probes, alloc)
+            false => mut self.probe_v6(index, candidate: assigned.prefix.address, sent: assigned.probes, now, random, alloc)
+        }
+        match next {
+            Some(wait_ms) => {
+                self.interfaces[index].addresses[at].probes += 1
+                self.interfaces[index].addresses[at].probe_due = Some(now + wait_ms)
+            }
+            None => mut self.prefer(index, at, now, alloc)
+        }
+    }
+} Stack.probe_timers
+
+/// Ends the addresses, routes and servers whose lifetime passed, and deprecates the addresses no longer preferred.
+fn Stack.lifetime_timers(
+    mut self,
+    index: usize,
+    now: u64,
+    random: sys::Random,
+    alloc: mem::Alloc,
+    ) {
+    var at: usize = 0
+    while at < self.interfaces[index].addresses.len() {
+        let assigned = self.interfaces[index].addresses[at]
+        if reached(assigned.valid_until, now) {
+            mut self.unassign(index, at, now, random, alloc)
+            continue
+        }
+        if reached(assigned.preferred_until, now) {
+            self.interfaces[index].addresses[at].preferred_until = None
+            if assigned.state == AddressState.Preferred {
+                self.interfaces[index].addresses[at].state = AddressState.Deprecated
+                self.changed = true
+            }
+        }
+        at += 1
+    }
+    let learned = self.interfaces[index].routes.len() + self.interfaces[index].servers.len()
+    mut self.interfaces[index].routes.retain(fn(route: Route) => not reached(route.until, now))
+    mut self.interfaces[index].servers.retain(fn(server: Server) => not reached(server.until, now))
+    if self.interfaces[index].routes.len() + self.interfaces[index].servers.len() != learned {
+        self.changed = true
+    }
+} Stack.lifetime_timers
+
+/// Takes the claim of the host at `other` to the address at `at`: `net.address-conflict`, one in use defended, once in `DEFENDED_MS`, by its announcement, and given up otherwise.
+fn Stack.conflict(
+    mut self,
+    index: usize,
+    at: usize,
+    other: frames::Mac,
+    now: u64,
+    random: sys::Random,
+    alloc: mem::Alloc,
+    ) {
+    let assigned = self.interfaces[index].addresses[at]
+    if assigned.state == AddressState.Failed {
+        return
+    }
+    var claimant = mem::Bytes.empty(alloc)
+    mut claimant.append(other.bytes.view())
+    mut self.notices.push(Notice.AddressConflict(nic: text::String.of(self.interfaces[index].name.as_str(), alloc), address: assigned.prefix.address, other: take claimant))
+    let defended = match assigned.defended_ms {
+        Some(last) => now < last + DEFENDED_MS
+        None => false
+    }
+    if assigned.usable() and not defended {
+        self.interfaces[index].addresses[at].defended_ms = Some(now)
+        mut self.announce(index, address: assigned.prefix.address, alloc)
+        return
+    }
+    mut self.give_up(index, at, now, random, alloc)
+} Stack.conflict
+
+/// Tells the link that the interface has `address`.
+fn Stack.announce(mut self, index: usize, address: frames::Address, alloc: mem::Alloc) {
+    if address.is_v4() {
+        mut self.arp_send(index, operation: frames::ARP_REQUEST, sender: address, target_mac: frames::Mac.unknown(), target: address, destination: frames::Mac.broadcast(), alloc)
+        return
+    }
+    mut self.advertise(index, address, destination: frames::all_nodes(), solicited: false, alloc)
+} Stack.announce
+
+/// Gives up the address at `at`, which another host has: a lease's is declined and goes, discovery starting again after a while; another stays listed as failed, its flows ending as unreachable, and one of an identifier the stack made is followed by the next identifier's.
+fn Stack.give_up(
+    mut self,
+    index: usize,
+    at: usize,
+    now: u64,
+    random: sys::Random,
+    alloc: mem::Alloc,
+    ) {
+    let assigned = self.interfaces[index].addresses[at]
+    if assigned.origin == Origin.Dhcp {
+        mut self.decline(index, now, random, alloc)
+        return
+    }
+    self.interfaces[index].addresses[at].state = AddressState.Failed
+    self.interfaces[index].addresses[at].probe_due = None
+    self.changed = true
+    mut self.lose_address(assigned.prefix.address, now, alloc)
+    if assigned.origin != Origin.Static {
+        mut self.regenerate(index, failed: assigned, now, alloc)
+    }
+} Stack.give_up

@@ -1,6 +1,6 @@
 # 0180. The network stack in one instance
 
-Status: accepted
+Status: superseded by 0185
 
 ## Context
 

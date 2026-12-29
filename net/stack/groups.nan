@@ -1,0 +1,207 @@
+//! Multicast groups: the solicited-node groups of an interface's IPv6 addresses, told to the link's routers as MLDv2 of RFC 3810 has it when they change and when a router asks, in the messages of MLDv1 while a router of that version does.
+
+/// The most milliseconds before a change is told a second time.
+const AGAIN_MS: u64 = 1_000
+
+/// How long after a query of MLDv1 the reports are of that version.
+const OLD_ROUTER_MS: u64 = 260_000
+
+/// The most groups of one report.
+const MOST_REPORTED: usize = 50
+
+/// A report due: what it tells of the group `group`, or of every group for `None`, and when.
+pub closed struct Report derives Copy, Eq, Encode {
+    pub listening: frames::Listening
+    pub group: Option[frames::Address]
+    pub due_ms: u64
+} Report
+
+/// The groups an interface joined, the reports due, until when its reports are MLDv1's, and whether its device was told the groups to receive.
+pub closed struct Groups derives Encode {
+    pub joined: mem::List[frames::Address]
+    pub reports: mem::List[Report]
+    pub old_until_ms: u64
+    pub filtered: bool
+} Groups
+
+fn Groups.fresh(alloc: mem::Alloc) -> Groups {
+    return Groups(joined: mem::List.empty(alloc), reports: mem::List.empty(alloc), old_until_ms: 0, filtered: false)
+} Groups.fresh
+
+/// Has every group told again at `now`, in place of the reports due.
+fn Groups.tell_all(mut self, now: u64) {
+    mut self.reports.truncate(0)
+    mut self.reports.push(Report(listening: frames::Listening.Joined, group: None, due_ms: now))
+} Groups.tell_all
+
+fn Groups.deadline(self) -> Option[u64] {
+    var earliest: Option[u64] = None
+    for report in self.reports {
+        earliest = sooner(earliest, right: Some(report.due_ms))
+    }
+    return earliest
+} Groups.deadline
+
+fn Groups.holds(self, group: frames::Address) -> bool {
+    return self.joined.position(fn(each: frames::Address) => each == group).is_some()
+} Groups.holds
+
+/// Joins the multicast group `group`, unless the interface did, and tells it.
+fn Stack.join(
+    mut self,
+    index: usize,
+    group: frames::Address,
+    now: u64,
+    random: sys::Random,
+    alloc: mem::Alloc,
+    ) {
+    if self.interfaces[index].groups.holds(group) {
+        return
+    }
+    mut self.interfaces[index].groups.joined.push(group)
+    mut self.tell_listening(index, listening: frames::Listening.Joined, group, now, random, alloc)
+} Stack.join
+
+/// Leaves the solicited-node group of `address`, which the interface lost, unless another of its addresses has it, and tells it.
+fn Stack.leave(
+    mut self,
+    index: usize,
+    address: frames::Address,
+    now: u64,
+    random: sys::Random,
+    alloc: mem::Alloc,
+    ) {
+    let group = frames::solicited_node(address)
+    let shared = self.interfaces[index].addresses.position(fn(assigned: Assigned) => not assigned.prefix.address.is_v4() and frames::solicited_node(assigned.prefix.address) == group).is_some()
+    if shared or not self.interfaces[index].groups.holds(group) {
+        return
+    }
+    mut self.interfaces[index].groups.joined.retain(fn(each: frames::Address) => each != group)
+    mut self.tell_listening(index, listening: frames::Listening.Left, group, now, random, alloc)
+} Stack.leave
+
+/// Tells the change `listening` of `group` now and once more within `AGAIN_MS`, in place of what was still to be told of it.
+fn Stack.tell_listening(
+    mut self,
+    index: usize,
+    listening: frames::Listening,
+    group: frames::Address,
+    now: u64,
+    random: sys::Random,
+    alloc: mem::Alloc,
+    ) {
+    self.interfaces[index].groups.filtered = false
+    mut self.interfaces[index].groups.reports.retain(fn(each: Report) => each.group != Some(group))
+    mut self.interfaces[index].groups.reports.push(Report(listening: listening, group: Some(group), due_ms: now + drawn(random) % AGAIN_MS))
+    mut self.report(index, listening, group: Some(group), now, alloc)
+} Stack.tell_listening
+
+/// Tells `listening` of `group`, or of every group of the interface for `None`, from its link-local address, `::` before it has one.
+fn Stack.report(
+    mut self,
+    index: usize,
+    listening: frames::Listening,
+    group: Option[frames::Address],
+    now: u64,
+    alloc: mem::Alloc,
+    ) {
+    let source = self.interfaces[index].link_source()
+    let old = now < self.interfaces[index].groups.old_until_ms
+    var told = mem::List[frames::Address].empty(alloc)
+    match group {
+        Some(one) => mut told.push(one)
+        None => {
+            for each in self.interfaces[index].groups.joined {
+                mut told.push(each)
+            }
+        }
+    }
+    if old {
+        for each in told {
+            let frames::MembershipMessage(destination: destination, message: message) = frames::membership_message(listening, group: each, source, alloc)
+            mut self.send_link(index, source, destination, hop_limit: 1, router_alert: true, payload: message.view(), alloc)
+        }
+        return
+    }
+    var start: usize = 0
+    while start < told.len() {
+        let end = (start + MOST_REPORTED).min(told.len())
+        var batch = mem::List[frames::Address].empty(alloc)
+        for at in start..<end {
+            mut batch.push(told[at])
+        }
+        let message = frames::membership_report(listening, groups: batch.view(), source, alloc)
+        mut self.send_link(index, source, destination: frames::report_routers(), hop_limit: 1, router_alert: true, payload: message.view(), alloc)
+        start = end
+    }
+} Stack.report
+
+/// Takes a router's multicast listener query: the group it asks of, or every group, is reported at a random time within the delay it allows, unless a report due sooner tells as much.
+fn Stack.listeners_asked(
+    mut self,
+    index: usize,
+    header: frames::IpHeader,
+    body: Untrusted[Slice[u8]],
+    now: u64,
+    random: sys::Random,
+    ) {
+    let Ok(query) = attempt frames::membership_query(body) else {
+        return
+    }
+    if not header.source.is_link_local() or header.hop_limit != 1 {
+        return
+    }
+    if query.old {
+        self.interfaces[index].groups.old_until_ms = now + OLD_ROUTER_MS
+    }
+    var group: Option[frames::Address] = None
+    if not query.group.is_unspecified() {
+        if not self.interfaces[index].groups.holds(query.group) {
+            return
+        }
+        group = Some(query.group)
+    }
+    let due = now + drawn(random) % u64.widen(query.within_ms).max(1)
+    if self.interfaces[index].groups.reports.position(fn(each: Report) => each.listening == frames::Listening.Held and (each.group.is_none() or each.group == group) and each.due_ms <= due).is_some() {
+        return
+    }
+    mut self.interfaces[index].groups.reports.retain(fn(each: Report) => each.listening != frames::Listening.Held or each.group != group)
+    mut self.interfaces[index].groups.reports.push(Report(listening: frames::Listening.Held, group: group, due_ms: due))
+} Stack.listeners_asked
+
+/// Sends the reports due.
+fn Stack.report_timers(mut self, index: usize, now: u64, alloc: mem::Alloc) {
+    var at: usize = 0
+    while at < self.interfaces[index].groups.reports.len() {
+        if self.interfaces[index].groups.reports[at].due_ms > now {
+            at += 1
+            continue
+        }
+        let due = mut self.interfaces[index].groups.reports.remove(at)
+        mut self.report(index, listening: due.listening, group: due.group, now, alloc)
+    }
+} Stack.report_timers
+
+/// The link-layer groups the device of the interface `id` is to pass beside its address and broadcast, taken once when they changed: the all-hosts group of IPv4, and all nodes and the joined groups of IPv6.
+pub fn Stack.take_filter(mut self, id: u32, alloc: mem::Alloc) -> Option[mem::List[mem::Bytes]] {
+    let Some(index) = self.interface_at(id) else {
+        return None
+    }
+    if self.interfaces[index].groups.filtered or self.interfaces[index].medium != devices::Medium.Ethernet {
+        return None
+    }
+    self.interfaces[index].groups.filtered = true
+    var wanted = mem::List[frames::Mac].empty(alloc)
+    mut wanted.push(frames::Mac.of(b"\x01\x00\x5e\x00\x00\x01"))
+    mut wanted.push(frames::multicast_mac(frames::all_nodes()))
+    for group in self.interfaces[index].groups.joined {
+        mut wanted.push(frames::multicast_mac(group))
+    }
+    var groups = mem::List[mem::Bytes].empty(alloc)
+    for mac in wanted {
+        var bytes = mem::Bytes.empty(alloc)
+        mut bytes.append(mac.bytes.view())
+        mut groups.push(take bytes)
+    }
+    return Some(take groups)
+} Stack.take_filter

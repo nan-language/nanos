@@ -1,4 +1,4 @@
-//! Reassembly of IPv4 and IPv6 fragments: up to 64 KiB per packet and 1 MiB in all, a packet still incomplete 30 s after its first fragment dropped.
+//! Reassembly of IPv4 and IPv6 fragments: up to 64 KiB per packet and 1 MiB in all, the oldest packet dropped for a newer one, one whose fragments overlap or contradict each other dropped as RFC 5722 has it, and one still incomplete 30 s after its first fragment too.
 
 const MOST_PACKET_BYTES: usize = 65_536
 
@@ -6,13 +6,16 @@ const MOST_HELD_BYTES: u32 = 1_048_576
 
 const REASSEMBLY_MS: u64 = 30_000
 
+/// The least bytes a fragment, and a packet being reassembled, counts for among those held.
+const LEAST_PIECE_BYTES: u32 = 512
+
 /// A fragment held: its offset in the packet's payload and its data.
 pub closed struct Piece derives Encode {
     pub offset: usize
     pub data: Untrusted[mem::Bytes]
 } Piece
 
-/// A packet being reassembled: what identifies it, its pieces in offset order, its payload's length once the last fragment came, and when it is dropped.
+/// A packet being reassembled: what identifies it, its pieces in offset order, its payload's length once the last fragment came, whether it was dropped, its later fragments then too, the bytes it counts for, and when it is forgotten.
 pub closed struct Reassembly derives Encode {
     pub source: frames::Address
     pub destination: frames::Address
@@ -20,12 +23,34 @@ pub closed struct Reassembly derives Encode {
     pub identification: u32
     pub pieces: mem::List[Piece]
     pub total: Option[usize]
+    pub dropped: bool
     pub held: u32
     pub expires_ms: u64
 } Reassembly
 
+/// Whether a fragment of `length` bytes at `offset`, the last unless `more` follow, agrees with those held: overlapping none and inside the packet the last one ends.
+fn Reassembly.admits(self, offset: usize, length: usize, more: bool) -> bool {
+    let end = offset + length
+    match self.total {
+        Some(total) => {
+            if end > total or (not more and end != total) {
+                return false
+            }
+        }
+        None => {
+        }
+    }
+    for piece in self.pieces {
+        let held_end = piece.offset + piece.data.byte_len()
+        if (offset < held_end and piece.offset < end) or (not more and held_end > end) {
+            return false
+        }
+    }
+    return true
+} Reassembly.admits
+
 /// Holds the fragment `fragment` of a packet of `header` carrying `data`, and gives the packet's whole payload once its pieces cover it.
-pub fn Stack.reassemble(
+fn Stack.reassemble(
     mut self,
     header: frames::IpHeader,
     fragment: frames::Fragment,
@@ -34,70 +59,99 @@ pub fn Stack.reassemble(
     alloc: mem::Alloc,
     ) -> Option[Untrusted[mem::Bytes]] {
     let length = data.byte_len()
-    if fragment.offset + length > MOST_PACKET_BYTES or (fragment.more and length % 8 != 0) or self.fragment_bytes + u32.truncate(length) > MOST_HELD_BYTES {
+    if length == 0 or fragment.offset + length > MOST_PACKET_BYTES or (fragment.more and length % 8 != 0) {
         return None
     }
-    let found = self.fragments.position(fn(each: Reassembly) => each.source == header.source and each.destination == header.destination and each.protocol == header.protocol and each.identification == fragment.identification)
-    if found.is_none() {
-        mut self.fragments.push(Reassembly(source: header.source, destination: header.destination, protocol: header.protocol, identification: fragment.identification, pieces: mem::List.empty(alloc), total: None, held: 0, expires_ms: now + REASSEMBLY_MS))
+    let at = self.fragments.position(fn(each: Reassembly) => each.identification == fragment.identification and each.source == header.source and each.destination == header.destination and each.protocol == header.protocol).value_or(self.fragments.len())
+    if at == self.fragments.len() {
+        mut self.fragments.push(Reassembly(source: header.source, destination: header.destination, protocol: header.protocol, identification: fragment.identification, pieces: mem::List.empty(alloc), total: None, dropped: false, held: 0, expires_ms: now + REASSEMBLY_MS))
+        mut self.hold_fragment(at, bytes: 0)
     }
-    let at = found.value_or(self.fragments.len() - 1)
+    let known = self.fragments[at].pieces.position(fn(each: Piece) => each.offset == fragment.offset and each.data.byte_len() == length).is_some()
+    if self.fragments[at].dropped or known {
+        return None
+    }
+    if not self.fragments[at].admits(fragment.offset, length, more: fragment.more) {
+        mut self.fragments[at].pieces.truncate(0)
+        self.fragments[at].dropped = true
+        return None
+    }
     if not fragment.more {
         self.fragments[at].total = Some(fragment.offset + length)
     }
-    var place: usize = 0
-    while place < self.fragments[at].pieces.len() and self.fragments[at].pieces[place].offset < fragment.offset {
-        place += 1
-    }
-    if place < self.fragments[at].pieces.len() and self.fragments[at].pieces[place].offset == fragment.offset {
-        return None
-    }
+    let place = self.fragments[at].pieces.position(fn(each: Piece) => each.offset > fragment.offset).value_or(self.fragments[at].pieces.len())
     mut self.fragments.at_mut(at).pieces.insert(place, value: Piece(offset: fragment.offset, data: data.copy_prefix(length, alloc)))
-    self.fragments[at].held += u32.truncate(length)
-    self.fragment_bytes += u32.truncate(length)
-    return mut self.complete(at, alloc)
+    mut self.hold_fragment(at, bytes: length)
+    let whole = mut self.complete(at, alloc)
+    while self.fragment_bytes > MOST_HELD_BYTES {
+        mut self.forget_fragments(0)
+    }
+    return whole
 } Stack.reassemble
+
+/// Counts `bytes` more, at least `LEAST_PIECE_BYTES`, for the packet at `at`.
+fn Stack.hold_fragment(mut self, at: usize, bytes: usize) {
+    let counted = u32.truncate(bytes).max(LEAST_PIECE_BYTES)
+    self.fragments[at].held += counted
+    self.fragment_bytes += counted
+} Stack.hold_fragment
+
+/// Forgets the packet at `at`.
+fn Stack.forget_fragments(mut self, at: usize) {
+    let forgotten = mut self.fragments.remove(at)
+    self.fragment_bytes -= forgotten.held
+} Stack.forget_fragments
 
 /// The payload of the packet at `at` once its pieces reach its end without a gap, the packet then dropped from reassembly.
 fn Stack.complete(mut self, at: usize, alloc: mem::Alloc) -> Option[Untrusted[mem::Bytes]] {
-    let Some(total) = self.fragments[at].total else {
-        return None
-    }
     var covered: usize = 0
     for piece in self.fragments[at].pieces {
-        if piece.offset > covered {
+        if piece.offset != covered {
             return None
         }
-        covered = covered.max(piece.offset + piece.data.byte_len())
+        covered += piece.data.byte_len()
     }
-    if covered < total {
+    if self.fragments[at].total != Some(covered) {
         return None
     }
     let packet = mut self.fragments.remove(at)
     self.fragment_bytes -= packet.held
     var whole = Untrusted.of(mem::Bytes.empty(alloc))
     for piece in packet.pieces {
-        let start = whole.byte_len()
-        if piece.offset + piece.data.byte_len() <= start {
-            continue
-        }
-        let Some(parts) = piece.data.view().split_at(start - piece.offset) else {
-            continue
-        }
-        mut whole.append(parts.tail)
+        mut whole.append(piece.data.view())
     }
     return Some(take whole)
 } Stack.complete
 
-/// Drops the packets whose reassembly time ended.
-pub fn Stack.reassembly_timers(mut self, now: u64) {
+/// Forgets the packets whose reassembly time ended.
+fn Stack.reassembly_timers(mut self, now: u64) {
     var at: usize = 0
     while at < self.fragments.len() {
         if self.fragments[at].expires_ms > now {
             at += 1
-            continue
+        } else {
+            mut self.forget_fragments(at)
         }
-        let dropped = mut self.fragments.remove(at)
-        self.fragment_bytes -= dropped.held
     }
 } Stack.reassembly_timers
+
+test fragments_that_overlap_drop_their_packet for Stack.reassemble {
+    let alloc = testing::world().alloc
+    var stack = Stack.fresh(secret: Array[u8, 16].filled(1), settings: Settings.default_of(alloc), alloc)
+    let header = frames::IpHeader(source: frames::v4(a: 10, b: 0, c: 0, d: 2), destination: frames::v4(a: 10, b: 0, c: 0, d: 1), protocol: frames::UDP_PROTOCOL, hop_limit: 64, payload_at: 20, end: 28, fragment: None)
+    let first_half = frames::Fragment(identification: 7, offset: 0, more: true)
+    let last_half = frames::Fragment(identification: 7, offset: 8, more: false)
+    let early = mut stack.reassemble(header, fragment: last_half, data: Untrusted.of(b"rest"), now: 0, alloc)
+    let twice = mut stack.reassemble(header, fragment: last_half, data: Untrusted.of(b"rest"), now: 0, alloc)
+    let whole = mut stack.reassemble(header, fragment: first_half, data: Untrusted.of(b"together"), now: 0, alloc)
+    let same = testing::same(whole, expected: Some(sent_by_peer(b"togetherrest", alloc)))
+    expect early.is_none() and twice.is_none() and same and stack.fragment_bytes == 0
+    discard mut stack.reassemble(header, fragment: last_half, data: Untrusted.of(b"rest"), now: 0, alloc)
+    discard mut stack.reassemble(header, fragment: frames::Fragment(identification: 7, offset: 0, more: true), data: Untrusted.of(b"overlapping data"), now: 0, alloc)
+    let dropped = mut stack.reassemble(header, fragment: first_half, data: Untrusted.of(b"together"), now: 0, alloc)
+    expect dropped.is_none() and stack.fragments.len() == 1
+    for number in 0..<3_000u32 {
+        discard mut stack.reassemble(header, fragment: frames::Fragment(identification: 100 + number, offset: 8, more: false), data: Untrusted.of(b"x"), now: 0, alloc)
+    }
+    expect stack.fragment_bytes <= MOST_HELD_BYTES and stack.fragments[stack.fragments.len() - 1].identification == 3_099
+} fragments_that_overlap_drop_their_packet

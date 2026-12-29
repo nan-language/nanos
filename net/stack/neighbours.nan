@@ -1,0 +1,209 @@
+//! Neighbours: the link-layer addresses of an interface's neighbours, found by ARP for IPv4 and neighbour solicitations for IPv6, and kept or probed again by the reachability states of RFC 4861 §7.3.
+
+/// How long a neighbour that answered counts as reachable, how long one used past that goes without a probe, the probes left unanswered before it is unreachable, and the gap between them.
+const REACHABLE_MS: u64 = 30_000
+
+const UNPROBED_MS: u64 = 5_000
+
+const PROBE_TRIES: u32 = 3
+
+const PROBE_WAIT_MS: u64 = 1_000
+
+/// The packets a neighbour being resolved holds, and the most neighbours an interface knows.
+const HELD_PACKETS: usize = 4
+
+const MOST_NEIGHBOURS: usize = 512
+
+/// A neighbour's reachability: being resolved after `tries` solicitations, reachable until a time, not confirmed since, or used unconfirmed after `tries` probes.
+pub closed enum Reach derives Copy, Eq, Encode {
+    Resolving(tries: u32)
+    Reachable(until_ms: u64)
+    Stale
+    Probing(tries: u32)
+} Reach
+
+/// A packet waiting for its neighbour's resolution, and the lane it leaves by.
+pub closed struct Held derives Encode {
+    pub lane: Lane
+    pub packet: mem::Bytes
+} Held
+
+/// A neighbour: its address, its link-layer address once known, its reachability, when it is next solicited, and the packets waiting for its resolution.
+pub closed struct Neighbour derives Encode {
+    pub address: frames::Address
+    pub mac: Option[frames::Mac]
+    pub reach: Reach
+    pub due_ms: Option[u64]
+    pub held: mem::List[Held]
+} Neighbour
+
+/// Notes that traffic goes to the neighbour: one no longer known reachable is probed unless it answers within `UNPROBED_MS`.
+fn Neighbour.used(mut self, now: u64) {
+    let unconfirmed = match self.reach {
+        Reach.Reachable(until_ms: until) => until <= now
+        Reach.Stale => true
+        else => false
+    }
+    if unconfirmed {
+        self.reach = Reach.Probing(tries: 0)
+        self.due_ms = Some(now + UNPROBED_MS)
+    }
+} Neighbour.used
+
+/// Doubts the neighbour's link-layer address, which an advertisement contradicts without replacing it.
+fn Neighbour.doubt(mut self) {
+    match self.reach {
+        Reach.Reachable(until_ms: _) => {
+            self.reach = Reach.Stale
+        }
+        else => {
+        }
+    }
+} Neighbour.doubt
+
+/// The place of the neighbour `address` among those the interface knows.
+fn Interface.neighbour_at(self, address: frames::Address) -> Option[usize] {
+    return self.neighbours.position(fn(each: Neighbour) => each.address == address)
+} Interface.neighbour_at
+
+/// The link-layer address of the neighbour `address`, once known.
+fn Interface.neighbour_mac(self, address: frames::Address) -> Option[frames::Mac] {
+    let Some(at) = self.neighbour_at(address) else {
+        return None
+    }
+    return self.neighbours[at].mac
+} Interface.neighbour_mac
+
+/// Adds `neighbour`, in place of the oldest waiting for nothing when the interface knows its most.
+fn Interface.add_neighbour(mut self, take neighbour: Neighbour) {
+    if self.neighbours.len() >= MOST_NEIGHBOURS {
+        let idle = self.neighbours.position(fn(each: Neighbour) => each.due_ms.is_none())
+        discard mut self.neighbours.remove(idle.value_or(0))
+    }
+    mut self.neighbours.push(take neighbour)
+} Interface.add_neighbour
+
+/// Records that `address` is at `mac`: reachable when it `answered` this interface, else kept as it was or unconfirmed at a new link-layer address, and sends the packets it held; one not known is added when `create`.
+fn Stack.learn_neighbour(
+    mut self,
+    index: usize,
+    address: frames::Address,
+    mac: frames::Mac,
+    answered: bool,
+    create: bool,
+    now: u64,
+    alloc: mem::Alloc,
+    ) {
+    let Some(at) = self.interfaces[index].neighbour_at(address) else {
+        if create {
+            mut self.interfaces.at_mut(index).add_neighbour(Neighbour(address: address, mac: Some(mac), reach: Reach.Stale, due_ms: None, held: mem::List.empty(alloc)))
+        }
+        return
+    }
+    if answered {
+        self.interfaces[index].neighbours[at].reach = Reach.Reachable(until_ms: now + REACHABLE_MS)
+        self.interfaces[index].neighbours[at].due_ms = None
+    } else if self.interfaces[index].neighbours[at].mac != Some(mac) {
+        self.interfaces[index].neighbours[at].reach = Reach.Stale
+        self.interfaces[index].neighbours[at].due_ms = None
+    }
+    self.interfaces[index].neighbours[at].mac = Some(mac)
+    while self.interfaces[index].neighbours[at].held.len() > 0 {
+        let Held(lane: lane, packet: packet) = mut self.interfaces[index].neighbours[at].held.remove(0)
+        mut self.interfaces[index].neighbours.at_mut(at).used(now)
+        mut self.send_frame(index, destination: mac, ethertype: ethertype_of(address), payload: packet.view(), lane, alloc)
+    }
+} Stack.learn_neighbour
+
+/// The Ethernet type of packets to `address`.
+fn ethertype_of(address: frames::Address) -> u16 {
+    return match address.is_v4() {
+        true => frames::IPV4_TYPE
+        false => frames::IPV6_TYPE
+    }
+} ethertype_of
+
+/// Sends the IP packet `packet` to the neighbour `next_hop` on the interface at `index` by `lane`: at once to a group or a known link-layer address, else held while it is resolved, the first packet starting the resolution.
+fn Stack.send_to_neighbour(
+    mut self,
+    index: usize,
+    next_hop: frames::Address,
+    lane: Lane,
+    take packet: mem::Bytes,
+    now: u64,
+    alloc: mem::Alloc,
+    ) {
+    let ethertype = ethertype_of(next_hop)
+    if next_hop.is_multicast() {
+        mut self.send_frame(index, destination: frames::multicast_mac(next_hop), ethertype, payload: packet.view(), lane, alloc)
+        return
+    }
+    let Some(at) = self.interfaces[index].neighbour_at(next_hop) else {
+        var held = mem::List[Held].empty(alloc)
+        mut held.push(Held(lane: lane, packet: take packet))
+        mut self.interfaces.at_mut(index).add_neighbour(Neighbour(address: next_hop, mac: None, reach: Reach.Resolving(tries: 1), due_ms: Some(now + PROBE_WAIT_MS), held: take held))
+        mut self.solicit(index, target: next_hop, known: None, alloc)
+        return
+    }
+    let Some(mac) = self.interfaces[index].neighbours[at].mac else {
+        if self.interfaces[index].neighbours[at].held.len() < HELD_PACKETS {
+            mut self.interfaces[index].neighbours.at_mut(at).held.push(Held(lane: lane, packet: take packet))
+        }
+        return
+    }
+    mut self.interfaces[index].neighbours.at_mut(at).used(now)
+    mut self.send_frame(index, destination: mac, ethertype, payload: packet.view(), lane, alloc)
+} Stack.send_to_neighbour
+
+/// Asks for the link-layer address of `target`, of the neighbour itself when it was `known`, else of the whole link.
+fn Stack.solicit(
+    mut self,
+    index: usize,
+    target: frames::Address,
+    known: Option[frames::Mac],
+    alloc: mem::Alloc,
+    ) {
+    let Some(source) = self.interfaces[index].source_for(target) else {
+        return
+    }
+    if target.is_v4() {
+        mut self.arp_send(index, operation: frames::ARP_REQUEST, sender: source, target_mac: frames::Mac.unknown(), target, destination: known.value_or(frames::Mac.broadcast()), alloc)
+        return
+    }
+    let destination = match known.is_some() {
+        true => target
+        false => frames::solicited_node(target)
+    }
+    let body = frames::solicitation_body(target, mac: Some(self.interfaces[index].mac), alloc)
+    let message = frames::icmp_message(kind: frames::NEIGHBOUR_SOLICITATION, code: 0, rest: 0, body: body.view(), source, destination, alloc)
+    mut self.send_link(index, source, destination, hop_limit: frames::NEIGHBOUR_HOP_LIMIT, router_alert: false, payload: message.view(), alloc)
+} Stack.solicit
+
+/// Runs the neighbours' timers: one being resolved or probed is solicited again, up to `PROBE_TRIES`, then dropped with its packets, the flows waiting on it ending as unreachable.
+fn Stack.neighbour_timers(mut self, index: usize, now: u64, alloc: mem::Alloc) {
+    var at: usize = 0
+    while at < self.interfaces[index].neighbours.len() {
+        if not reached(self.interfaces[index].neighbours[at].due_ms, now) {
+            at += 1
+            continue
+        }
+        let address = self.interfaces[index].neighbours[at].address
+        let known = self.interfaces[index].neighbours[at].mac
+        let tries = match self.interfaces[index].neighbours[at].reach {
+            Reach.Resolving(tries: made) or Reach.Probing(tries: made) => made
+            else => 0
+        }
+        if tries == PROBE_TRIES {
+            discard mut self.interfaces[index].neighbours.remove(at)
+            mut self.unreachable_through(address)
+            continue
+        }
+        self.interfaces[index].neighbours[at].reach = match known.is_some() {
+            true => Reach.Probing(tries: tries + 1)
+            false => Reach.Resolving(tries: tries + 1)
+        }
+        self.interfaces[index].neighbours[at].due_ms = Some(now + PROBE_WAIT_MS)
+        mut self.solicit(index, target: address, known, alloc)
+        at += 1
+    }
+} Stack.neighbour_timers
