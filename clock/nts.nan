@@ -1,0 +1,457 @@
+//! Network Time Security (RFC 8915) as its client: the key establishment's request and answer, and the NTPv4 requests and answers that the cookies and keys it gave protect.
+
+/// The protocol of the key establishment, asked for by ALPN.
+const KEYING_PROTOCOL: Str = "ntske/1"
+
+/// What a client asks of a key establishment: NTPv4 with AEAD_AES_SIV_CMAC_256.
+const KEYING_REQUEST: Slice[u8] = b"\x80\x01\x00\x02\x00\x00\x80\x04\x00\x02\x00\x0F\x80\x00\x00\x00"
+
+/// The label and the contexts the keys of each direction are exported under: NTPv4 and AEAD_AES_SIV_CMAC_256, then the direction.
+const KEYS_LABEL: Str = "EXPORTER-network-time-security"
+
+const ASKING_CONTEXT: Slice[u8] = b"\x00\x00\x00\x0F\x00"
+
+const ANSWERING_CONTEXT: Slice[u8] = b"\x00\x00\x00\x0F\x01"
+
+/// The records of a key establishment, bit 15 of their type set on those a peer must understand.
+const CRITICAL_RECORD: u16 = 0x8000
+
+const END_RECORD: u16 = 0
+
+const PROTOCOL_RECORD: u16 = 1
+
+const ERROR_RECORD: u16 = 2
+
+const WARNING_RECORD: u16 = 3
+
+const CIPHER_RECORD: u16 = 4
+
+const COOKIE_RECORD: u16 = 5
+
+const SERVER_RECORD: u16 = 6
+
+const PORT_RECORD: u16 = 7
+
+/// The extension fields of NTS.
+const UNIQUE_FIELD: u16 = 0x0104
+
+const COOKIE_FIELD: u16 = 0x0204
+
+const PLACEHOLDER_FIELD: u16 = 0x0304
+
+const PROOF_FIELD: u16 = 0x0404
+
+/// The cookies a client keeps.
+const KEPT_COOKIES: usize = 8
+
+/// The bytes of an NTP header, the most a request has, so that no network fragments it, and those its proof takes.
+const HEADER_BYTES: usize = 48
+
+const REQUEST_BYTES: usize = 1_200
+
+const PROOF_BYTES: usize = 40
+
+/// The UDP port of NTP.
+const NTP_PORT: u16 = 123
+
+/// The seconds from 1900-01-01, where era 0 of NTP starts, to 1970-01-01, and those of an era.
+const NTP_TO_UNIX_S: i64 = 2_208_988_800
+
+const ERA_S: i64 = 0x1_0000_0000
+
+/// The codes a server without time to give answers with: `NTSN` for a cookie it does not know, `RATE` to be asked less, `DENY` and `RSTR` to be asked no more.
+const KISS_UNKNOWN: u32 = 0x4E54_534E
+
+const KISS_RATE: u32 = 0x5241_5445
+
+const KISS_DENIED: u32 = 0x4445_4E59
+
+const KISS_RESTRICTED: u32 = 0x5253_5452
+
+/// A server whose time may be this far from its reference's is not synchronized.
+const WORST_DISPERSION_NS: u64 = 16_000_000_000
+
+/// Why a source gives no reading beyond the failures of its connections: an answer that breaks the protocol, a server that refuses the client's request or offers neither NTPv4 nor its cipher, one that gives no answer in time, one whose own clock is not synchronized, and one that asks to be left alone.
+pub closed enum NtsFailure derives Copy, Eq, Render, Encode {
+    Malformed
+    Refused
+    Unsupported
+    Timeout
+    Unsynchronized
+    Stopped
+} NtsFailure
+
+fn NtsFailure.code(self) -> text::Fixed[32] {
+    let code = match self {
+        NtsFailure.Malformed => "nts.malformed"
+        NtsFailure.Refused => "nts.refused"
+        NtsFailure.Unsupported => "nts.unsupported"
+        NtsFailure.Timeout => "nts.timeout"
+        NtsFailure.Unsynchronized => "nts.unsynchronized"
+        NtsFailure.Stopped => "nts.stopped"
+    }
+    return text::Fixed[32].of(code)
+} NtsFailure.code
+
+/// What the server of a key establishment answered: the cookies, and the NTP server and port to use when it names others.
+struct Negotiated {
+    cookies: mem::List[mem::Bytes]
+    server: Option[text::String]
+    port: u16
+} Negotiated
+
+/// What protects the requests to one NTP server and its answers: the key of each direction and the cookies left, the oldest first.
+struct Association {
+    asking: crypto::Key
+    answering: crypto::Key
+    cookies: mem::List[mem::Bytes]
+} Association
+
+/// What an answer must repeat of its request: its identifier and its transmit timestamp, both random.
+struct Asked derives Copy {
+    unique: Array[u8, 32]
+    transmit: Array[u8, 8]
+} Asked
+
+/// An extension field: its type, and where its body starts and ends in its packet.
+struct Field derives Copy {
+    kind: u16
+    start: usize
+    end: usize
+} Field
+
+/// What a datagram is to a request: no answer to it, a refusal of its cookie, a wish of the server to be asked less or no more, a server without synchronized time, or its time.
+enum Heard derives Copy, Eq {
+    Nothing
+    Unknown
+    Slower
+    Stop
+    Unsynchronized
+    Time(ServerTime)
+} Heard
+
+/// The UTC a server received a request at and answered it at, and how far they may be from its reference's.
+struct ServerTime derives Copy, Eq {
+    received_ns: i64
+    answered_ns: i64
+    dispersion_ns: u64
+} ServerTime
+
+/// The answer `answer` of a key establishment once its end has come, `None` before.
+validator fn Negotiated.read(answer: Untrusted[Slice[u8]], alloc: mem::Alloc) -> Option[Negotiated] fails NtsFailure {
+    let bytes = answer.inspect()
+    var negotiated = Negotiated(cookies: mem::List.empty(alloc), server: None, port: NTP_PORT)
+    var protocols: u32 = 0
+    var ciphers: u32 = 0
+    var at: usize = 0
+    while at + 4 <= bytes.len() {
+        let kind = bytes.u16_be(at)
+        let end = at + 4 + usize.widen(bytes.u16_be(at + 2))
+        if end > bytes.len() {
+            return None
+        }
+        let body = cut(bytes, start: at + 4, end, alloc)
+        at = end
+        match kind & 0x7FFF {
+            END_RECORD => {
+                if protocols != 1 or ciphers != 1 or negotiated.cookies.len() == 0 {
+                    fail NtsFailure.Malformed
+                }
+                return Some(take negotiated)
+            }
+            PROTOCOL_RECORD => {
+                protocols += 1
+                if body.view() != b"\x00\x00" {
+                    fail NtsFailure.Unsupported
+                }
+            }
+            CIPHER_RECORD => {
+                ciphers += 1
+                if body.view() != b"\x00\x0F" {
+                    fail NtsFailure.Unsupported
+                }
+            }
+            ERROR_RECORD or WARNING_RECORD => fail NtsFailure.Refused
+            else => try mut negotiated.take_record(kind, take body, alloc)
+        }
+    }
+    return None
+} Negotiated.read
+
+/// Takes a record that is no part of the negotiation itself: a cookie, the server or the port to use, or one unknown, which only a critical one makes a failure.
+fn Negotiated.take_record(mut self, kind: u16, take body: mem::Bytes, alloc: mem::Alloc) fails NtsFailure {
+    match kind & 0x7FFF {
+        COOKIE_RECORD => keep_cookie(mut self.cookies, cookie: take body)
+        SERVER_RECORD => {
+            let Ok(name) = attempt text::String.try_from_utf8(body.view(), alloc) else {
+                fail NtsFailure.Malformed
+            }
+            self.server = Some(take name)
+        }
+        PORT_RECORD => {
+            if body.len() != 2 {
+                fail NtsFailure.Malformed
+            }
+            self.port = body.view().u16_be(0)
+        }
+        else => {
+            if (kind & CRITICAL_RECORD) != 0 {
+                fail NtsFailure.Unsupported
+            }
+        }
+    }
+} Negotiated.take_record
+
+/// Keeps `cookie` unless enough are kept or it fills no whole extension field.
+fn keep_cookie(mut cookies: mem::List[mem::Bytes], take cookie: mem::Bytes) {
+    if cookies.len() < KEPT_COOKIES and cookie.len() >= 12 and cookie.len() % 4 == 0 {
+        mut cookies.push(take cookie)
+    }
+} keep_cookie
+
+/// The request `asked`, sealed with the random `nonce`: it spends the oldest cookie and asks for as many as the association lacks and the packet holds; `None` when no cookie is left.
+fn Association.request(mut self, asked: Asked, nonce: Array[u8, 16], alloc: mem::Alloc) -> Option[mem::Bytes] {
+    if self.cookies.len() == 0 {
+        return None
+    }
+    let cookie = mut self.cookies.remove(0)
+    var packet = mem::Bytes.empty(alloc)
+    // Version 4, mode 3, client.
+    mut packet.push(0x23)
+    for _ in 1..<40usize {
+        mut packet.push(0)
+    }
+    mut packet.append(asked.transmit.view())
+    push_field(mut packet, kind: UNIQUE_FIELD, body: asked.unique.view())
+    push_field(mut packet, kind: COOKIE_FIELD, body: cookie.view())
+    let blank = mem::Bytes.zeroed(cookie.len(), alloc)
+    for _ in (self.cookies.len() + 1)..<KEPT_COOKIES {
+        if packet.len() + 4 + blank.len() + PROOF_BYTES > REQUEST_BYTES {
+            break
+        }
+        push_field(mut packet, kind: PLACEHOLDER_FIELD, body: blank.view())
+    }
+    let sealed = crypto::siv_seal(self.asking, nonce: nonce.view(), aad: packet.view(), plain: b"", alloc)
+    var proof = mem::Bytes.empty(alloc)
+    mut proof.append(b"\x00\x10\x00\x10")
+    mut proof.append(nonce.view())
+    mut proof.append(sealed.view())
+    push_field(mut packet, kind: PROOF_FIELD, body: proof.view())
+    return Some(take packet)
+} Association.request
+
+/// What the datagram `datagram` is to the request `asked`, whose new cookies the association keeps; only an answer that the server's key proves tells anything but that the server does not know the cookie.
+validator fn Association.hear(mut self, datagram: Untrusted[Slice[u8]], asked: Asked, alloc: mem::Alloc) -> Heard {
+    let packet = datagram.inspect()
+    if packet.len() < HEADER_BYTES or (packet[0] & 0x3F) != 0x24 {
+        return Heard.Nothing
+    }
+    for at in 0..<8usize {
+        if packet[24 + at] != asked.transmit[at] {
+            return Heard.Nothing
+        }
+    }
+    var repeated = false
+    var at = HEADER_BYTES
+    loop {
+        let Some(field) = Field.at(packet, at) else {
+            break
+        }
+        if field.kind == UNIQUE_FIELD {
+            repeated = cut(packet, start: field.start, end: field.end, alloc).view() == asked.unique.view()
+        }
+        if field.kind == PROOF_FIELD {
+            if not repeated or not mut self.proves(packet, field, alloc) {
+                return Heard.Nothing
+            }
+            return heard_from(packet)
+        }
+        at = field.end
+    }
+    if repeated and packet[1] == 0 and packet.u32_be(12) == KISS_UNKNOWN {
+        return Heard.Unknown
+    }
+    return Heard.Nothing
+} Association.hear
+
+/// Whether the proof `field` of `packet` is the server's over all that precedes it, whose encrypted cookies the association then keeps.
+fn Association.proves(mut self, packet: Slice[u8], field: Field, alloc: mem::Alloc) -> bool {
+    if field.end - field.start < 4 {
+        return false
+    }
+    let nonce_end = field.start + 4 + usize.widen(packet.u16_be(field.start))
+    let start = padded_end(nonce_end)
+    let end = start + usize.widen(packet.u16_be(field.start + 2))
+    if end > field.end {
+        return false
+    }
+    let nonce = cut(packet, start: field.start + 4, end: nonce_end, alloc)
+    let sealed = cut(packet, start, end, alloc)
+    let covered = cut(packet, start: 0, end: field.start - 4, alloc)
+    let Some(plain) = crypto::siv_open(self.answering, nonce: nonce.view(), aad: covered.view(), sealed: sealed.view(), alloc) else {
+        return false
+    }
+    var at: usize = 0
+    loop {
+        let Some(inner) = Field.at(plain.view(), at) else {
+            return true
+        }
+        if inner.kind == COOKIE_FIELD {
+            keep_cookie(mut self.cookies, cookie: cut(plain.view(), start: inner.start, end: inner.end, alloc))
+        }
+        at = inner.end
+    }
+} Association.proves
+
+/// What the header of a proven answer tells.
+fn heard_from(packet: Slice[u8]) -> Heard {
+    let stratum = packet[1]
+    if stratum == 0 {
+        let code = packet.u32_be(12)
+        if code == KISS_RATE {
+            return Heard.Slower
+        }
+        if code == KISS_DENIED or code == KISS_RESTRICTED {
+            return Heard.Stop
+        }
+        return Heard.Unsynchronized
+    }
+    let dispersion_ns = (u64.widen(packet.u32_be(8)) * 1_000_000_000) >> 16
+    if stratum > 15 or (packet[0] >> 6) == 3 or dispersion_ns >= WORST_DISPERSION_NS {
+        return Heard.Unsynchronized
+    }
+    let received_ns = utc_of(packet.u64_be(32))
+    let answered_ns = utc_of(packet.u64_be(40))
+    if answered_ns < received_ns {
+        return Heard.Nothing
+    }
+    return Heard.Time(ServerTime(received_ns: received_ns, answered_ns: answered_ns, dispersion_ns: dispersion_ns))
+} heard_from
+
+/// The UTC of an NTP timestamp, taken in the era between 1968 and 2104 (RFC 4330 §3).
+fn utc_of(stamp: u64) -> i64 {
+    var seconds = i64.fit(stamp >> 32) - NTP_TO_UNIX_S
+    if (stamp >> 63) == 0 {
+        seconds += ERA_S
+    }
+    return seconds * 1_000_000_000 + i64.fit(((stamp & 0xFFFF_FFFF) * 1_000_000_000) >> 32)
+} utc_of
+
+/// The reading a server's time gives of a request sent at the monotonic time `sent_ns` and answered at `heard_ns`: its uncertainty is the time both ways took and the server's own; `None` when the server's times do not fit between.
+fn ServerTime.reading(self, sent_ns: u64, heard_ns: u64) -> Option[Reading] {
+    let held_ns = u64.saturate(self.answered_ns - self.received_ns)
+    let Some(both_ways_ns) = heard_ns.saturating_sub(sent_ns).checked_sub(held_ns) else {
+        return None
+    }
+    let ahead = self.received_ns.saturating_sub(i64.saturate(sent_ns)).div_floor(2)
+    let behind = self.answered_ns.saturating_sub(i64.saturate(heard_ns)).div_floor(2)
+    return Some(Reading(offset_ns: ahead.saturating_add(behind), uncertainty_ns: both_ways_ns.saturating_add(self.dispersion_ns), read_ns: heard_ns))
+} ServerTime.reading
+
+/// The extension field at `at` of `packet`, `None` when none is whole there.
+fn Field.at(packet: Slice[u8], at: usize) -> Option[Field] {
+    if at + 4 > packet.len() {
+        return None
+    }
+    let length = usize.widen(packet.u16_be(at + 2))
+    if length < 4 or length % 4 != 0 or at + length > packet.len() {
+        return None
+    }
+    return Some(Field(kind: packet.u16_be(at), start: at + 4, end: at + length))
+} Field.at
+
+/// Adds the extension field `body`, whose length is a multiple of 4, to `packet`.
+fn push_field(mut packet: mem::Bytes, kind: u16, body: Slice[u8]) {
+    push_number(mut packet, value: kind)
+    push_number(mut packet, value: u16.saturate(body.len() + 4))
+    mut packet.append(body)
+} push_field
+
+fn push_number(mut packet: mem::Bytes, value: u16) {
+    mut packet.push(u8.truncate(value >> 8))
+    mut packet.push(u8.truncate(value))
+} push_number
+
+/// The first multiple of 4 at or after `end`.
+fn padded_end(end: usize) -> usize = end.saturating_add(3) / 4 * 4
+
+/// The bytes of `bytes` from `start` to before `end`, those it has.
+fn cut(bytes: Slice[u8], start: usize, end: usize, alloc: mem::Alloc) -> mem::Bytes {
+    var part = mem::Bytes.empty(alloc)
+    var at = start
+    while at < end and at < bytes.len() {
+        mut part.push(bytes[at])
+        at += 1
+    }
+    return part
+} cut
+
+/// A request's identifiers, and the association of a key establishment holding `cookies`, as the reference that made the packets below had them.
+const RECORDED_ASKED: Asked = Asked(unique: Array[u8, 32].filled(0x33), transmit: Array[u8, 8].filled(0x44))
+
+const RECORDED_ANSWER: Slice[u8] = b"\x24\x02\x06\xEC\x00\x00\x00\x00\x00\x00\x04\x00\x0A\x00\x00\x01\xEE\x96\xEE\x36\x00\x00\x00\x00\x44\x44\x44\x44\x44\x44\x44\x44\xEE\x96\xEE\x40\x40\x00\x00\x00\xEE\x96\xEE\x40\x80\x00\x00\x00\x01\x04\x00\x24\x33\x33\x33\x33\x33\x33\x33\x33\x33\x33\x33\x33\x33\x33\x33\x33\x33\x33\x33\x33\x33\x33\x33\x33\x33\x33\x33\x33\x33\x33\x33\x33\x04\x04\x00\x48\x00\x10\x00\x30\x66\x66\x66\x66\x66\x66\x66\x66\x66\x66\x66\x66\x66\x66\x66\x66\x06\xBC\x29\x63\x84\xCE\x79\x8D\xC6\x37\x1A\x0E\x3D\x4A\x53\x92\x9C\xA0\x6C\x26\x58\x60\x9D\xF5\x03\x46\x48\x23\xBF\x2B\xA1\xAE\x10\xDA\x5F\x36\xA4\x1E\xCA\xEA\xCC\x84\x13\x30\x76\x1D\x04\x1F"
+
+/// The answer of a server that does not know the cookie it was sent.
+const RECORDED_REFUSAL: Slice[u8] = b"\x24\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x4E\x54\x53\x4E\x00\x00\x00\x00\x00\x00\x00\x00\x44\x44\x44\x44\x44\x44\x44\x44\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x04\x00\x24\x33\x33\x33\x33\x33\x33\x33\x33\x33\x33\x33\x33\x33\x33\x33\x33\x33\x33\x33\x33\x33\x33\x33\x33\x33\x33\x33\x33\x33\x33\x33\x33"
+
+/// The answer of a key establishment naming another server and port, with two cookies and a record unknown to the client.
+const RECORDED_KEYING: Slice[u8] = b"\x80\x01\x00\x02\x00\x00\x00\x04\x00\x02\x00\x0F\x00\x06\x00\x10\x74\x69\x6D\x65\x2E\x65\x78\x61\x6D\x70\x6C\x65\x2E\x6F\x72\x67\x00\x07\x00\x02\x04\xCE\x00\x05\x00\x0C\xA1\xA1\xA1\xA1\xA1\xA1\xA1\xA1\xA1\xA1\xA1\xA1\x00\x05\x00\x0C\xA2\xA2\xA2\xA2\xA2\xA2\xA2\xA2\xA2\xA2\xA2\xA2\x00\x09\x00\x01\x78\x80\x00\x00\x00"
+
+fn recorded_association(alloc: mem::Alloc) -> Association {
+    var cookies = mem::List[mem::Bytes].empty(alloc)
+    for byte in 0xA1..=0xA2u8 {
+        mut cookies.push(cut(Array[u8, 12].filled(byte).view(), start: 0, end: 12, alloc))
+    }
+    return Association(asking: crypto::Key.of(Array[u8, 32].filled(0x11)), answering: crypto::Key.of(Array[u8, 32].filled(0x22)), cookies: take cookies)
+} recorded_association
+
+test establishments_end_with_cookies_or_a_refusal for Negotiated.read {
+    let alloc = testing::world().alloc
+    let whole = attempt Negotiated.read(Untrusted.of(RECORDED_KEYING), alloc)
+    let part = attempt Negotiated.read(Untrusted.of(cut(RECORDED_KEYING, start: 0, end: RECORDED_KEYING.len() - 1, alloc).view()), alloc)
+    let refused = attempt Negotiated.read(Untrusted.of(b"\x80\x02\x00\x02\x00\x00"), alloc)
+    let unknown = attempt Negotiated.read(Untrusted.of(b"\x80\x09\x00\x00"), alloc)
+    let empty = attempt Negotiated.read(Untrusted.of(b"\x80\x01\x00\x02\x00\x00\x00\x04\x00\x02\x00\x0F\x80\x00\x00\x00"), alloc)
+    let Ok(Some(negotiated)) = whole else {
+        expect false
+        return
+    }
+    expect negotiated.cookies.len() == 2 and negotiated.port == 1_230
+    expect part.is_ok() and refused.is_err() and unknown.is_err() and empty.is_err()
+} establishments_end_with_cookies_or_a_refusal
+
+test requests_spend_a_cookie_and_ask_for_those_missing for Association.request {
+    let alloc = testing::world().alloc
+    var association = recorded_association(alloc)
+    let Some(request) = mut association.request(RECORDED_ASKED, nonce: Array[u8, 16].filled(0x55), alloc) else {
+        expect false
+        return
+    }
+    let proof = cut(request.view(), start: request.len() - 16, end: request.len(), alloc)
+    expect request.len() == 236 and association.cookies.len() == 1
+    expect proof.view() == b"\x70\xA0\xB8\x02\x78\x18\x3F\xFB\xE3\x13\x74\xD2\x77\x39\x81\x66"
+} requests_spend_a_cookie_and_ask_for_those_missing
+
+test only_proven_answers_give_time_and_cookies for Association.hear {
+    let alloc = testing::world().alloc
+    var association = recorded_association(alloc)
+    let noon_ns: i64 = 1_793_880_000_000_000_000
+    let time = ServerTime(received_ns: noon_ns + 250_000_000, answered_ns: noon_ns + 500_000_000, dispersion_ns: 15_625_000)
+    let heard = mut association.hear(Untrusted.of(RECORDED_ANSWER), asked: RECORDED_ASKED, alloc)
+    expect heard == Heard.Time(time) and association.cookies.len() == 4
+    let others = mut association.hear(Untrusted.of(RECORDED_ANSWER), asked: Asked(unique: RECORDED_ASKED.unique, transmit: Array[u8, 8].filled(0x45)), alloc)
+    var forged = cut(RECORDED_ANSWER, start: 0, end: RECORDED_ANSWER.len(), alloc)
+    forged[1] = 1
+    let unproven = mut association.hear(Untrusted.of(forged.view()), asked: RECORDED_ASKED, alloc)
+    let bare = mut association.hear(Untrusted.of(cut(RECORDED_ANSWER, start: 0, end: 84, alloc).view()), asked: RECORDED_ASKED, alloc)
+    let unknown = mut association.hear(Untrusted.of(RECORDED_REFUSAL), asked: RECORDED_ASKED, alloc)
+    expect others == Heard.Nothing and unproven == Heard.Nothing and bare == Heard.Nothing
+    expect unknown == Heard.Unknown and association.cookies.len() == 4
+} only_proven_answers_give_time_and_cookies
+
+test readings_are_as_uncertain_as_both_ways_and_the_server for ServerTime.reading {
+    let time = ServerTime(received_ns: 1_000_250, answered_ns: 1_000_300, dispersion_ns: 7)
+    let fitting = time.reading(sent_ns: 100, heard_ns: 350)
+    let unfitting = time.reading(sent_ns: 100, heard_ns: 140)
+    expect fitting == Some(Reading(offset_ns: 1_000_050, uncertainty_ns: 207, read_ns: 350)) and unfitting == None
+} readings_are_as_uncertain_as_both_ways_and_the_server

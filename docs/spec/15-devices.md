@@ -152,9 +152,9 @@ A **device protocol** is a [protocol](07-communication.md#protocols) that driver
 | `write` | `data: Bytes` (at most 4 KiB) | — | `device.too-large`, `device.reset` | `irreversible{emit}` |
 | `read` | `max: u32` | `Untrusted[Bytes]` of 1 to `max` bytes | `device.reset` | `none` |
 | `write_reserved` | `data: Bytes` (at most 4 KiB) | — | `device.too-large`, `device.reset` | `irreversible{emit}` |
-| `read_reserved` | `max: u32` | `Untrusted[Bytes]` of 1 to `max` bytes | `device.reset` | `none` |
+| `read_reserved` | `max: u32` | `Untrusted[Bytes]` of 1 to `max` bytes, none when `max` is 0 | `device.reset` | `none` |
 
-- The `_reserved` operations form the **reserved lane** of the `console` [base instance](20-base.md#base-instances); operation masks keep every other holder off it. Reserved output goes ahead of queued output, at the end of the current line or after 256 bytes without a line feed. While a `read_reserved` is pending, input goes to it, never to `read`.
+- The `_reserved` operations form the **reserved lane** of the `console` [base instance](20-base.md#base-instances); operation masks keep every other holder off it. Reserved output goes ahead of queued output, at the end of the current line or after 256 bytes without a line feed. From a `read_reserved` on, input is kept for the reserved lane, between its reads too, and never goes to `read`, until a `read_reserved` whose `max` is 0, which returns at once.
 - `write` replies once its bytes are queued, and waits while 64 KiB are queued.
 - Driver rules: receive and transmit by interrupt, the receive FIFO interrupting at 8 bytes and on timeout; never polled or suspended. Line settings stay as the firmware left them unless the driver's configuration record (`/sys/config/<moniker>`) sets `baud`, `data_bits`, `parity` and `stop_bits`.
 

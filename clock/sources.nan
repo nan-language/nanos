@@ -1,0 +1,352 @@
+//! The polls of the network time sources: each source's key establishment over TLS 1.3 and its NTPv4 exchanges, through its `Egress` gate.
+
+/// The keys of the keyed tasks polling the sources, their index added.
+const POLLING_SOURCE: u64 = 0x100
+
+/// The TCP port of the key establishment.
+const KEYING_PORT: u16 = 4_460
+
+/// How long a key establishment and an answer may take.
+const KEYING_MS: u64 = 20_000
+
+const ANSWER_MS: u64 = 5_000
+
+/// The wait between two exchanges, which doubles from the first to the longest.
+const FIRST_POLL_MS: u64 = 64_000
+
+const LONGEST_POLL_MS: u64 = 1_024_000
+
+/// The wait before another key establishment, which grows by half from the first to the longest until an establishment gives a reading (RFC 8915 §4.2).
+const FIRST_RETRY_MS: u64 = 10_000
+
+const LONGEST_RETRY_MS: u64 = 432_000_000
+
+/// The most bytes of a key establishment's answer, and those read at once.
+const ANSWER_BYTES: usize = 65_536
+
+const READ_BYTES: u32 = 16_384
+
+/// A network time source: its host name and the gate of its `Egress` grant, none without one.
+pub open struct Source derives Send {
+    host: text::String
+    gate: Option[net::Egress]
+} Source
+
+/// Why polling a source stopped short: a failure, by its code, or the poll's own cancellation.
+enum PollError {
+    Failed(text::Fixed[32])
+    Cancelled(task::Cancelled) from
+} PollError
+
+/// What the task polling a source draws on: the source and its number, its gate, the clocks, the entropy of its requests, the authorities trusted for it beside the public ones and the instance's cell.
+struct Polling {
+    number: u32
+    host: text::String
+    gate: net::Egress
+    clock: sys::Clock
+    wall: os::WallClock
+    random: sys::Random
+    authorities: mem::List[mem::Bytes]
+    alloc: mem::Alloc
+} Polling
+
+/// The NTP server a key establishment gave, and what protects the exchanges with it.
+struct Established {
+    server: text::String
+    port: u16
+    association: Association
+} Established
+
+/// How an exchange ended: with a reading; without a cookie the server knows; or with its wish to be asked less, or no more.
+enum Exchanged {
+    Read(Reading)
+    Spent
+    Slower
+    Stopped
+} Exchanged
+
+/// What polls the source numbered `number`, `None` when it has no gate.
+fn Env.polling(self, number: u32) -> Option[Polling] {
+    let at = usize.widen(number)
+    if at >= self.sources.len() {
+        return None
+    }
+    let Some(gate) = self.sources[at].gate else {
+        return None
+    }
+    var authorities = mem::List[mem::Bytes].empty(self.alloc)
+    for der in self.authorities {
+        mut authorities.push(cut(der.view(), start: 0, end: der.len(), alloc: self.alloc))
+    }
+    return Some(Polling(number: number, host: text::String.of(self.sources[at].host.as_str(), alloc: self.alloc), gate: gate, clock: self.clock, wall: self.wall, random: self.random, authorities: take authorities, alloc: self.alloc))
+} Env.polling
+
+/// Polls the source, telling what comes of it, until it asks to be left alone: each key establishment serves exchanges until its cookies are spent or unknown, and the next waits longer each time one gives no reading.
+fn Polling.run(self, out: sys::Outbox[Timekeeping]) fails task::Cancelled uses wait {
+    var retry_ms = FIRST_RETRY_MS
+    loop {
+        match first attempt await self.established() {
+            Ok(established) => match try await self.exchanges(take established, out) {
+                Some(true) => {
+                    retry_ms = FIRST_RETRY_MS
+                }
+                Some(false) => {
+                }
+                None => return
+            }
+            Err(PollError.Cancelled(cancelled)) => fail cancelled
+            Err(PollError.Failed(code)) => {
+                discard attempt await out.missed(source: self.number, code)
+            }
+        }
+        try await self.clock.sleep(retry_ms)
+        retry_ms = lesser(retry_ms + retry_ms / 2, right: LONGEST_RETRY_MS)
+    }
+} Polling.run
+
+/// Exchanges with the NTP server until no cookie it knows is left, telling each reading and failure, then gives whether a reading came; `None` once the server asks to be left alone.
+fn Polling.exchanges(self, take established: Established, out: sys::Outbox[Timekeeping]) -> Option[bool] fails task::Cancelled uses wait {
+    var server = established
+    var poll_ms = FIRST_POLL_MS
+    var read = false
+    loop {
+        match first attempt await self.exchanged(mut server) {
+            Ok(Exchanged.Read(reading)) => {
+                read = true
+                discard attempt await out.read(source: self.number, reading)
+            }
+            Ok(Exchanged.Spent) => return Some(read)
+            Ok(Exchanged.Slower) => {
+                poll_ms = LONGEST_POLL_MS
+            }
+            Ok(Exchanged.Stopped) => {
+                discard attempt await out.missed(source: self.number, code: NtsFailure.Stopped.code())
+                return None
+            }
+            Err(PollError.Cancelled(cancelled)) => fail cancelled
+            Err(PollError.Failed(code)) => {
+                discard attempt await out.missed(source: self.number, code)
+            }
+        }
+        try await self.clock.sleep(poll_ms)
+        poll_ms = lesser(poll_ms * 2, right: LONGEST_POLL_MS)
+    }
+} Polling.exchanges
+
+/// One request to the NTP server `established` names, from a port of its own, and what came of it.
+fn Polling.exchanged(self, mut established: Established) -> Exchanged fails PollError uses wait {
+    let asked = Asked(unique: try self.drawn(), transmit: part_drawn(try self.drawn()))
+    let drawn = try self.drawn()
+    var nonce = Array[u8, 16].filled(0)
+    for at in 0..<16usize {
+        nonce[at] = drawn[at]
+    }
+    let Some(request) = mut established.association.request(asked, nonce, alloc: self.alloc) else {
+        return Exchanged.Spent
+    }
+    let datagrams = match first attempt await self.gate.open_udp(established.server.as_str(), port: established.port, alloc: self.alloc) {
+        Ok(opened) => opened
+        Err(failure) => fail poll_error(take failure)
+    }
+    let heard = attempt await self.answered(datagrams, take request, asked, association: mut established.association)
+    try await datagrams.close(self.alloc)
+    return match heard {
+        Ok(exchanged) => exchanged
+        Err(failure) => fail failure
+    }
+} Polling.exchanged
+
+/// Sends `request` and waits for the answer to `asked`; a refusal of its cookie, which nothing proves, counts only when no proven answer comes.
+fn Polling.answered(
+    self,
+    datagrams: net::Datagrams,
+    take request: mem::Bytes,
+    asked: Asked,
+    mut association: Association,
+    ) -> Exchanged fails PollError uses wait {
+    let sent_ns = elapsed(self.clock)
+    match first attempt await datagrams.send(take request, alloc: self.alloc) {
+        Err(failure) => fail poll_error(take failure)
+        else => {
+        }
+    }
+    var unknown = false
+    loop {
+        let waited_ms = elapsed(self.clock).saturating_sub(sent_ns) / 1_000_000
+        let left_ms = ANSWER_MS.saturating_sub(waited_ms)
+        let received = match first attempt await task::within(self.clock, ms: left_ms, body: fn() -> Untrusted[mem::Bytes] fails net::NetError uses wait {
+            return try await datagrams.receive(self.alloc)
+        }) {
+            Ok(within) => within
+            Err(failure) => fail poll_error(take failure)
+        }
+        let heard_ns = elapsed(self.clock)
+        let Some(datagram) = received else {
+            if unknown {
+                return Exchanged.Spent
+            }
+            fail PollError.Failed(NtsFailure.Timeout.code())
+        }
+        match mut association.hear(datagram.view(), asked, alloc: self.alloc) {
+            Heard.Nothing => {
+            }
+            Heard.Unknown => {
+                unknown = true
+            }
+            Heard.Slower => return Exchanged.Slower
+            Heard.Stop => return Exchanged.Stopped
+            Heard.Unsynchronized => fail PollError.Failed(NtsFailure.Unsynchronized.code())
+            Heard.Time(time) => {
+                let Some(reading) = time.reading(sent_ns, heard_ns) else {
+                    continue
+                }
+                return Exchanged.Read(reading)
+            }
+        }
+    }
+} Polling.answered
+
+/// Establishes keys with the source.
+fn Polling.established(self) -> Established fails PollError uses wait {
+    let conn = match first attempt await self.gate.connect(self.host.as_str(), port: KEYING_PORT, alloc: self.alloc) {
+        Ok(opened) => opened
+        Err(failure) => fail poll_error(take failure)
+    }
+    let keyed = attempt await task::within(self.clock, ms: KEYING_MS, body: fn() -> Established fails PollError uses wait {
+        return try await self.keyed(conn)
+    })
+    match first keyed {
+        Ok(Some(established)) => {
+            discard attempt await conn.close(self.alloc)
+            return established
+        }
+        Ok(None) => {
+            try await conn.reset(self.alloc)
+            fail PollError.Failed(NtsFailure.Timeout.code())
+        }
+        Err(failure) => {
+            try await conn.reset(self.alloc)
+            fail failure
+        }
+    }
+} Polling.established
+
+/// Runs the key establishment over `conn`: the TLS handshake, the request once it ended, and the answer up to its end.
+fn Polling.keyed(self, conn: net::Conn) -> Established fails PollError uses wait {
+    let alloc = self.alloc
+    var anchors = tls::public_anchors(alloc)
+    for der in self.authorities {
+        match tls::Anchor.of(Untrusted.of(der.view()), alloc) {
+            Some(anchor) => mut anchors.push(take anchor)
+            None => {
+            }
+        }
+    }
+    let trust = tls::Trust(anchors: take anchors, now: self.wall.now(self.clock))
+    var client = tls::Client.start(self.host.as_str(), protocol: KEYING_PROTOCOL, take trust, random: try self.drawn(), private: crypto::Key.of(try self.drawn()), alloc)
+    var answer = mem::Bytes.empty(alloc)
+    var asked = false
+    loop {
+        try await self.flushed(conn, mut client)
+        let data = match first attempt await conn.read(max: READ_BYTES, alloc) {
+            Ok(read) => read
+            Err(failure) => fail poll_error(take failure)
+        }
+        if data.byte_len() == 0 {
+            fail PollError.Failed(NtsFailure.Malformed.code())
+        }
+        match attempt mut client.receive(data.view(), alloc) {
+            Err(failure) => {
+                try await self.flushed(conn, mut client)
+                fail PollError.Failed(failure.code())
+            }
+            else => {
+            }
+        }
+        if client.is_open() and not asked {
+            asked = true
+            mut client.send(KEYING_REQUEST, alloc)
+        }
+        gathered((mut client.received(alloc)).view(), out: mut answer)
+        let negotiated = match first attempt Negotiated.read(Untrusted.of(answer.view()), alloc) {
+            Ok(found) => found
+            Err(failure) => fail PollError.Failed(failure.code())
+        }
+        match first negotiated {
+            Some(found) => {
+                let Some(established) = self.associated(take found, client) else {
+                    fail PollError.Failed(NtsFailure.Malformed.code())
+                }
+                mut client.close(alloc)
+                try await self.flushed(conn, mut client)
+                return established
+            }
+            None => {
+                if client.is_closed() or answer.len() > ANSWER_BYTES {
+                    fail PollError.Failed(NtsFailure.Malformed.code())
+                }
+            }
+        }
+    }
+} Polling.keyed
+
+/// The server `negotiated` gives, the source itself when it names none, with the keys the connection of `client` exports.
+fn Polling.associated(self, take negotiated: Negotiated, client: tls::Client) -> Option[Established] {
+    let Some(asking) = client.exported(KEYS_LABEL, context: ASKING_CONTEXT, alloc: self.alloc) else {
+        return None
+    }
+    let Some(answering) = client.exported(KEYS_LABEL, context: ANSWERING_CONTEXT, alloc: self.alloc) else {
+        return None
+    }
+    let Negotiated(cookies: jar, server: named, port: port) = negotiated
+    let server = match first named {
+        Some(name) => name
+        None => text::String.of(self.host.as_str(), alloc: self.alloc)
+    }
+    return Some(Established(server: take server, port: port, association: Association(asking: take asking, answering: take answering, cookies: take jar)))
+} Polling.associated
+
+/// Writes to `conn` what `client` has to send.
+fn Polling.flushed(self, conn: net::Conn, mut client: tls::Client) fails PollError uses wait {
+    match first attempt await conn.write_all(mut client.sending(self.alloc), alloc: self.alloc) {
+        Err(failure) => fail poll_error(take failure)
+        else => {
+        }
+    }
+} Polling.flushed
+
+/// 32 random bytes.
+fn Polling.drawn(self) -> Array[u8, 32] fails PollError {
+    var bytes = Array[u8, 32].filled(0)
+    match attempt self.random.fill(mut bytes.view_mut()) {
+        Ok(_) => return bytes
+        Err(_) => fail PollError.Failed(text::Fixed[32].of("auth.revoked"))
+    }
+} Polling.drawn
+
+fn part_drawn(drawn: Array[u8, 32]) -> Array[u8, 8] {
+    var part = Array[u8, 8].filled(0)
+    for at in 0..<8usize {
+        part[at] = drawn[at]
+    }
+    return part
+} part_drawn
+
+/// Adds the bytes `data` to `out`.
+validator fn gathered(data: Untrusted[Slice[u8]], mut out: mem::Bytes) {
+    mut out.append(data.inspect())
+} gathered
+
+fn poll_error(take failure: net::NetError) -> PollError {
+    return match failure {
+        net::NetError.Failed(failed) => PollError.Failed(failed.code())
+        net::NetError.Cancelled(cancelled) => PollError.Cancelled(take cancelled)
+    }
+} poll_error
+
+fn lesser(left: u64, right: u64) -> u64 {
+    return match left < right {
+        true => left
+        false => right
+    }
+} lesser

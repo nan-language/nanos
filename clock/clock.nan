@@ -1,169 +1,257 @@
-//! The `clock` instance: wall time as monotonic time plus an offset, from the RTC's reading at the core's start and the readings `set` gives, a correction below 128 ms slewing the offset at 500 µs per second and a larger one stepping it, the RTC written when a reading moves the time by more than 1 s.
+//! The `clock` instance: wall time as monotonic time plus an offset, from the RTC's reading at the core's start, the readings `set` gives and those of its network time sources; it moves the core's wall clock at each and writes the RTC when one moves the time by more than 1 s.
 
-/// A correction below this slews the offset, a larger one steps it.
-const SLEW_BELOW_NS: i64 = 128_000_000
-
-/// The share of the time passed by which a slew moves the offset: 500 µs per second.
-const SLEW_DIVISOR: u64 = 2_000
-
-/// A reading moving the time by more than this has the RTC written.
-const RTC_WRITE_NS: i64 = 1_000_000_000
+/// A reading moving the time by more than this has the RTC written, when it is less uncertain.
+const RTC_WRITE_NS: u64 = 1_000_000_000
 
 const NS_PER_S: i64 = 1_000_000_000
 
-/// The key of the keyed task writing the RTC.
-const WRITING: u64 = 1
+/// The keys of the keyed tasks moving the wall clock and writing the RTC.
+const MOVING_WALL: u64 = 1
+
+const WRITING_RTC: u64 = 2
 
 /// What `clock` serves.
 pub protocol Timekeeping {
     /// Sets the wall time to `utc_ns`.
     pub fn set(utc_ns: i64) limits restorable
-    /// Each source with its offset, its uncertainty now and its last reading.
+    /// Each source with its offset, its uncertainty now, its last reading and its failure since.
     pub fn sources() -> mem::List[TimeSource] limits traceless
+    /// The network time source numbered `source` gave `reading`.
+    fn read(source: u32, reading: Reading) limits traceless
+    /// The network time source numbered `source` gave no reading, for the reason `code`.
+    fn missed(source: u32, code: text::Fixed[32]) limits traceless
 } Timekeeping
 
-/// The configuration of `clock`, `/sys/config/clock`: the host names of its network time sources.
+/// The configuration of `clock`, `/sys/config/clock`: the host names of its network time sources, and the certificates, in DER, of the authorities trusted for theirs beside the public ones.
 pub closed struct ClockConfig derives Render, Encode {
     pub sources: mem::List[text::String]
+    pub authorities: mem::List[mem::Bytes]
 } ClockConfig
 
-/// A source of wall time, `rtc`, `set` or a host name: the difference between its last reading and the time the clock kept then, the reading's uncertainty now, and the reading, none for a source not read.
+/// A source of wall time, `rtc`, `set` or a host name: the difference between its last reading and the time the clock kept then, the reading's uncertainty now, the reading, none for a source not read, and the code of the failure it met since.
 pub closed struct TimeSource derives Render, Encode {
     pub name: text::String
     pub offset_ns: i64
     pub uncertainty_ns: u64
     pub reading: Option[ident::WallTime]
+    pub failure: Option[text::Fixed[32]]
 } TimeSource
 
-/// The offset of wall time from monotonic time: `from_ns` at the monotonic time `since_ns`, moving toward `to_ns` by 500 µs per second.
-pub closed struct Slew derives Copy, Eq, Render, Encode {
-    pub from_ns: i64
-    pub to_ns: i64
-    pub since_ns: u64
-} Slew
+/// What a source read at the monotonic time `read_ns`: the offset of its time from monotonic time, and the reading's uncertainty.
+pub closed struct Reading derives Copy, Eq, Render, Encode {
+    pub offset_ns: i64
+    pub uncertainty_ns: u64
+    pub read_ns: u64
+} Reading
 
-/// A reading `set` gave, the correction it made and the monotonic time it was taken at.
-pub closed struct Given derives Copy, Eq, Render, Encode {
-    pub time: ident::WallTime
+/// The last reading of a source, the correction it called for and the failure since; no reading at first.
+pub closed struct Polled derives Render, Encode {
+    pub reading: Option[Reading]
     pub correction_ns: i64
-    pub at_ns: u64
-} Given
+    pub failure: Option[text::Fixed[32]]
+} Polled
 
-/// The Env of `clock`: the port to the RTC of the `rtc` role, the monotonic clock, the wall clock of the core's start, its configuration and its cell.
+/// The Env of `clock`: the port to the RTC of the `rtc` role, the monotonic clock, the wall clock it moves, how that one started, the entropy of its requests, its network time sources with the authorities trusted for them, and its cell.
 pub open struct Env derives Send {
     rtc: Option[os::Port[devices::Rtc]]
     clock: sys::Clock
-    start: ident::Wall
-    config: ClockConfig
+    wall: os::WallClock
+    started: os::Timing
+    random: sys::Random
+    sources: mem::List[Source]
+    authorities: mem::List[mem::Bytes]
     alloc: mem::Alloc
 } Env
 
-/// The state of `clock`: the offset, the uncertainty of the last reading and the monotonic time it was taken at, and the last reading `set` gave.
+/// The state of `clock`: how the wall time is kept, the last reading `set` gave, and what each network time source gave.
 pub closed struct Timekeeper derives Render, Encode {
-    pub offset: Slew
-    pub uncertainty_ns: u64
-    pub read_ns: u64
-    pub given: Option[Given]
+    pub timing: os::Timing
+    pub given: Option[Polled]
+    pub polled: mem::List[Polled]
 } Timekeeper
 
 impl Timekeeper: sys::Component[Env, Timekeeping]
 
+impl Timekeeper: sys::Resume[Env, Timekeeping]
+
+/// The Env drawing on the gates `gates` gives for the hosts of `config`'s sources.
 pub fn Env.of(
     rtc: Option[os::Port[devices::Rtc]],
     clock: sys::Clock,
-    start: ident::Wall,
+    wall: os::WallClock,
+    started: os::Timing,
+    random: sys::Random,
     take config: ClockConfig,
+    gates: fn(host: Str) -> Option[net::Gate],
     alloc: mem::Alloc,
     ) -> Env {
-    return Env(rtc: rtc, clock: clock, start: start, config: take config, alloc: alloc)
+    let ClockConfig(sources: hosts, authorities: authorities) = config
+    var sources = mem::List[Source].empty(alloc)
+    for host in take hosts {
+        let gate = match gates(host.as_str()) {
+            Some(found) => net::Egress.of(found, alloc)
+            None => None
+        }
+        mut sources.push(Source(host: take host, gate: gate))
+    }
+    return Env(rtc: rtc, clock: clock, wall: wall, started: started, random: random, sources: take sources, authorities: take authorities, alloc: alloc)
 } Env.of
 
-/// The configuration by default: no network time source.
-pub fn ClockConfig.default_of(alloc: mem::Alloc) -> ClockConfig = ClockConfig(sources: mem::List.empty(alloc))
+/// The configuration by default: no network time source and no authority beside the public ones.
+pub fn ClockConfig.default_of(alloc: mem::Alloc) -> ClockConfig = ClockConfig(sources: mem::List.empty(alloc), authorities: mem::List.empty(alloc))
 
-/// The offset at the monotonic time `now`.
-pub fn Slew.at(self, now: u64) -> i64 {
-    let moved = i64.saturate(now.saturating_sub(self.since_ns) / SLEW_DIVISOR)
-    if self.to_ns >= self.from_ns {
-        let reached = self.from_ns.saturating_add(moved)
-        return match reached > self.to_ns {
-            true => self.to_ns
-            false => reached
-        }
-    }
-    let reached = self.from_ns.saturating_sub(moved)
-    return match reached < self.to_ns {
-        true => self.to_ns
-        false => reached
-    }
-} Slew.at
-
-/// The offset after the correction to `to_ns` at the monotonic time `now`: slewing from the offset then when the correction is below 128 ms, stepped otherwise.
-pub fn Slew.corrected(self, to_ns: i64, now: u64) -> Slew {
-    let from_ns = self.at(now)
-    let correction = to_ns.saturating_sub(from_ns)
-    if correction < SLEW_BELOW_NS and correction > -SLEW_BELOW_NS {
-        return Slew(from_ns: from_ns, to_ns: to_ns, since_ns: now)
-    }
-    return Slew(from_ns: to_ns, to_ns: to_ns, since_ns: now)
-} Slew.corrected
-
+/// Keeps the wall time as the wall clock does.
 pub fn Timekeeper.start(mut env: Env) -> Timekeeper {
-    let start = env.start
-    let offset = start.at.utc_ns.saturating_sub(i64.saturate(start.since_ns))
-    return Timekeeper(offset: Slew(from_ns: offset, to_ns: offset, since_ns: start.since_ns), uncertainty_ns: start.at.uncertainty_ns, read_ns: start.since_ns, given: None)
+    return Timekeeper(timing: env.wall.timing(), given: None, polled: mem::List.empty(env.alloc))
 } Timekeeper.start
+
+/// Has a keyed task poll each network time source.
+pub fn Timekeeper.resume(mut self, reason: sys::ResumeReason, mut env: Env, mut cx: sys::Cx[Timekeeping]) {
+    mut self.polled.truncate(0)
+    for at in 0..<env.sources.len() {
+        mut self.polled.push(Polled(reading: None, correction_ns: 0, failure: None))
+        let source = u32.fit(at)
+        let Some(polling) = env.polling(source) else {
+            self.polled[at].failure = Some(text::Fixed[32].of("net.denied"))
+            continue
+        }
+        mut cx.spawn(key: POLLING_SOURCE + u64.widen(source), run: fn[take polling](out: sys::Outbox[Timekeeping]) fails task::Cancelled uses wait limits stack 131_072 {
+            try await polling.run(out)
+        })
+    }
+} Timekeeper.resume
 
 pub fn Timekeeper.set(mut self, take utc_ns: i64, mut env: Env, mut cx: sys::Cx[Timekeeping]) {
     let now = elapsed(env.clock)
-    let correction = utc_ns.saturating_sub(self.time(now).utc_ns)
-    self.offset = self.offset.corrected(to_ns: utc_ns.saturating_sub(i64.saturate(now)), now)
-    self.uncertainty_ns = 0
-    self.read_ns = now
-    self.given = Some(Given(time: ident::WallTime(utc_ns: utc_ns, uncertainty_ns: 0), correction_ns: correction, at_ns: now))
-    if correction <= RTC_WRITE_NS and correction >= -RTC_WRITE_NS {
+    let reading = Reading(offset_ns: utc_ns.saturating_sub(i64.saturate(now)), uncertainty_ns: 0, read_ns: now)
+    self.given = Some(Polled(reading: Some(reading), correction_ns: self.correction(reading), failure: None))
+    mut self.follow(reading, now, mut env, mut cx)
+} Timekeeper.set
+
+/// Follows the reading unless the time kept is less uncertain.
+fn Timekeeper.read(
+    mut self,
+    take source: u32,
+    take reading: Reading,
+    mut env: Env,
+    mut cx: sys::Cx[Timekeeping],
+    ) {
+    let at = usize.widen(source)
+    if at >= self.polled.len() {
         return
     }
+    self.polled[at] = Polled(reading: Some(reading), correction_ns: self.correction(reading), failure: None)
+    let now = elapsed(env.clock)
+    if reading.uncertainty_at(now) < self.timing.at(now).uncertainty_ns {
+        mut self.follow(reading, now, mut env, mut cx)
+    }
+} Timekeeper.read
+
+fn Timekeeper.missed(
+    mut self,
+    take source: u32,
+    take code: text::Fixed[32],
+    mut env: Env,
+    mut cx: sys::Cx[Timekeeping],
+    ) {
+    let at = usize.widen(source)
+    if at < self.polled.len() {
+        self.polled[at].failure = Some(code)
+    }
+} Timekeeper.missed
+
+/// Keeps the time `reading` gives from the monotonic time `now` on, has a keyed task move the wall clock to it, and another write the RTC when that moves the time by more than 1 s.
+fn Timekeeper.follow(
+    mut self,
+    reading: Reading,
+    now: u64,
+    mut env: Env,
+    mut cx: sys::Cx[Timekeeping],
+    ) {
+    let before = self.timing.at(now).utc_ns
+    let timing = self.timing.corrected(to_ns: reading.offset_ns, uncertainty_ns: reading.uncertainty_ns, read_ns: reading.read_ns, now)
+    self.timing = timing
+    let wall = env.wall
+    mut cx.spawn(key: MOVING_WALL, run: fn(out: sys::Outbox[Timekeeping]) limits stack 1_024 {
+        wall.keep(timing)
+    })
+    let moved_ns = distance(timing.at(now).utc_ns, right: before)
     let Some(rtc) = env.rtc else {
         return
     }
+    if moved_ns <= RTC_WRITE_NS or reading.uncertainty_ns >= RTC_WRITE_NS {
+        return
+    }
+    let clock = env.clock
     let alloc = env.alloc
-    mut cx.spawn(key: WRITING, run: fn(out: sys::Outbox[Timekeeping]) fails task::Cancelled uses wait limits stack 16_384 {
+    mut cx.spawn(key: WRITING_RTC, run: fn(out: sys::Outbox[Timekeeping]) fails task::Cancelled uses wait limits stack 16_384 {
         var call = sys::Encoded.empty(alloc)
-        let reply = sys::Wire[devices::Rtc].set(mut call, utc_s: utc_ns.div_floor(NS_PER_S))
+        let reply = sys::Wire[devices::Rtc].set(mut call, utc_s: timing.at(elapsed(clock)).utc_ns.div_floor(NS_PER_S))
         match attempt await rtc.call(take call, reply, alloc) {
             Err(os::PortError.Cancelled(cancelled)) => fail cancelled
             else => {
             }
         }
     })
-} Timekeeper.set
+} Timekeeper.follow
+
+/// How far `reading` lies from the time kept when it was taken.
+fn Timekeeper.correction(self, reading: Reading) -> i64 {
+    return reading.time().utc_ns.saturating_sub(self.timing.at(reading.read_ns).utc_ns)
+} Timekeeper.correction
 
 pub fn Timekeeper.sources(mut self, mut env: Env, mut cx: sys::Cx[Timekeeping]) -> mem::List[TimeSource] {
     let alloc = env.alloc
     let now = elapsed(env.clock)
-    let start = env.start
     var listed = mem::List[TimeSource].empty(alloc)
-    let read = match start.at.uncertainty_ns < ident::WallTime.unknown().uncertainty_ns {
-        true => Some(start.at)
+    let start = env.started.at(env.started.read_ns)
+    let started = match start.uncertainty_ns < ident::WallTime.unknown().uncertainty_ns {
+        true => Some(Reading(offset_ns: env.started.offset.to_ns, uncertainty_ns: start.uncertainty_ns, read_ns: env.started.read_ns))
         false => None
     }
-    mut listed.push(TimeSource(name: text::String.of("rtc", alloc), offset_ns: 0, uncertainty_ns: ident::drifted(start.at.uncertainty_ns, passed_ns: now.saturating_sub(start.since_ns)), reading: read))
+    mut listed.push(Polled(reading: started, correction_ns: 0, failure: None).shown("rtc", now, alloc))
     match self.given {
-        Some(given) => mut listed.push(TimeSource(name: text::String.of("set", alloc), offset_ns: given.correction_ns, uncertainty_ns: ident::drifted(given.time.uncertainty_ns, passed_ns: now.saturating_sub(given.at_ns)), reading: Some(given.time)))
+        Some(given) => mut listed.push(given.shown("set", now, alloc))
         None => {
         }
     }
-    for host in env.config.sources {
-        mut listed.push(TimeSource(name: text::String.of(host.as_str(), alloc), offset_ns: 0, uncertainty_ns: ident::WallTime.unknown().uncertainty_ns, reading: None))
+    for at in 0..<self.polled.len() {
+        if at < env.sources.len() {
+            mut listed.push(self.polled[at].shown(env.sources[at].host.as_str(), now, alloc))
+        }
     }
     return listed
 } Timekeeper.sources
 
-/// The wall time at the monotonic time `now`.
-fn Timekeeper.time(self, now: u64) -> ident::WallTime {
-    return ident::WallTime(utc_ns: i64.saturate(now).saturating_add(self.offset.at(now)), uncertainty_ns: ident::drifted(self.uncertainty_ns, passed_ns: now.saturating_sub(self.read_ns)))
-} Timekeeper.time
+/// The record of the source `name` at the monotonic time `now`.
+fn Polled.shown(self, name: Str, now: u64, alloc: mem::Alloc) -> TimeSource {
+    let uncertainty_ns = match self.reading {
+        Some(reading) => reading.uncertainty_at(now)
+        None => ident::WallTime.unknown().uncertainty_ns
+    }
+    let time = match self.reading {
+        Some(reading) => Some(reading.time())
+        None => None
+    }
+    return TimeSource(name: text::String.of(name, alloc), offset_ns: self.correction_ns, uncertainty_ns: uncertainty_ns, reading: time, failure: self.failure)
+} Polled.shown
+
+/// The wall time the source gave.
+fn Reading.time(self) -> ident::WallTime {
+    return ident::WallTime(utc_ns: i64.saturate(self.read_ns).saturating_add(self.offset_ns), uncertainty_ns: self.uncertainty_ns)
+} Reading.time
+
+/// The uncertainty of the time the reading gives at the monotonic time `now`.
+fn Reading.uncertainty_at(self, now: u64) -> u64 {
+    return os::Timing.of(self.time(), at_ns: self.read_ns).at(now).uncertainty_ns
+} Reading.uncertainty_at
+
+fn distance(left: i64, right: i64) -> u64 {
+    return match left >= right {
+        true => u64.saturate(left.saturating_sub(right))
+        false => u64.saturate(right.saturating_sub(left))
+    }
+} distance
 
 fn elapsed(clock: sys::Clock) -> u64 {
     return match attempt clock.elapsed_ns() {
@@ -172,13 +260,17 @@ fn elapsed(clock: sys::Clock) -> u64 {
     }
 } elapsed
 
-test small_corrections_slew_and_large_ones_step for Slew.corrected {
-    let kept = Slew(from_ns: 1_000, to_ns: 1_000, since_ns: 0)
-    let slewed = kept.corrected(to_ns: 1_000 + 100_000_000, now: 0)
-    expect slewed.at(1_000_000_000) == 1_000 + 500_000
-    expect slewed.at(1_000_000_000_000) == 1_000 + 100_000_000
-    let stepped = kept.corrected(to_ns: 1_000 - 200_000_000, now: 5)
-    expect stepped.at(5) == 1_000 - 200_000_000
-    let back = kept.corrected(to_ns: 1_000 - 100_000_000, now: 0)
-    expect back.at(2_000_000_000) == 1_000 - 1_000_000
-} small_corrections_slew_and_large_ones_step
+test sources_without_a_grant_are_denied_from_the_start for Timekeeper.resume {
+    let world = testing::world()
+    let alloc = world.alloc
+    let timing = os::Timing.of(ident::WallTime(utc_ns: 0, uncertainty_ns: 1_000_000_000), at_ns: 0)
+    let minted = os::MintedWallClock.of(timing, clock: world.clock, alloc)
+    defer take minted.close()
+    var sources = mem::List[text::String].empty(alloc)
+    mut sources.push(text::String.of("time.example.org", alloc))
+    let env = Env.of(rtc: None, clock: world.clock, wall: minted.mint(moves: true), started: timing, random: world.random, config: ClockConfig(sources: take sources, authorities: mem::List.empty(alloc)), gates: fn(host: Str) => None, alloc)
+    var stepper = try sys::Stepper[Timekeeper, Env, Timekeeping].start(take env, exec: world.exec, alloc)
+    mut stepper.resumed(sys::ResumeReason.Started)
+    let last = try await take stepper.end()
+    expect last.state.polled.len() == 1 and last.state.polled[0].failure == Some(text::Fixed[32].of("net.denied"))
+} sources_without_a_grant_are_denied_from_the_start

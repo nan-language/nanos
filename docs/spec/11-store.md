@@ -213,7 +213,7 @@ For an instance, each `write_all`, `remove` and release of a writing `File` is o
 | `delete_branch` | name | — | `store.not-found`, `store.branch-reserved` | `irreversible{erase}` |
 | `keep_branch` | name, until: `WallTime` | — | `store.not-found`, `store.branch-reserved` | `restorable` |
 | `merge` | source: a View of the source branch, take | `Committed` | `conflict.merge`, `store.denied` | `recorded` |
-| `revert` | commit, dry_run: `bool` | `Committed`, or the writes when `dry_run` | `conflict.revert`, `store.thinned` | `recorded` |
+| `revert` | commit, dry_run: `bool` | `Committed`, or when `dry_run` the writes and the origin labels of what they restore | `conflict.revert`, `store.thinned` | `recorded` |
 | `pin` | commit, note | — | `store.thinned` | `restorable` |
 | `unpin` | commit | — | `store.not-found` | `irreversible{erase}` |
 | `erase` | path | `Committed` | `store.kind`, `store.not-found` | `irreversible{erase}` |

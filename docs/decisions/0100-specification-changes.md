@@ -1,6 +1,6 @@
 # 0100. Specification changes
 
-Status: accepted
+Status: superseded by 0190
 
 ## Context
 

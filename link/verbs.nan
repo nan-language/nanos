@@ -584,7 +584,7 @@ struct Row {
 } Row
 
 /// The sequence numbers a query of a stream reads, from `low` to `high` included, none when `low` passes `high`.
-struct Bounds derives Copy {
+struct Bounds derives Copy, Eq {
     low: u64
     high: u64
 } Bounds
@@ -662,23 +662,24 @@ fn over_bytes(query: Query, bytes: u64, budget: os::SessionBudget, alloc: mem::A
     return Failure.of("budget.query", subject: query.from.as_str(), alloc).expecting(expected.as_str(), found: found.as_str(), alloc)
 } over_bytes
 
-/// The sequence numbers a query of the stream `node` reads: its records, narrowed by the `seq` comparisons among the top-level `and` terms of its condition, and by an `order seq` with a `limit`.
+/// The sequence numbers a query of the stream `node` reads: its records, narrowed by the `seq` comparisons among the top-level `and` terms of its condition, and, when these are all it holds, by an `order seq` with a `limit`.
 fn stream_bounds(query: Query, node: store::Node) -> Bounds {
     if node.kind != store::NodeKind.Stream or node.size == 0 {
         return Bounds(low: 1, high: 0)
     }
     var bounds = Bounds(low: node.next.saturating_sub(node.size), high: node.next.saturating_sub(1))
+    var bounding = true
     match query.condition {
         Some(condition) => {
-            if condition.all or condition.terms.len() == 1 {
+            bounding = condition.all or condition.terms.len() == 1
+            if bounding {
                 for term in condition.terms {
-                    match term {
-                        Term.Compare(comparison) => {
-                            bounds = bounded(bounds, comparison)
-                        }
-                        Term.Group(all: _, comparisons: _) => {
-                        }
+                    let narrowed = match term {
+                        Term.Compare(comparison) => bounded(bounds, comparison)
+                        Term.Group(all: _, comparisons: _) => None
                     }
+                    bounding = bounding and narrowed.is_some()
+                    bounds = narrowed.value_or(bounds)
                 }
             }
         }
@@ -688,7 +689,7 @@ fn stream_bounds(query: Query, node: store::Node) -> Bounds {
     match query.order {
         Some(order) => match query.limit {
             Some(limit) => {
-                if order.field.as_str() == "seq" and limit > 0 and bounds.low <= bounds.high and bounds.high - bounds.low >= limit {
+                if order.field.as_str() == "seq" and bounding and limit > 0 and bounds.low <= bounds.high and bounds.high - bounds.low >= limit {
                     if order.descending {
                         bounds.low = bounds.high - limit + 1
                     } else {
@@ -705,13 +706,13 @@ fn stream_bounds(query: Query, node: store::Node) -> Bounds {
     return bounds
 } stream_bounds
 
-/// `bounds` narrowed by the comparison `comparison` when it compares `seq` with a number.
-fn bounded(bounds: Bounds, comparison: Comparison) -> Bounds {
+/// `bounds` narrowed by the comparison `comparison`, `None` when it does not bound `seq` by a number.
+fn bounded(bounds: Bounds, comparison: Comparison) -> Option[Bounds] {
     if comparison.field.as_str() != "seq" {
-        return bounds
+        return None
     }
     let Some(value) = number_of(comparison.literal.as_str()) else {
-        return bounds
+        return None
     }
     var narrowed = bounds
     match comparison.comparator {
@@ -731,10 +732,9 @@ fn bounded(bounds: Bounds, comparison: Comparison) -> Bounds {
             narrowed.low = floored(narrowed.low, at: value)
             narrowed.high = capped(narrowed.high, at: value)
         }
-        else => {
-        }
+        else => return None
     }
-    return narrowed
+    return Some(narrowed)
 } bounded
 
 /// The `budget.query` failure of a query whose rows pass the session's query budget, with the fix narrowing a stream to its latest records.
@@ -772,7 +772,7 @@ fn stream_rows(
     ) -> Scanned fails task::Cancelled uses wait {
     var rows = mem::List[Row].empty(alloc)
     var bytes: u64 = 0
-    let events = node.path.text.as_str() == "/journal/events"
+    var sources = Sources(labels: mem::Map.empty(alloc))
     var from = bounds.low
     while from <= bounds.high and bytes <= most_bytes {
         let wanted = u32.saturate(capped(u64.widen(READ_ENTRIES), at: bounds.high - from + 1))
@@ -790,7 +790,7 @@ fn stream_rows(
             }
             from = entry.seq + 1
             bytes = bytes.saturating_add(u64.widen(entry.value.len()))
-            var row = stream_row(take entry, events, declared: node.declared, alloc)
+            var row = try await mut sources.row(tree, path: node.path.text.as_str(), take entry, declared: node.declared, alloc)
             row.record.shows = Some(ShownNode.of(node, alloc))
             mut rows.push(take row)
         }
@@ -804,8 +804,8 @@ struct Scanned {
     bytes: u64
 } Scanned
 
-/// The row of a stream entry: an `event` record when `events`, else `row <cursor>, time` with its value by the stream's declared type, a fault's subject being its id `f<n>`.
-fn stream_row(take entry: store::StreamEntry, events: bool, declared: Option[store::TypeRef], alloc: mem::Alloc) -> Row {
+/// The row of a stream entry: `row <cursor>, time` with its value by the stream's declared type, in an envelope when its origin set `origins` is not empty, a fault's subject being its id `f<n>`.
+fn stream_row(take entry: store::StreamEntry, declared: Option[store::TypeRef], origins: mem::List[ident::OriginLabel], alloc: mem::Alloc) -> Row {
     let cursor = ident::Cursor(seq: entry.seq)
     var subject = text::String.empty(alloc)
     let fault = match declared {
@@ -818,13 +818,6 @@ fn stream_row(take entry: store::StreamEntry, events: bool, declared: Option[sto
     } else {
         mut subject.write(Dyn[Render].view(cursor), budget: 24)
     }
-    if events {
-        match attempt mem::wire::Codec[journal::Event].decode(Untrusted.of(entry.value.view()), alloc) {
-            Ok(event) => return event_row(cursor, event, alloc)
-            Err(_) => {
-            }
-        }
-    }
     var record = Record.of("row", alloc)
     mut record.words(subject.as_str())
     mut record.field("time", value: Dyn[Render].view(entry.time))
@@ -832,14 +825,18 @@ fn stream_row(take entry: store::StreamEntry, events: bool, declared: Option[sto
         Some(type) => render_value(type.name.as_str(), raw: Untrusted.of(entry.value.view()), alloc)
         None => opaque("-", size: entry.value.len(), alloc)
     }
-    mut record.line(value.as_str(), alloc)
+    if origins.len() == 0 {
+        mut record.line(value.as_str(), alloc)
+    } else {
+        mut record.envelope("value", labels: origins, content: value.as_str(), alloc)
+    }
     var seq = text::String.empty(alloc)
     mut seq.write(Dyn[Render].view(entry.seq), budget: 24)
     return Row(record: take record, value: take value, name: take subject, path: text::String.empty(alloc), commit: text::String.empty(alloc), seq: take seq)
 } stream_row
 
-/// The `event` record of the event of cursor `cursor`, its payload rendered by its type.
-fn event_row(cursor: ident::Cursor, event: journal::Event, alloc: mem::Alloc) -> Row {
+/// The `event` record of the event of cursor `cursor`, its payload rendered by its type, in an envelope when the event's origin set `origins` is not empty.
+fn event_row(cursor: ident::Cursor, event: journal::Event, origins: mem::List[ident::OriginLabel], alloc: mem::Alloc) -> Row {
     let payload = render_payload(event.payload, alloc)
     var record = Record.of("event", alloc)
     mut record.subject(Dyn[Render].view(cursor))
@@ -849,9 +846,15 @@ fn event_row(cursor: ident::Cursor, event: journal::Event, alloc: mem::Alloc) ->
     mut record.field("severity", value: Dyn[Render].view(event.severity))
     mut record.field("cause", value: Dyn[Render].view(event.cause))
     mut record.field("principal", value: Dyn[Render].view(event.principal))
-    mut record.field("payload", value: Dyn[Render].view(payload.as_str()))
     var value = text::String.of("Event", alloc)
     mut value.append(record.header.as_str())
+    mut value.append(", payload: ")
+    mut value.append(payload.as_str())
+    if origins.len() == 0 {
+        mut record.field("payload", value: Dyn[Render].view(payload.as_str()))
+    } else {
+        mut record.envelope("payload", labels: origins, content: payload.as_str(), alloc)
+    }
     var name = text::String.empty(alloc)
     mut name.write(Dyn[Render].view(cursor), budget: 24)
     var seq = text::String.empty(alloc)
@@ -1047,3 +1050,33 @@ fn segment_text(name: Str, alloc: mem::Alloc) -> text::String {
     mut quoted.write(Dyn[Render].view(Quoted(text: text::String.of(name, alloc))), budget: 1_024)
     return quoted
 } segment_text
+
+/// The bounds of the query `text` of a stream holding the records 1 to 9.
+fn bounds_of(text: Str, alloc: mem::Alloc) -> Option[Bounds] {
+    let Some(query) = Query.parse(text, alloc) else {
+        return None
+    }
+    let stream = store::Node(path: ident::Path(text: text::String.of("/journal/events", alloc)), kind: store::NodeKind.Stream, version: ident::CommitId(number: 1), subtree: None, declared: None, hash: None, size: 9, next: 10, origins: mem::List.empty(alloc), secret: false, expires: None, declaration: None, value: None)
+    return Some(stream_bounds(query, node: stream))
+} bounds_of
+
+test a_limit_ends_the_scan_of_a_stream_only_where_every_record_scanned_is_kept for stream_bounds {
+    let alloc = testing::world().alloc
+    let latest = bounds_of("from /journal/events order seq desc limit 2", alloc)
+    let bounded_by_seq = bounds_of("from /journal/events where seq > 3 order seq limit 2", alloc)
+    let filtered = bounds_of("from /journal/events where seq > 3 and kind == \"plan.applied\" order seq desc limit 2", alloc)
+    expect latest == Some(Bounds(low: 8, high: 9)) and bounded_by_seq == Some(Bounds(low: 4, high: 5)) and filtered == Some(Bounds(low: 4, high: 9))
+} a_limit_ends_the_scan_of_a_stream_only_where_every_record_scanned_is_kept
+
+test events_print_their_payload_under_the_ingress_labels_of_their_source for event_row {
+    let alloc = testing::world().alloc
+    let failed = journal::IommuFailed(unit: 4, reason: text::String.of("reserved-memory", alloc))
+    let event = journal::Event(time_ns: 5, source: ident::Moniker(text: text::Fixed[59].of("app.feeds")), kind: text::String.of("iommu.failed", alloc), severity: journal::Severity.Warn, cause: ident::Cause(bits: 1), principal: ident::Principal(text: text::Fixed[64].of("agent.ops")), payload: journal::payload_of(failed, alloc))
+    var origins = mem::List[ident::OriginLabel].empty(alloc)
+    let plain = event_row(ident::Cursor(seq: 7), event, origins, alloc)
+    mut origins.push(ident::OriginLabel(text: text::Fixed[260].of("net.feeds.example.org")))
+    let marked = event_row(ident::Cursor(seq: 7), event, origins, alloc)
+    expect plain.record.lines.len() == 0 and plain.record.labels.len() == 0
+    expect marked.record.labels.len() == 1 and marked.record.lines.len() == 2
+    expect marked.record.lines[0].as_str() == "payload: envelope net.feeds.example.org 1" and marked.record.lines[1].as_str() == "| IommuFailed(unit: 4, reason: \"reserved-memory\")"
+} events_print_their_payload_under_the_ingress_labels_of_their_source

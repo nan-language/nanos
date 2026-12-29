@@ -1,6 +1,6 @@
 # Base instances
 
-This chapter defines the base instances: the rules they share, their start order and lazy start, and for each one what it does, the operations of its protocol, its configuration and its wiring; then the jobs a generation ships and the requests that replace the classical utilities.
+This chapter defines the base instances: the rules they share, their start order and lazy start, and for each one what it does, the operations of its protocol, its configuration and its wiring; then the jobs a generation ships, the requests that replace the classical utilities, and the `nts` and `tls` code families.
 
 ## Common rules
 
@@ -23,7 +23,7 @@ A **base instance** is an instance whose component is linked into the [kernel im
 | `policy` | decisions and approvals | `checkpointed` | step 6 | one timer per pending approval |
 | `boot` | generations and the boot record | `volatile` | step 7 | none |
 | `net` | the network stack and vsock, on a machine with `nic` or a vsock device | `checkpointed` | step 9 | the timers of [address configuration](16-network.md#address-configuration) |
-| `link` | the link | `checkpointed` | step 9 | one timer per detached session |
+| `link` | the link | `checkpointed` | step 9 | one timer per detached session and per awaited expiry |
 | `console` | the human's console | `volatile` | step 9 | none |
 | `admission` | admission and lowering | `volatile` | lazy | none |
 | `clock` | wall time | `volatile` | lazy | the polls of its network time sources |
@@ -126,7 +126,7 @@ Serves the link protocol on its transports, and `LinkSession` to resident agents
 
 The human's trusted path at the machine. `console` drives the reserved lane of the `console` role ([Console](15-devices.md#console)); it prints the claim ([claim](19-oversight.md#claim)), notices and approvals, takes decisions with presence and PIN, and runs the emergency controls.
 
-- The console is **dedicated** when `ConsoleConfig.dedicated` at `/sys/config/console` is true, by default on a machine with `nic` or a vsock device, and on an unclaimed machine outside `dev` mode; it is **shared** otherwise. A dedicated console keeps a `read_reserved` pending, so every input line reaches `console` and none the link. On a shared console, `link` passes every input line starting `console ` to `console` and treats none as a request ([framing](18-link.md#framing)).
+- The console is **dedicated** when `ConsoleConfig.dedicated` at `/sys/config/console` is true, by default on a machine with `nic` or a vsock device, and on an unclaimed machine outside `dev` mode; it is **shared** otherwise. A dedicated console reads with `read_reserved`, so every input line reaches `console` and none the link. A shared one leaves the input to `link`, which passes every input line starting `console ` to `console` and treats none as a request ([framing](18-link.md#framing)).
 - Presence ([claim](19-oversight.md#claim)) is an answer typed at the console within its prompt's time. `console` writes through `write_reserved`, each output a block with the id `console`, and never prints a PIN.
 - A freeze typed at the console commits as `system` with intent `console`.
 
@@ -192,14 +192,20 @@ Generations, slots, the floor, owner and loader requests and the health gate ([B
 
 ## `clock`
 
-Wall time ([wall clock](08-scheduling.md#wall-clock)), configured by `ClockConfig { sources: mem::List[text::String] }` at `/sys/config/clock`, the network time sources, empty by default. Each source is the host name of a Network Time Security key establishment server (RFC 8915), which `clock` queries with NTPv4 protected by NTS through its `Egress` grant; a reading's uncertainty is its round-trip time plus the source's root dispersion.
+Wall time ([wall clock](08-scheduling.md#wall-clock)), configured by `ClockConfig { sources: mem::List[text::String], authorities: mem::List[mem::Bytes] }` at `/sys/config/clock`: the host names of the network time sources, empty by default, and the DER certificates of the authorities trusted for them beside the public ones.
 
 | Operation | Arguments | Result | Failures | Reversibility |
 | --- | --- | --- | --- | --- |
 | `set` | `utc_ns: i64` | — | — | `restorable` |
-| `sources` | — | each source with its offset, uncertainty and last reading | — | `none` |
+| `sources` | — | each source with its offset, uncertainty, last reading and failure since | — | `none` |
 
-Outside an owner session, `set` asks the owner ([evaluation](19-oversight.md#evaluation)). Wiring: the `rtc` role; an `Egress` grant per source.
+- A network time source is a Network Time Security key establishment server (RFC 8915), on TCP port 4460 behind TLS 1.3. `clock` queries the NTP server it names, the source itself by default, with NTPv4 protected by NTS. A reading's uncertainty is its round-trip time plus the server's root dispersion.
+- Each source is reached through the `Egress` grant the specification of `clock` holds under the source's host name, whose ports cover the key establishment's and the NTP server's.
+- `clock` polls each source from its start on, 64 s after the first reading, then twice as long each time up to 1,024 s. It establishes keys again once the server knows none of its cookies; after an establishment that gave no reading it waits 10 s, then half as long again each time up to 5 days. A server asking for it (`DENY`, `RSTR`) is polled no more.
+- Lazy as it is, `clock` starts at each boot of a machine that configures it.
+- Outside an owner session, `set` asks the owner ([evaluation](19-oversight.md#evaluation)). Wiring: the `rtc` role.
+
+A source's failure is a `net`, `nts` or `tls` code ([codes](16-network.md#codes), [codes](#codes)).
 
 ## `power`
 
@@ -219,7 +225,7 @@ On a machine with `nic` or a vsock device, the network stack and the egress gate
 
 ## `infer`
 
-Model inference. Its configuration `InferConfig { models: mem::List[Model] }` at `/sys/config/infer` names each model, `Model { name: text::String, server: Moniker, micros_per_1k_tokens: u64 }`, served by an instance implementing the `Infer` protocol of this section: an engine running on the machine, or an adapter that reaches a remote provider through its own `Egress` grant. Every output is `Untrusted`, labelled `model.<name>` ([origin labels](02-identifiers.md#origin-labels)); tokens and money are charged to the calling session ([budgets](18-link.md#budgets), [agent budgets](19-oversight.md#agent-budgets)).
+Model inference. Its configuration `InferConfig { models: mem::List[Model] }` at `/sys/config/infer` names each model, `Model { name: text::String, server: Moniker, micros_per_1k_tokens: u64 }`, its name a `MODEL_NAME` ([origin labels](02-identifiers.md#origin-labels)), served by an instance implementing the `Infer` protocol of this section: an engine running on the machine, or an adapter that reaches a remote provider through its own `Egress` grant. Every output is `Untrusted`, labelled `model.<name>` ([origin labels](02-identifiers.md#origin-labels)), which its caller gains ([origin sets](19-oversight.md#origin-sets)); tokens and money are charged to the calling session ([budgets](18-link.md#budgets), [agent budgets](19-oversight.md#agent-budgets)).
 
 | Operation | Arguments | Result | Failures | Reversibility |
 | --- | --- | --- | --- | --- |
@@ -269,3 +275,22 @@ NaN OS has no executables; link requests ([verbs](18-link.md#verbs)) replace the
 | `fsck`, `df`, `free` | `call store scrub()`, `call store stats()`, `get /live/memory` |
 | `date` | `call clock sources()` |
 | `ssh` | a link session over TCP ([network transports of the link](16-network.md#network-transports-of-the-link)) |
+
+## Codes
+
+| Code | Meaning | Section |
+| --- | --- | --- |
+| `nts.malformed` | an answer breaking RFC 8915 | [`clock`](#clock) |
+| `nts.refused` | a key establishment answered with an error or a warning | [`clock`](#clock) |
+| `nts.unsupported` | a server without NTPv4 or AEAD_AES_SIV_CMAC_256, or a critical record `clock` does not know | [`clock`](#clock) |
+| `nts.timeout` | no answer within 20 s to a key establishment, 5 s to a query | [`clock`](#clock) |
+| `nts.unsynchronized` | an NTP server without synchronized time | [`clock`](#clock) |
+| `nts.stopped` | an NTP server asking to be polled no more | [`clock`](#clock) |
+| `tls.malformed` | bytes breaking the form of TLS 1.3 | [`clock`](#clock) |
+| `tls.unexpected` | bytes breaking the order of TLS 1.3 | [`clock`](#clock) |
+| `tls.unsupported` | a server without X25519, `TLS_AES_128_GCM_SHA256` and `TLS_CHACHA20_POLY1305_SHA256`, or without the protocol asked for | [`clock`](#clock) |
+| `tls.forged` | a signature, tag or MAC that does not verify | [`clock`](#clock) |
+| `tls.unknown-authority` | a certificate no trusted authority issued | [`clock`](#clock) |
+| `tls.certificate-expired` | a certificate out of its validity by more than the clock's uncertainty | [`clock`](#clock) |
+| `tls.certificate-refused` | a certificate not made for the server's name or for this use | [`clock`](#clock) |
+| `tls.alert` | an alert of the server | [`clock`](#clock) |

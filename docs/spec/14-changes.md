@@ -107,6 +107,7 @@ A **forked run** runs, one level deep, a `call` or `redeliver` step's message, o
 - The fork's substitutes serve store reads and writes from the preview branch; its sends to other instances and the messages it sends itself through `Cx.send` and `Cx.after` become **held outputs**, and the keyed tasks it spawns **held spawns**, which never run; calls of class above `recorded` on its other capabilities are recorded and answered with the operation's `Unit` success, and a call whose result is not `Unit` ends the run with the fault `opaque` (requires [N27](22-nan.md#n27)).
 - A trap or an `Unhealthy` reply is a fault of the effect set and ends the run.
 - An instance holding a resource is never forked: a step targeting it takes its operation's declared class, and its effects are `Declared`.
+- An activation that needs a grant the plan makes live runs nothing: the effects of its step are `Declared`.
 - The forks' encoded states and the recorded inputs of one plan total at most 1 MiB (`PlanConfig.preview_bytes`); beyond, the preview fails with `plan.preview-too-large`.
 
 A forked run records its nondeterministic inputs:

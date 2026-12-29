@@ -228,5 +228,6 @@ A failure code is `family.name`. Each family belongs to one chapter, which lists
 | `journal` | [17 Observability](17-observability.md) |
 | `request`, `link`, `budget` | [18 The link](18-link.md) |
 | `policy`, `taint` | [19 Oversight](19-oversight.md) |
+| `nts`, `tls` | [20 Base instances](20-base.md) |
 
 Event kinds use the same form and families, and [Observability](17-observability.md) lists them all.

@@ -99,8 +99,9 @@ An **account** is the unit that CPU time, I/O and energy are charged to: one per
 
 - `clock` keeps wall time as monotonic time plus an offset, with an uncertainty ([time](02-identifiers.md#time)), and gives it through `WallClock` capabilities ([capability kinds](09-authority.md#capability-kinds)).
 - Its sources are the RTC, read at start with an uncertainty of 1 s; `set`, signed by the owner ([`clock`](20-base.md#clock)); and network time sources through `net` on a machine with `nic`.
-- The uncertainty grows by 50 µs per second since the last reading and drops to the reading's own with each new one.
+- The uncertainty grows by 50 µs per second since the last reading, counts what a slew has left, and drops to the reading's own with each new one. A reading of a network time source that is no more certain than the time kept changes nothing.
 - A correction smaller than 128 ms slews the offset at 500 µs per second; a larger one steps it. When a source with an uncertainty below 1 s moves the time by more than 1 s, `clock` writes the RTC.
+- Work awaiting a wall time wakes once a minute until it comes to compare it with the clock, so that a correction reaches it within a minute.
 - Neither clock changes with the store: no revert, merge or branch switch moves them.
 
 ### Resolution

@@ -271,7 +271,7 @@ A `lazy` instance enters `hibernated` without an image when it is created or its
 
 ## Forks
 
-A **fork** is a copy of an instance that the runner makes at quiescence for a [preview](14-changes.md#preview) or a [replay](17-observability.md#replay). It encodes the state and decodes it into a new domain, under the instance's bundle or the bundle a replay names, with an Env of recording substitutes (requires [N27](22-nan.md#n27)). A fork handles only the calls the preview or replay gives it. Its held effects are recorded and never released. It never checkpoints, never appears in `/live`, and ends with its preview or replay. An instance holding a resource is never forked.
+A **fork** is a copy of an instance that the runner makes at quiescence for a [preview](14-changes.md#preview) or a [replay](17-observability.md#replay). It encodes the state and decodes it into a new domain, under the instance's bundle or the bundle a replay names, with an Env of recording substitutes (requires [N27](22-nan.md#n27)). A fork handles only the calls the preview or replay gives it, with an Env like the instance's own, in which a grant revoked since confers nothing. Its held effects are recorded and never released. It never checkpoints, never appears in `/live`, and ends with its preview or replay. An instance holding a resource is never forked.
 
 ## Jobs
 
@@ -310,7 +310,7 @@ The runner builds the job's World from its specification:
 | `log` | the instance's log, written to `/journal/log` |
 | `stdio` | the job's streams |
 | `fs` | a `View` of the dir the grant named `fs` names, on the job's branch ([file views](11-store.md#file-views)) |
-| `net` | the egress gate under the job's `Egress` grants ([egress](16-network.md#egress-gate)) |
+| `net` | the egress gate under the job's `Egress` grants ([egress](16-network.md#egress-gate); requires [N72](22-nan.md#n72) in an isolated space) |
 | `caps` | `nanos::World` only: the ports of `wiring` and the capabilities of the other grants, looked up by their keys; a lookup naming no capability of the requested type fails with `instance.env-incomplete` |
 
 A field whose grant is absent denies every operation (requires [N65](22-nan.md#n65) for the clock in an isolated space). A host-compatible entry's `host::World` holds these fields except `caps`. A job whose bundle has provenance `agent` runs on a serial executor: one task at a time, its choices drawn from a generator seeded at its start, as on NaN's seeded scheduler ([NaN 22 §Seeded scheduler](https://github.com/nan-language/nan/blob/main/docs/spec/22-testing.md#seeded-scheduler)) (requires [N8](22-nan.md#n8), [N9](22-nan.md#n9)). Grants conferring `exec.parallel` give it the parallel executor, and `clock.fine` the nanosecond clock.

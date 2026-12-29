@@ -694,3 +694,30 @@ This chapter defines the features NaN OS requires of NaN beyond language 1 as th
 - **NaN OS requires:** the frames of a bundle's image lent with the job or instance whose start maps it, and the image unmapped and its frames given back once no job or instance of the space uses it.
 - **Chapters:** [04](04-kernel.md), [09](09-authority.md), [10](10-code.md).
 - **Issue:** [nan-language/nan#316](https://github.com/nan-language/nan/issues/316).
+
+## N72
+
+**Networks of a space's jobs.**
+
+- **Language 1:** the world of a job of an isolated space holds a denied network (NaN 14 §Jobs).
+- **NaN OS requires:** each job of a space reaching the network its kernel gives it, the space running on while an operation waits.
+- **Chapters:** [06](06-execution.md), [16](16-network.md).
+- **Issue:** [nan-language/nan#335](https://github.com/nan-language/nan/issues/335).
+
+## N73
+
+**Headers of a space's log lines.**
+
+- **Language 1:** a line a job or instance of an isolated space logs reaches its kernel under the header of the task that called `isolate` (NaN 14 §Jobs).
+- **NaN OS requires:** each line of a space reaching the core under the header of the task logging it.
+- **Chapters:** [17](17-observability.md).
+- **Issue:** [nan-language/nan#336](https://github.com/nan-language/nan/issues/336).
+
+## N74
+
+**Headers made up in a space.**
+
+- **Language 1:** a kernel makes each call of an isolated space under the header of the task making it, which `sys::run_headed` lets the space choose (NaN 14 §Component instances, NaN 26 §Headers).
+- **NaN OS requires:** each call of a space reaching the core under a header the core gave the job or instance making it.
+- **Chapters:** [07](07-communication.md).
+- **Issue:** [nan-language/nan#337](https://github.com/nan-language/nan/issues/337).
