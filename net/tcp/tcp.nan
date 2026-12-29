@@ -21,13 +21,25 @@ pub const CONNECT_MS: u64 = 15_000
 
 const GIVE_UP_MS: u64 = 120_000
 
-/// How long an acknowledgement waits for a second full segment, and how long `TIME-WAIT` lasts.
+/// How long an acknowledgement waits for a second full segment, how long `TIME-WAIT` lasts, how long `FIN-WAIT-2` waits for the peer's FIN, and the wait between two challenge acknowledgements.
 const DELAYED_ACK_MS: u64 = 40
 
 const TIME_WAIT_MS: u64 = 60_000
 
+const FIN_WAIT_MS: u64 = 60_000
+
+const CHALLENGE_MS: u64 = 500
+
+/// How long a timestamp of the peer keeps older ones out, 24 days as RFC 7323 §5.5 states.
+const STAMP_LIFE_MS: u64 = 2_073_600_000
+
 /// The duplicate acknowledgements that start fast retransmit.
 const DUPLICATE_THRESHOLD: u32 = 3
+
+/// The most pieces a connection holds of the data received ahead of the next byte expected, and the most runs of SACKed bytes it keeps.
+const MOST_AHEAD: usize = 4_096
+
+const MOST_SACKED: usize = 1_024
 
 /// A connection's state.
 pub closed enum State derives Copy, Eq, Render, Encode {
@@ -62,11 +74,16 @@ pub closed struct Outgoing derives Encode {
     pub data: mem::Bytes
 } Outgoing
 
-/// Data received ahead of the next expected byte, from `seq`.
+/// Data received ahead of the next byte expected, from `seq`.
 pub closed struct Ahead derives Encode {
     pub seq: u32
     pub data: Untrusted[mem::Bytes]
 } Ahead
+
+/// The sequence number after the piece's last byte.
+fn Ahead.end(self) -> u32 {
+    return self.seq.wrapping_add(u32.truncate(self.data.byte_len()))
+} Ahead.end
 
 /// A segment being timed for a round-trip sample without timestamps: the sequence number acknowledging it and when it went out.
 pub closed struct Timing derives Copy, Eq, Encode {
@@ -74,7 +91,15 @@ pub closed struct Timing derives Copy, Eq, Encode {
     pub sent_ms: u64
 } Timing
 
-/// A connection: its state and how it ended; what it sends, from its first unacknowledged byte `una`, the next it sends `next` and the peer's window, the highest it sent `sent_max`, with the bytes from `una` it holds, whether its SYN and FIN went out and where its FIN lies; what it receives, from the next byte `received` expected, with the bytes it holds in order for reads and those ahead, and whether an acknowledgement must go out now; the MSS, scales, SACK and timestamps the handshake agreed; and its congestion control, recovery and timers, deadlines in monotonic milliseconds.
+/// A connection: its state and how it ended.
+///
+/// What it sends: its first unacknowledged byte `una`, the next it sends `next` and the highest it sent `sent_max`, the peer's window, the largest it stated and the segment that stated it, the bytes from `una` it holds, and whether its SYN and FIN went out and where its FIN lies.
+///
+/// What it receives: the next byte `received` expected, the last acknowledgement sent and the end of the window it told, the bytes in order for reads and whether its holder still reads, the pieces held ahead with the start of the latest, where a FIN lies ahead, and whether an acknowledgement must go out now and when a challenge may again.
+///
+/// The MSS, options included, the scales, SACK and timestamps the handshake agreed, with the peer's most recent timestamp and when it came.
+///
+/// Its congestion control and recovery, from `hole_from` the bytes not sent again and `settled` the highest byte sent when the last retransmission timeout went, and its timers, in monotonic milliseconds: `linger_until` ends `TIME-WAIT` and `FIN-WAIT-2`.
 pub closed struct Connection derives Encode {
     pub state: State
     pub ending: Option[Ending]
@@ -83,6 +108,7 @@ pub closed struct Connection derives Encode {
     pub next: u32
     pub sent_max: u32
     pub peer_window: u32
+    pub largest_window: u32
     pub window_seq: u32
     pub window_ack: u32
     pub sending: Queue
@@ -92,33 +118,41 @@ pub closed struct Connection derives Encode {
     pub fin_at: Option[u32]
     pub initial_receive: u32
     pub received: u32
-    pub readable: mem::List[Untrusted[mem::Bytes]]
-    pub readable_bytes: u32
+    pub last_ack: u32
+    pub told_end: u32
+    pub readable: Inbox
+    pub reading: bool
     pub ahead: mem::List[Ahead]
-    pub ahead_bytes: u32
+    pub latest_ahead: u32
     pub fin_received: bool
+    pub fin_ahead: Option[u32]
     pub ack_now: bool
+    pub challenge_from: u64
     pub mss: u32
     pub send_scale: u8
     pub receive_scale: u8
     pub sack: bool
     pub stamps: bool
     pub recent_stamp: u32
+    pub stamped_ms: u64
     pub congestion: Cubic
     pub dup_acks: u32
     pub recovery: Option[u32]
     pub hole_from: u32
+    pub settled: u32
     pub sacked: mem::List[frames::Block]
     pub timing: Option[Timing]
     pub srtt_ms: u64
     pub rttvar_ms: u64
     pub rto_ms: u64
+    pub last_sent_ms: u64
     pub retransmit_at: Option[u64]
     pub retransmitting_since: Option[u64]
     pub ack_due: Option[u64]
     pub unacked_segments: u32
     pub persist_at: Option[u64]
-    pub time_wait_until: Option[u64]
+    pub probes: u32
+    pub linger_until: Option[u64]
     pub connect_by: Option[u64]
 } Connection
 
@@ -131,6 +165,21 @@ pub fn before(seq: u32, than: u32) -> bool {
 pub fn at_or_after(seq: u32, than: u32) -> bool {
     return not before(seq, than)
 } at_or_after
+
+/// The earlier and the later of two numbers in sequence space.
+fn earlier(left: u32, right: u32) -> u32 {
+    return match before(right, than: left) {
+        true => right
+        false => left
+    }
+} earlier
+
+fn later(left: u32, right: u32) -> u32 {
+    return match before(left, than: right) {
+        true => right
+        false => left
+    }
+} later
 
 /// The MSS of a path of MTU `mtu` for `v4` or IPv6: the MTU less the IP and TCP headers.
 pub fn mss_of(mtu: u32, v4: bool) -> u32 {
@@ -149,7 +198,7 @@ fn Connection.fresh(
     now: u64,
     alloc: mem::Alloc,
     ) -> Connection {
-    return Connection(state: state, ending: None, initial_send: initial, una: initial, next: initial, sent_max: initial, peer_window: 0, window_seq: 0, window_ack: 0, sending: Queue.empty(alloc), syn_out: false, fin_queued: false, fin_sent: false, fin_at: None, initial_receive: 0, received: 0, readable: mem::List.empty(alloc), readable_bytes: 0, ahead: mem::List.empty(alloc), ahead_bytes: 0, fin_received: false, ack_now: false, mss: mss, send_scale: 0, receive_scale: 0, sack: false, stamps: false, recent_stamp: 0, congestion: Cubic.fresh(mss), dup_acks: 0, recovery: None, hole_from: initial, sacked: mem::List.empty(alloc), timing: None, srtt_ms: 0, rttvar_ms: 0, rto_ms: INITIAL_RTO_MS, retransmit_at: None, retransmitting_since: None, ack_due: None, unacked_segments: 0, persist_at: None, time_wait_until: None, connect_by: None)
+    return Connection(state: state, ending: None, initial_send: initial, una: initial, next: initial, sent_max: initial, peer_window: 0, largest_window: 0, window_seq: 0, window_ack: 0, sending: Queue.empty(alloc), syn_out: false, fin_queued: false, fin_sent: false, fin_at: None, initial_receive: 0, received: 0, last_ack: 0, told_end: 0, readable: Inbox.empty(alloc), reading: true, ahead: mem::List.empty(alloc), latest_ahead: 0, fin_received: false, fin_ahead: None, ack_now: false, challenge_from: 0, mss: mss, send_scale: 0, receive_scale: 0, sack: false, stamps: false, recent_stamp: 0, stamped_ms: now, congestion: Cubic.fresh(mss), dup_acks: 0, recovery: None, hole_from: initial, settled: initial, sacked: mem::List.empty(alloc), timing: None, srtt_ms: 0, rttvar_ms: 0, rto_ms: INITIAL_RTO_MS, last_sent_ms: now, retransmit_at: None, retransmitting_since: None, ack_due: None, unacked_segments: 0, persist_at: None, probes: 0, linger_until: None, connect_by: None)
 } Connection.fresh
 
 /// An active open with initial sequence `initial` by a sender whose path allows segments of `mss` bytes, at the monotonic time `now`: `SYN-SENT`, its SYN offering the MSS, window scaling, SACK and timestamps, established by `deadline` at the latest.
@@ -175,32 +224,37 @@ pub fn Connection.accept(
     alloc: mem::Alloc,
     ) -> Connection {
     var connection = Connection.fresh(state: State.SynReceived, initial, mss, now, alloc)
-    mut connection.take_syn(syn)
+    mut connection.take_syn(syn, now)
     connection.connect_by = Some(now + CONNECT_MS)
     return connection
 } Connection.accept
 
 /// A connection a SYN cookie established: `ESTABLISHED` from the handshake's last ACK `ack`, the cookie's MSS `mss`, without the options the cookie does not keep.
 pub fn Connection.of_cookie(ack: frames::Segment, mss: u32, now: u64, alloc: mem::Alloc) -> Connection {
-    let initial = ack.ack.wrapping_sub(1)
-    var connection = Connection.fresh(state: State.Established, initial, mss, now, alloc)
+    var connection = Connection.fresh(state: State.Established, initial: ack.ack.wrapping_sub(1), mss, now, alloc)
     connection.una = ack.ack
     connection.next = ack.ack
     connection.sent_max = ack.ack
     connection.hole_from = ack.ack
+    connection.settled = ack.ack
     connection.syn_out = true
     connection.initial_receive = ack.seq.wrapping_sub(1)
     connection.received = ack.seq
+    connection.last_ack = ack.seq
+    connection.told_end = ack.seq.wrapping_add(0xFFFF)
     connection.peer_window = u32.widen(ack.window)
+    connection.largest_window = connection.peer_window
     connection.window_seq = ack.seq
     connection.window_ack = ack.ack
     return connection
 } Connection.of_cookie
 
 /// Takes what the peer's SYN states: its initial sequence, its MSS bounding ours, and the options both ends then use.
-fn Connection.take_syn(mut self, syn: frames::Segment) {
+fn Connection.take_syn(mut self, syn: frames::Segment, now: u64) {
     self.initial_receive = syn.seq
     self.received = syn.seq.wrapping_add(1)
+    self.last_ack = self.received
+    self.told_end = self.received
     let offered = match syn.options.mss {
         Some(mss) => u32.widen(mss)
         None => DEFAULT_MSS
@@ -223,11 +277,13 @@ fn Connection.take_syn(mut self, syn: frames::Segment) {
         Some(stamps) => {
             self.stamps = true
             self.recent_stamp = stamps.value
+            self.stamped_ms = now
         }
         None => {
         }
     }
     self.peer_window = u32.widen(syn.window)
+    self.largest_window = self.peer_window
     self.window_seq = syn.seq
     self.congestion = Cubic.fresh(self.mss)
 } Connection.take_syn
@@ -259,56 +315,93 @@ pub fn Connection.room(self) -> u32 {
     return BUFFER_BYTES - self.sending.length
 } Connection.room
 
-/// Ends the sending side: a FIN follows the data held.
-pub fn Connection.close(mut self) {
+/// Closes the connection for its holder: a FIN follows the data held, what waits to be read is dropped, and data the peer still sends resets it.
+pub fn Connection.close(mut self, alloc: mem::Alloc) {
     if self.sends() {
         self.fin_queued = true
     }
+    self.reading = false
+    self.readable = Inbox.empty(alloc)
 } Connection.close
 
-/// Up to `max` bytes received in order, taken from the buffer; none while none waits.
+/// Up to `max` bytes received in order, taken from the buffer, none while none waits; an acknowledgement goes out once their room doubles the window the peer knows of.
 pub fn Connection.read(mut self, max: u32, alloc: mem::Alloc) -> Untrusted[mem::Bytes] {
-    var taken = Untrusted.of(mem::Bytes.empty(alloc))
-    while self.readable.len() > 0 and u32.truncate(taken.byte_len()) < max {
-        let left = usize.widen(max) - taken.byte_len()
-        let chunk = mut self.readable.remove(0)
-        if chunk.byte_len() <= left {
-            mut taken.append(chunk.view())
-            continue
-        }
-        let Some(parts) = chunk.view().split_at(left) else {
-            break
-        }
-        mut taken.append(parts.head)
-        var rest = Untrusted.of(mem::Bytes.empty(alloc))
-        mut rest.append(parts.tail)
-        mut self.readable.insert(0, value: take rest)
+    let taken = mut self.readable.read(max, alloc)
+    let told = self.told_window()
+    if not self.fin_received and self.receive_room() >= (2 * told).max(told + self.mss) {
+        self.ack_now = true
     }
-    self.readable_bytes -= u32.truncate(taken.byte_len())
     return taken
 } Connection.read
 
 /// Whether a read gives something now: bytes wait, or the peer closed its side, or the connection ended.
 pub fn Connection.has_input(self) -> bool {
-    return self.readable_bytes > 0 or self.fin_received or self.ending.is_some()
+    return self.readable.length > 0 or self.fin_received or self.ending.is_some()
 } Connection.has_input
 
 /// Whether the connection holds no state worth keeping: it ended.
 pub fn Connection.ended(self) -> bool = self.state == State.Closed
 
-/// The bytes the connection may still receive: its buffer's room past what it holds in order and ahead.
-pub fn Connection.receive_room(self) -> u32 {
-    return BUFFER_BYTES.saturating_sub(self.readable_bytes + self.ahead_bytes)
+/// The bytes the connection may still receive past the next byte expected: its buffer's room, which the pieces held ahead lie in.
+fn Connection.receive_room(self) -> u32 {
+    return BUFFER_BYTES.saturating_sub(self.readable.length)
 } Connection.receive_room
 
-/// The window field of the connection's next segment: its room, scaled once the handshake agreed scaling, never on a SYN.
-pub fn Connection.window_field(self, syn: bool) -> u16 {
-    var room = self.receive_room()
-    if not syn {
-        room = room >> u32.widen(self.receive_scale)
+/// The bytes of the window last told that the peer has not filled.
+fn Connection.told_window(self) -> u32 {
+    if before(self.told_end, than: self.received) {
+        return 0
     }
-    return u16.truncate(room.min(0xFFFF))
+    return self.told_end.wrapping_sub(self.received)
+} Connection.told_window
+
+/// The window field of the connection's next segment, scaled as the handshake agreed: its room once the window's end moves by a segment, else the window last told, as RFC 9293 §3.8.6.2.2 avoids silly windows.
+fn Connection.window_field(self) -> u16 {
+    let unit = 1u32 << u32.widen(self.receive_scale)
+    let room = self.receive_room()
+    let told = self.told_window()
+    if room >= told + self.mss {
+        return u16.saturate(room / unit)
+    }
+    let kept = (told + unit - 1) / unit
+    if kept * unit > room {
+        return u16.saturate(told / unit)
+    }
+    return u16.saturate(kept)
 } Connection.window_field
+
+/// The most data a segment of `options` carries: the MSS less its options, as RFC 6691 counts it.
+fn Connection.segment_bytes(self, options: frames::Options) -> u32 {
+    return self.mss.saturating_sub(u32.truncate(frames::options_length(options))).max(1)
+} Connection.segment_bytes
+
+/// The sequence number of a segment without data: the highest sent, held within the peer's window so that the peer takes it.
+pub fn Connection.bare_seq(self) -> u32 {
+    return earlier(self.sent_max, right: self.una.wrapping_add(self.peer_window))
+} Connection.bare_seq
+
+/// Takes `mss` when it is under the connection's, as a path's smaller MTU gives it: what went out unacknowledged goes again in segments the path lets through.
+pub fn Connection.lower(mut self, mss: u32) {
+    if mss >= self.mss {
+        return
+    }
+    self.mss = mss
+    self.congestion.mss = mss
+    if self.state != State.SynSent and self.state != State.SynReceived and self.state != State.Closed {
+        mut self.resend_all()
+    }
+} Connection.lower
+
+/// Goes back to the first unacknowledged byte, so that everything from it goes out again.
+fn Connection.resend_all(mut self) {
+    self.timing = None
+    self.recovery = None
+    self.dup_acks = 0
+    mut self.sacked.truncate(0)
+    self.next = self.una
+    self.hole_from = self.una
+    self.fin_sent = false
+} Connection.resend_all
 
 /// Moves the connection to `CLOSED`, ending as `ending` when nothing ended it yet, its timers stopped.
 pub fn Connection.end(mut self, ending: Ending) {
@@ -319,13 +412,13 @@ pub fn Connection.end(mut self, ending: Ending) {
     self.retransmit_at = None
     self.ack_due = None
     self.persist_at = None
-    self.time_wait_until = None
+    self.linger_until = None
     self.connect_by = None
 } Connection.end
 
 /// The earliest deadline of the connection's timers, `None` when none runs.
 pub fn Connection.deadline(self) -> Option[u64] {
-    return sooner(sooner(sooner(self.retransmit_at, right: self.ack_due), right: sooner(self.persist_at, right: self.time_wait_until)), right: self.connect_by)
+    return sooner(sooner(sooner(self.retransmit_at, right: self.ack_due), right: sooner(self.persist_at, right: self.linger_until)), right: self.connect_by)
 } Connection.deadline
 
 fn sooner(left: Option[u64], right: Option[u64]) -> Option[u64] {
