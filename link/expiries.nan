@@ -1,0 +1,230 @@
+//! What expires: at its expiry, at its delegator's removal and at the revocation of its delegator's key, a child is removed with its own children and their grants, and at its expiry or once its parent is gone a grant with every grant descending from it.
+
+/// The principal records `/sys/principals` holds a scan at once.
+const PRINCIPALS_SCANNED: u32 = 256
+
+/// A principal record and its name.
+struct NamedRecord {
+    name: text::String
+    record: os::PrincipalRecord
+} NamedRecord
+
+/// Has a keyed task remove the children and the grants whose time came, now and at each expiry among the others.
+fn Linker.sweep_expired(mut self, mut env: Env, mut cx: sys::Cx[LinkSession]) {
+    let tree = env.tree
+    let events = env.events
+    let clock = env.clock
+    let wall = env.wall
+    let alloc = env.alloc
+    mut cx.spawn(key: SWEEPING, run: fn(out: sys::Outbox[LinkSession]) fails task::Cancelled uses wait limits stack 65_536 {
+        loop {
+            let Some(next) = try await swept(tree, events, now_utc: now_utc_ns(wall, clock), alloc) else {
+                return
+            }
+            try await wall.sleep_until(next, clock)
+        }
+    })
+} Linker.sweep_expired
+
+/// Removes in one commit, as the link, the children `lapsed_children` names at the UTC time `now_utc` and the grants `lapsed_grants` does, adding an audit entry `revoke` of the grants each child held and of each other grant; gives the earliest expiry among the children and the grants left.
+fn swept(tree: store::service::View, events: journal::Source, now_utc: i64, alloc: mem::Alloc) -> Option[i64] fails task::Cancelled uses wait {
+    let records = try await principal_records(tree, alloc)
+    let held = match try await grants_of(tree, alloc) {
+        Ok(found) => found
+        Err(_) => mem::List[Held].empty(alloc)
+    }
+    let children = lapsed_children(records, now_utc, alloc)
+    let grants = lapsed_grants(held, children, now_utc, alloc)
+    var next: Option[i64] = None
+    for each in records {
+        if each.record.parent.is_some() and not named_among(children, name: each.name.as_str()) {
+            next = sooner(next, other: each.record.expires_utc_ns)
+        }
+    }
+    for each in held {
+        if not grants.contains(each.number) {
+            next = sooner(next, other: each.grant.caveats.expires_utc_ns)
+        }
+    }
+    if children.len() == 0 and grants.len() == 0 {
+        return next
+    }
+    var writes = mem::List[store::Write].empty(alloc)
+    for name in children {
+        mut writes.push(store::Write.Delete(path: ident::Path(text: principal_path(name.as_str(), alloc))))
+        var effect = mem::Bytes.empty(alloc)
+        for each in held {
+            if each.grant.holder.text.as_str() == name.as_str() {
+                mem::wire::Codec[os::Grant].encode(each.grant, out: mut effect)
+            }
+        }
+        discard try await events.audit(revoking(effect: ident::HashValue.of_content(effect.view()), alloc), alloc)
+    }
+    for each in held {
+        if not grants.contains(each.number) {
+            continue
+        }
+        mut writes.push(store::Write.Delete(path: ident::Path(text: grant_path(each.number, alloc))))
+        if not named_among(children, name: each.grant.holder.text.as_str()) {
+            discard try await events.audit(revoking(effect: hash_of(each.grant, alloc), alloc), alloc)
+        }
+    }
+    let transaction = store::Transaction(base: None, reads: mem::List.empty(alloc), expects: mem::List.empty(alloc), writes: take writes, key: None, plan: None, intent: Some(text::String.of("expiry", alloc)))
+    match attempt await tree.commit(take transaction, typed: true, alloc) {
+        Err(store::service::ViewError.Cancelled(cancelled)) => fail cancelled
+        else => {
+        }
+    }
+    return next
+} swept
+
+/// The names of the children among `records` whose expiry passed by the UTC time `now_utc`, or whose delegator has no record or no key, with their own children.
+fn lapsed_children(records: mem::List[NamedRecord], now_utc: i64, alloc: mem::Alloc) -> mem::List[text::String] {
+    var lapsed = mem::List[text::String].empty(alloc)
+    var growing = true
+    while growing {
+        growing = false
+        for each in records {
+            let Some(parent) = each.record.parent else {
+                continue
+            }
+            if named_among(lapsed, name: each.name.as_str()) {
+                continue
+            }
+            let orphaned = match records.position(fn(other: NamedRecord) => other.name.as_str() == parent.text.as_str()) {
+                Some(at) => records[at].record.key.is_none() or named_among(lapsed, name: parent.text.as_str())
+                None => true
+            }
+            if orphaned or has_come(each.record.expires_utc_ns, now_utc) {
+                mut lapsed.push(text::String.of(each.name.as_str(), alloc))
+                growing = true
+            }
+        }
+    }
+    return lapsed
+} lapsed_children
+
+/// The numbers of the grants among `held` that `children` hold, whose parent is not among them or whose expiry passed by the UTC time `now_utc`, and of every grant descending from them.
+fn lapsed_grants(held: mem::List[Held], children: mem::List[text::String], now_utc: i64, alloc: mem::Alloc) -> mem::Set[u64] {
+    var lapsed = mem::Set[u64].empty(alloc)
+    for each in held {
+        let orphaned = match each.grant.parent {
+            Some(parent) => held.position(fn(other: Held) => other.number == parent).is_none()
+            None => false
+        }
+        if orphaned or named_among(children, name: each.grant.holder.text.as_str()) or has_come(each.grant.caveats.expires_utc_ns, now_utc) {
+            discard mut lapsed.insert(each.number)
+        }
+    }
+    add_descendants(mut lapsed, held)
+    return lapsed
+} lapsed_grants
+
+fn named_among(names: mem::List[text::String], name: Str) -> bool {
+    return names.position(fn(each: text::String) => each.as_str() == name).is_some()
+} named_among
+
+/// Whether the expiry `expires`, if any, passed by the UTC time `now_utc`.
+fn has_come(expires: Option[i64], now_utc: i64) -> bool {
+    return match expires {
+        Some(at) => at <= now_utc
+        None => false
+    }
+} has_come
+
+/// The earlier of the times `known` and `other`.
+fn sooner(known: Option[i64], other: Option[i64]) -> Option[i64] {
+    let Some(at) = other else {
+        return known
+    }
+    return match known {
+        Some(before) => Some(before.min(at))
+        None => other
+    }
+} sooner
+
+/// The audit entry of a removal by the link of grants whose hash is `effect`.
+fn revoking(effect: ident::HashValue, alloc: mem::Alloc) -> journal::Audited {
+    return journal::Audited(principal: ident::Principal(text: text::Fixed[64].of("system")), session: None, taint: mem::List.empty(alloc), operation: text::String.of("revoke", alloc), plan: None, rule: None, approval: None, effect: effect, result: journal::AuditResult.Ok)
+} revoking
+
+/// The records of `/sys/principals` with their names.
+fn principal_records(tree: store::service::View, alloc: mem::Alloc) -> mem::List[NamedRecord] fails task::Cancelled uses wait {
+    var found = mem::List[NamedRecord].empty(alloc)
+    var from = text::String.empty(alloc)
+    loop {
+        let nodes = match first attempt await tree.scan(ident::Path(text: text::String.of("/sys/principals", alloc)), from: text::String.of(from.as_str(), alloc), to: text::String.empty(alloc), limit: PRINCIPALS_SCANNED, alloc) {
+            Ok(scanned) => scanned
+            Err(store::service::ViewError.Cancelled(cancelled)) => fail cancelled
+            Err(_) => return found
+        }
+        var read: u32 = 0
+        for node in take nodes {
+            let path = node.path.text.as_str()
+            let name = part_of(path, start: last_slash(path).value_or(0) + 1, end: path.byte_len(), alloc)
+            if name.as_str() == from.as_str() {
+                continue
+            }
+            read += 1
+            from = text::String.of(name.as_str(), alloc)
+            let Some(value) = node.value else {
+                continue
+            }
+            match principal_record_of(value.view(), alloc) {
+                Some(record) => mut found.push(NamedRecord(name: take name, record: take record))
+                None => {
+                }
+            }
+        }
+        if read == 0 {
+            return found
+        }
+    }
+} principal_records
+
+validator fn principal_record_of(raw: Untrusted[Slice[u8]], alloc: mem::Alloc) -> Option[os::PrincipalRecord] {
+    return match attempt mem::wire::Codec[os::PrincipalRecord].decode(raw, alloc) {
+        Ok(record) => Some(take record)
+        Err(_) => None
+    }
+} principal_record_of
+
+test children_and_grants_lapse_with_what_descends_from_them for lapsed_grants {
+    let alloc = testing::world().alloc
+    var records = mem::List[NamedRecord].empty(alloc)
+    mut records.push(named_record("human.ann", parent: None, expires: None, alloc))
+    mut records.push(named_record("human.ann.brief", parent: Some("human.ann"), expires: Some(10), alloc))
+    mut records.push(named_record("human.ann.brief.c1", parent: Some("human.ann.brief"), expires: Some(30), alloc))
+    mut records.push(named_record("human.ann.helper", parent: Some("human.ann"), expires: Some(20), alloc))
+    let children = lapsed_children(records, now_utc: 10, alloc)
+    expect children.len() == 2 and children[0].as_str() == "human.ann.brief" and children[1].as_str() == "human.ann.brief.c1"
+    var held = mem::List[Held].empty(alloc)
+    mut held.push(lapsing("human.ann", number: 1, parent: None, expires: None, alloc))
+    mut held.push(lapsing("human.ann.brief.c1", number: 2, parent: Some(1), expires: Some(30), alloc))
+    mut held.push(lapsing("inst.app", number: 3, parent: Some(1), expires: Some(10), alloc))
+    mut held.push(lapsing("inst.app.part", number: 4, parent: Some(3), expires: None, alloc))
+    mut held.push(lapsing("human.ann.helper", number: 5, parent: Some(1), expires: Some(20), alloc))
+    mut held.push(lapsing("inst.app", number: 7, parent: Some(6), expires: None, alloc))
+    let grants = lapsed_grants(held, children, now_utc: 10, alloc)
+    expect grants.len() == 4 and grants.contains(2) and grants.contains(3) and grants.contains(4) and grants.contains(7)
+} children_and_grants_lapse_with_what_descends_from_them
+
+/// The record of the principal `name`, a child of `parent` when given.
+fn named_record(name: Str, parent: Option[Str], expires: Option[i64], alloc: mem::Alloc) -> NamedRecord {
+    let delegator = match parent {
+        Some(text) => Some(ident::Principal(text: text::Fixed[64].of(text)))
+        None => None
+    }
+    return NamedRecord(name: text::String.of(name, alloc), record: os::PrincipalRecord(key: Some(Array[u8, 32].filled(1)), former: mem::List.empty(alloc), parent: take delegator, expires_utc_ns: expires))
+} named_record
+
+/// A grant to `holder` under the grant `parent` until `expires`.
+fn lapsing(
+    holder: Str,
+    number: u64,
+    parent: Option[u64],
+    expires: Option[i64],
+    alloc: mem::Alloc,
+    ) -> Held {
+    return Held(number: number, grant: os::Grant(holder: ident::Principal(text: text::Fixed[64].of(holder)), object: os::Object.Random, rights: mem::Set.empty(alloc), caveats: os::Caveats(budget: None, expires_utc_ns: expires, ask: false), parent: parent, granted_by: ident::CommitId(number: 1)))
+} lapsing

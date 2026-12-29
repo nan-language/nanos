@@ -171,7 +171,7 @@ pub closed enum Right derives Copy, Eq, Ord, Encode {
 - A right is written `<object>.<right>` in lower case in policy rules and output: `tree.write`, `exec.parallel`, `clock.fine`.
 - `Tree`: `read` covers reads, queries, diffs, history and watches, on every path except `/state/keys`; `write` covers writes and deletes, and `admin` branches, merges and pins ([branches](11-store.md#branches)); neither covers `/sys`, `/state`, `/live`, `/journal` or `/history`, whose nodes their owning operations write. `secret-read` lets a `View` held in an isolated space read the plaintext of secret records ([secret records](11-store.md#secret-records)).
 - `Instance`: `spawn` creates and deletes specs, `lifecycle` starts, stops, hibernates and wakes, `update` changes bundles, `grants`, `wiring` and `/sys/config` records, and `read` reads specs, configuration, `/state` and `/live/instances`.
-- `destination` is a host name; `*.` and a domain, matching its subdomains; or an address with a prefix length (`10.0.0.0/8`, `fd00::/8`). A host pattern matches flows opened by name, an address pattern the peer address.
+- `destination` is a host name in lower case; `*.` and a domain, matching its subdomains; or an address with a prefix length (`10.0.0.0/8`, `fd00::/8`); any other text is refused (`schema.invalid`). A host pattern matches flows opened by name, an address pattern the peer address.
 
 ### Caveats
 
@@ -227,7 +227,8 @@ A child expires `expires_s` after its delegation, by default 24 hours (`AuthConf
 A plan step `revoke g<n>` removes the grant and every grant descending from it, in one commit.
 
 - The core keeps one **root entry** per live grant, and every capability minted from the grant derives from it. The core revokes the root entries of a commit's removed grants before the commit is acknowledged, so no capability check starting after the acknowledgement passes: every copy of those capabilities is stale at once ([NaN 14 §Revocation](https://github.com/nan-language/nan/blob/main/docs/spec/14-authority.md#revocation)).
-- The core [awaits](08-scheduling.md#wall-clock) the earliest expiry among live grants, except on an [idle machine](08-scheduling.md#idle-machine), whose next wake-up first revokes the grants whose expiry passed. When the wall clock's time plus its uncertainty reaches a grant's expiry, the core revokes its root entry and its descendants', and `supervisor` commits their removal as `system`. At boot, grants past their expiry are removed before any capability is minted.
+- The core [awaits](08-scheduling.md#wall-clock) the earliest expiry among live grants, except on an [idle machine](08-scheduling.md#idle-machine), whose next wake-up first revokes the grants whose expiry passed. When the wall clock's time plus its uncertainty reaches a grant's expiry, the core revokes its root entry and its descendants', and `link` commits their removal as `system`. At boot, grants past their expiry are removed before any capability is minted.
+- A grant whose parent is not in the tree, as when a revert restores a grant after the removal of its parent, is not live, and `link` removes it as an expired one.
 - An instance keeps running when a capability in its Env goes stale; operations through it fail, and its next start fails as [starting](06-execution.md#starting) states unless its spec changes.
 - When the grant is live again, as after the `undo` of a freeze, an [Env rebuild](06-execution.md#instance-specifications) gives the instance its capabilities back, or, when it is `failed`, it starts; a job goes on without them.
 - Each removal emits `auth.revoked` and is an entry of the [audit chain](17-observability.md#audit-chain).

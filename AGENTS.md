@@ -14,7 +14,7 @@ Only what an agent needs to place a change correctly. The why is in ADRs.
 
 | Path | Holds |
 | --- | --- |
-| `ident/` | The `ident` package: the names, identifiers, hashes and times of NaN OS records |
+| `ident/` | The `ident` package: the names, identifiers, addresses, hashes and times of NaN OS records |
 | `bootfmt/` | The `bootfmt` package: the boot record with the loader's choice among generations, the handoff record, the kernel image and the generation manifest |
 | `acpi/` | The `acpi` package: the ACPI tables NaN OS reads |
 | `crypto/` | The `crypto` package: on secret values, ChaCha20-Poly1305, XChaCha20-Poly1305, AES-GCM and AES-SIV sealing and opening, BLAKE3 key derivation, BLAKE2s, SHA-2, X25519, the Noise_IK handshake and Argon2id; the verification of RSA and ECDSA signatures |
