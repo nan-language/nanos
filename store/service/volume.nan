@@ -16,10 +16,10 @@ pub closed struct Volume derives Copy {
 impl Volume: disk::Device
 
 /// The volume behind `port`'s unit 0, its calls drawn through `transport`, `store.no-volume` when its blocks do not tile a store block or it is read-only, `store.io` when it does not answer.
-pub fn Volume.of(port: os::Port[devices::Block], transport: mem::Alloc, alloc: mem::Alloc) -> Volume fails store::StoreError uses wait {
+pub fn Volume.of(port: os::Port[devices::Block], transport: mem::Alloc) -> Volume fails store::StoreError uses wait {
     var call = sys::Encoded.empty(transport)
     let reply = sys::Wire[devices::Block].info(mut call, unit: 0)
-    let info = match first attempt await port.call(take call, reply, alloc) {
+    let info = match first attempt await port.call(take call, reply, alloc: transport) {
         Ok(info) => info
         Err(os::PortError.Cancelled(cancelled)) => fail cancelled
         Err(_) => fail store::StoreError.Io
@@ -55,7 +55,7 @@ pub fn Volume.read(self, block: u64, count: u32, alloc: mem::Alloc) -> Untrusted
         }
         var call = sys::Encoded.empty(self.transport)
         let reply = sys::Wire[devices::Block].read(mut call, unit: 0, block: (block + u64.widen(done)) * self.spans, count: u32.fit(u64.widen(part) * self.spans))
-        let read = try answer(attempt await self.port.call(take call, reply, alloc))
+        let read = try answer(attempt await self.port.call(take call, reply, alloc: self.transport))
         mut bytes.append(read.view())
         done += part
     }
@@ -73,7 +73,7 @@ pub fn Volume.write(self, block: u64, take data: mem::Bytes, alloc: mem::Alloc) 
         let piece = disk::copy_range(data.view(), at, count: part, alloc: self.transport)
         var call = sys::Encoded.empty(self.transport)
         let reply = sys::Wire[devices::Block].write(mut call, unit: 0, block: (block + u64.widen(at / disk::BLOCK_BYTES)) * self.spans, data: take piece, fua: false)
-        try answer(attempt await self.port.call(take call, reply, alloc))
+        try answer(attempt await self.port.call(take call, reply, alloc: self.transport))
         at += part
     }
 } Volume.write
@@ -81,13 +81,13 @@ pub fn Volume.write(self, block: u64, take data: mem::Bytes, alloc: mem::Alloc) 
 pub fn Volume.flush(self, alloc: mem::Alloc) fails disk::DeviceFailure uses wait {
     var call = sys::Encoded.empty(self.transport)
     let reply = sys::Wire[devices::Block].flush(mut call, unit: 0)
-    try answer(attempt await self.port.call(take call, reply, alloc))
+    try answer(attempt await self.port.call(take call, reply, alloc: self.transport))
 } Volume.flush
 
 pub fn Volume.discard_blocks(self, block: u64, count: u32, alloc: mem::Alloc) fails disk::DeviceFailure uses wait {
     var call = sys::Encoded.empty(self.transport)
     let reply = sys::Wire[devices::Block].discard_blocks(mut call, unit: 0, block: block * self.spans, count: u32.fit(u64.widen(count) * self.spans))
-    try answer(attempt await self.port.call(take call, reply, alloc))
+    try answer(attempt await self.port.call(take call, reply, alloc: self.transport))
 } Volume.discard_blocks
 
 /// A call's result, or `Io` for any failure but a cancellation.
@@ -98,3 +98,68 @@ fn answer[T](take outcome: Result[T, os::PortError[devices::DeviceError]]) -> T 
         Err(_) => fail disk::DeviceFailure.Io
     }
 } answer
+
+/// Answers each call as done until no sender is left.
+fn acknowledge(take calls: task::Receiver[os::Call], alloc: mem::Alloc) fails task::Cancelled uses wait {
+    let done: Result[Unit, devices::DeviceError] = Ok(Unit)
+    var receiver = calls
+    loop {
+        let Some(os::Call(hash: _, encoded: _, reply: asked, lease: lease, header: _)) = try await mut receiver.receive() else {
+            return
+        }
+        var bytes = mem::Bytes.empty(alloc)
+        mem::wire::Codec[Result[Unit, devices::DeviceError]].encode(done, out: mut bytes)
+        try await take lease.end(reply: take asked, answer: os::Answer.Replied(plain(take bytes, alloc)))
+    }
+} acknowledge
+
+/// Flushes the volume behind `port` 64 times, keeping 4 KiB more with each, and gives what the cell those are drawn through is charged at the end.
+fn charge_beside_calls(port: os::Port[devices::Block], alloc: mem::Alloc) -> usize fails disk::DeviceFailure uses wait {
+    let budget = alloc.split(UNBOUNDED)
+    defer take budget.close()
+    let transport = alloc.split(UNBOUNDED)
+    defer take transport.close()
+    let volume = Volume(port: port, spans: 1, size: 1, transfer: 1, discarding: false, transport: transport.alloc())
+    var kept = mem::List[mem::Bytes].empty(budget.alloc())
+    for _ in 0..<64u32 {
+        mut kept.push(mem::Bytes.zeroed(4_096, alloc: budget.alloc()))
+        try await volume.flush(alloc: budget.alloc())
+    }
+    return budget.charged()
+} charge_beside_calls
+
+test calls_take_none_of_the_state_drawn_beside_them for Volume.flush {
+    let world = testing::world()
+    let alloc = world.alloc
+    let task::Channel(sender: intake, receiver: calls) = task::Channel[os::Call].bounded(1, alloc)
+    let gate = os::Gate.of(alloc)
+    gate.set(open: true)
+    let minted = os::MintedPort.of(intake, gate, protocols: os::Protocols(own: sys::Wire[devices::Block].hash(), serves: None), operations: None, credit: os::Credit(messages: 1, calls: 1), clock: world.clock, vouching: None, alloc)
+    defer take minted.close()
+    let Some(port) = os::Port[devices::Block].of(minted.handle()) else {
+        expect false
+        return
+    }
+    var served = Some(take calls)
+    var charged: usize = 0
+    try await task::scope(world.exec, body: fn[mut served, mut charged](s: task::Scope) fails task::Cancelled uses wait {
+        let Some(incoming) = mut served.extract() else {
+            return
+        }
+        discard s.spawn(fn[take incoming]() fails task::Cancelled uses wait {
+            try await acknowledge(take incoming, alloc)
+        })
+        let flushed = attempt await sys::Domain.run(fn() -> usize fails disk::DeviceFailure uses wait {
+            return try await charge_beside_calls(port, alloc)
+        }, exec: world.exec, alloc)
+        s.cancel()
+        match first flushed {
+            Ok(Ok(bytes)) => {
+                charged = bytes
+            }
+            else => {
+            }
+        }
+    })
+    expect charged >= 262_144
+} calls_take_none_of_the_state_drawn_beside_them
