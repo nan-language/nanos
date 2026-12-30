@@ -11,11 +11,11 @@ This chapter defines the network stack and its protocol suite, the network confi
 | link | Ethernet II (IEEE 802.3); frames with 802.1Q tags are dropped |
 | neighbours | ARP (RFC 826) with address conflict detection (RFC 5227); neighbour discovery (RFC 4861) with duplicate address detection (RFC 4862); MLDv2 (RFC 3810) for its solicited-node groups |
 | network | IPv4 (RFC 791), IPv6 (RFC 8200), ICMPv4 (RFC 792), ICMPv6 (RFC 4443), path MTU discovery (RFC 1191, RFC 8201) |
-| transport | UDP (RFC 768); TCP (RFC 9293) with SACK (RFC 2018), window scaling and timestamps (RFC 7323), CUBIC (RFC 9438), an initial window of 10 segments (RFC 6928) and SYN cookies (RFC 4987); virtio-vsock streams (Virtio 1.2 §5.10) |
+| transport | UDP (RFC 768); TCP (RFC 9293) with SACK (RFC 2018), window scaling and timestamps (RFC 7323), CUBIC (RFC 9438) with HyStart++ (RFC 9406), an initial window of 10 segments (RFC 6928) and SYN cookies (RFC 4987); virtio-vsock streams (Virtio 1.2 §5.10) |
 | configuration | DHCPv4 (RFC 2131, RFC 2132, RFC 3442), SLAAC (RFC 4862) with stable interface identifiers (RFC 7217) and RDNSS (RFC 8106) |
 | names | a DNS stub resolver (RFC 1035, RFC 3596, RFC 7766) |
 
-- `net` never forwards a packet between interfaces, never sends IPv4 options, and has no loopback interface: instances reach each other through [ports](07-communication.md#ports).
+- `net` never forwards a packet between interfaces, follows no ICMP redirect, never sends IPv4 options, and has no loopback interface: instances reach each other through [ports](07-communication.md#ports).
 - It reassembles IPv4 and IPv6 fragments up to 64 KiB per packet and 1 MiB in all, dropping a packet still incomplete after 30 s.
 - Every frame arrives `Untrusted` from its driver ([NaN 15 §Sources](https://github.com/nan-language/nan/blob/main/docs/spec/15-untrusted.md#sources)), and every parser of `net` is a validator over `Untrusted` views ([NaN 15 §Validators](https://github.com/nan-language/nan/blob/main/docs/spec/15-untrusted.md#validators)).
 - `net` runs one keyed task per `Nic` queue, on the CPU the queue's vector targets (requires [N8](22-nan.md#n8)); a TCP connection is processed on the queue its flow hashes to. Received buffers pass from the driver to their consumer without a copy inside the kernel image's bundle, and as encodings to other bundles ([transfer](07-communication.md#transfer)). Polling under load is the `Nic` driver rule ([Nic](15-devices.md#nic)).
@@ -84,7 +84,7 @@ SLAAC follows RFC 4862 with these choices.
 
 - Interface identifiers are stable and opaque (RFC 7217), derived from a 128-bit secret that `net` generates at its first start and keeps in its checkpoint. There are no temporary addresses.
 - Duplicate address detection sends one neighbour solicitation and waits 1 s; a duplicate marks the address `Failed` and emits `net.address-conflict`, and the identifier is regenerated up to 3 times (RFC 7217 §6).
-- At link up `net` sends up to 3 router solicitations 4 s apart. A prefix information option with the autonomous flag and a /64 prefix yields an address; lifetimes follow RFC 4862 §5.5.3. Router lifetimes make the default routes; RDNSS options make learned DNS servers.
+- At link up `net` sends up to 3 router solicitations 4 s apart. A prefix information option with the autonomous flag and a /64 prefix yields an address; lifetimes follow RFC 4862 §5.5.3. Router lifetimes make the default routes; RDNSS options make learned DNS servers. An advertisement's hop limit and its reachable and retransmission times are ignored.
 
 A static address is probed as DHCP and SLAAC addresses are; a conflict gives the interface `failed(net.duplicate-address)`.
 
@@ -150,7 +150,7 @@ A `SocketAddr` is `{ address: text::String, port: u16 }`, the address in its RFC
 
 - The port opens at the capability's first operation and closes when the capability is revoked or no holder remains. Opening a port another capability holds open fails with `net.port-in-use`.
 - At most 128 connections wait for `accept` per port; beyond that, SYN cookies answer.
-- A TCP segment to a closed port gets a reset; a datagram to a closed UDP port gets an ICMP port unreachable. ICMP errors and echo replies are limited to 100 per second per interface.
+- A TCP segment to a closed port gets a reset. A datagram to a closed UDP port, a packet of a protocol `net` does not implement or whose IPv6 headers have a problem, and one that misses fragments once its first came get the ICMP error of RFC 1122 §3.2.2 or RFC 4443. ICMP errors and echo replies are limited to 100 per second per interface.
 - An inbound flow is charged to the account of the instance that accepted it, and its replies need no `Egress`. Each accepted connection opens a [cause](17-observability.md#causes).
 - `Listen.reply` answers a peer whose datagram `Listen.receive` gave, one of the last 1,024 such peers, from the address the peer wrote to. A reply to another peer fails as a check of the egress gate does.
 

@@ -1,4 +1,4 @@
-//! CUBIC congestion control of RFC 9438 in whole bytes and milliseconds: slow start to the threshold, the cubic window and its Reno-friendly estimate in congestion avoidance, a reduction to 0.7 of the window at a loss with fast convergence, and one segment after a timeout.
+//! CUBIC congestion control of RFC 9438 in whole bytes and milliseconds: slow start to the threshold, which HyStart++ of RFC 9406 ends the first time once round trips lengthen, the cubic window and its Reno-friendly estimate in congestion avoidance, a reduction to 0.7 of the window at a loss with fast convergence, and one segment after a timeout.
 
 /// The initial window of RFC 6928: 10 segments, at most 14,600 bytes unless that is under 2 segments.
 const INITIAL_SEGMENTS: u32 = 10
@@ -8,7 +8,34 @@ const INITIAL_BYTES: u32 = 14_600
 /// The distance from the epoch's K that the cubic window is computed for at most, in milliseconds, so that its cube stays in range.
 const MOST_ELAPSED_MS: i64 = 100_000
 
-/// CUBIC's state: the window and the slow-start threshold in bytes, the window its curve flattens at, when the current congestion avoidance epoch last grew it, the time that epoch counts and takes to reach that window, the Reno-friendly estimate, and the MSS.
+/// The most segments an acknowledgement adds to the window in slow start.
+const MOST_SEGMENTS: u32 = 8
+
+/// HyStart++'s round trips a round takes before its least one counts, the bounds of the rise over the round before that slows the growth, an eighth of that round's, by how much it is slowed, and for how many rounds before congestion avoidance.
+const ROUND_SAMPLES: u32 = 8
+
+const LEAST_RISE_MS: u64 = 4
+
+const MOST_RISE_MS: u64 = 16
+
+const SLOWED_BY: u32 = 4
+
+const SLOWED_ROUNDS: u32 = 5
+
+/// No round trip measured yet.
+const UNMEASURED: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+/// The rounds of the first slow start: the sequence number whose acknowledgement ends the current one, its least round-trip time and that of the one before, how many it took, and, while its growth is slowed, the least round-trip time that slowed it and the rounds since.
+pub closed struct Rounds derives Copy, Eq, Encode {
+    pub until: Option[u32]
+    pub least_ms: u64
+    pub before_ms: u64
+    pub samples: u32
+    pub slowed_ms: Option[u64]
+    pub slowed: u32
+} Rounds
+
+/// CUBIC's state: the window and the slow-start threshold in bytes, the window its curve flattens at, when the current congestion avoidance epoch last grew it, the time that epoch counts and takes to reach that window, the Reno-friendly estimate, the MSS, and the rounds of the first slow start.
 pub closed struct Cubic derives Copy, Eq, Encode {
     pub window: u32
     pub threshold: u32
@@ -18,6 +45,7 @@ pub closed struct Cubic derives Copy, Eq, Encode {
     pub k_ms: u64
     pub estimate: u32
     pub mss: u32
+    pub rounds: Rounds
 } Cubic
 
 /// The state of a connection sending segments of `mss` bytes: the initial window, no threshold.
@@ -27,16 +55,70 @@ pub fn Cubic.fresh(mss: u32) -> Cubic {
     if window > bound {
         window = bound
     }
-    return Cubic(window: window, threshold: BUFFER_BYTES, plateau: 0, grown_ms: None, counted_ms: 0, k_ms: 0, estimate: window, mss: mss)
+    return Cubic(window: window, threshold: BUFFER_BYTES, plateau: 0, grown_ms: None, counted_ms: 0, k_ms: 0, estimate: window, mss: mss, rounds: Rounds(until: None, least_ms: UNMEASURED, before_ms: UNMEASURED, samples: 0, slowed_ms: None, slowed: 0))
 } Cubic.fresh
 
-/// Grows the window for `bytes` newly acknowledged while the connection filled it, at the monotonic time `now` on a path of smoothed round-trip time `rtt_ms`: by up to two segments per acknowledgement in slow start, towards the cubic window an RTT ahead, at most half the window more, in congestion avoidance, never below the Reno-friendly estimate, which grows as Reno does once it regained the window before the last reduction. A pause in which the window did not grow counts for two RTTs at most.
+/// Counts the acknowledgement of `ack` with the round trip `rtt_ms` it measured, if any, among the rounds of the first slow start, `next` being what the connection sends next: a rise of the round trips slows the growth, the round trips falling back resumes it, and `SLOWED_ROUNDS` rounds of it end slow start.
+pub fn Cubic.timed(mut self, rtt_ms: Option[u64], ack: u32, next: u32) {
+    if self.threshold != BUFFER_BYTES or self.window >= self.threshold {
+        return
+    }
+    match rtt_ms {
+        Some(measured) => {
+            self.rounds.least_ms = self.rounds.least_ms.min(measured)
+            self.rounds.samples += 1
+        }
+        None => {
+        }
+    }
+    if self.rounds.samples >= ROUND_SAMPLES {
+        let least = self.rounds.least_ms
+        let last = self.rounds.before_ms
+        match self.rounds.slowed_ms {
+            Some(baseline) => {
+                if least < baseline {
+                    self.rounds.slowed_ms = None
+                }
+            }
+            None => {
+                if last != UNMEASURED and least >= last + (last / 8).max(LEAST_RISE_MS).min(MOST_RISE_MS) {
+                    self.rounds.slowed_ms = Some(least)
+                    self.rounds.slowed = 0
+                }
+            }
+        }
+    }
+    let Some(until) = self.rounds.until else {
+        self.rounds.until = Some(next)
+        return
+    }
+    if before(ack, than: until) {
+        return
+    }
+    if self.rounds.slowed_ms.is_some() {
+        self.rounds.slowed += 1
+        if self.rounds.slowed == SLOWED_ROUNDS {
+            self.threshold = self.window
+        }
+    }
+    self.rounds.until = Some(next)
+    self.rounds.before_ms = self.rounds.least_ms
+    self.rounds.least_ms = UNMEASURED
+    self.rounds.samples = 0
+} Cubic.timed
+
+/// Grows the window for `bytes` newly acknowledged while the connection filled it, at the monotonic time `now` on a path of smoothed round-trip time `rtt_ms`: by up to `MOST_SEGMENTS` per acknowledgement in slow start, a quarter of it while its growth is slowed, towards the cubic window an RTT ahead, at most half the window more, in congestion avoidance, never below the Reno-friendly estimate, which grows as Reno does once it regained the window before the last reduction. A pause in which the window did not grow counts for two RTTs at most.
 pub fn Cubic.acked(mut self, bytes: u32, now: u64, rtt_ms: u64) {
     if bytes == 0 {
         return
     }
     if self.window < self.threshold {
-        self.window = self.window.saturating_add(bytes.min(2 * self.mss)).min(BUFFER_BYTES)
+        let grown = bytes.min(MOST_SEGMENTS * self.mss)
+        let slowed = self.threshold == BUFFER_BYTES and self.rounds.slowed_ms.is_some()
+        self.window = self.window.saturating_add(match slowed {
+            true => grown / SLOWED_BY
+            false => grown
+        }).min(BUFFER_BYTES)
         return
     }
     let Some(last) = self.grown_ms else {
@@ -140,3 +222,26 @@ test a_pause_does_not_count_as_growth for Cubic.acked {
     }
     expect paused.window == steady.window and paused.counted_ms == steady.counted_ms
 } a_pause_does_not_count_as_growth
+
+/// Runs `rounds` rounds of slow start with 16 segments in flight, each acknowledged by itself after a round trip of `rtt_ms`, from the sequence number `from`, giving where they end.
+fn slow_started(mut cubic: Cubic, rounds: u32, rtt_ms: u64, from: u32) -> u32 {
+    var ack = from
+    for _ in 0..<(16 * rounds) {
+        ack += 1_460
+        mut cubic.timed(rtt_ms: Some(rtt_ms), ack, next: ack + 23_360)
+        mut cubic.acked(bytes: 1_460, now: 0, rtt_ms)
+    }
+    return ack
+} slow_started
+
+test slow_start_ends_once_round_trips_lengthen for Cubic.timed {
+    var cubic = Cubic.fresh(1_460)
+    var at = slow_started(mut cubic, rounds: 4, rtt_ms: 40, from: 0)
+    expect cubic.window == 108_040 and cubic.rounds.slowed_ms.is_none()
+    at = slow_started(mut cubic, rounds: 2, rtt_ms: 46, from: at)
+    let slowed = cubic
+    at = slow_started(mut cubic, rounds: 2, rtt_ms: 41, from: at)
+    expect slowed.rounds.slowed_ms == Some(46) and cubic.rounds.slowed_ms.is_none() and cubic.threshold == BUFFER_BYTES
+    at = slow_started(mut cubic, rounds: 14, rtt_ms: 60, from: at)
+    expect cubic.threshold < BUFFER_BYTES and cubic.window >= cubic.threshold
+} slow_start_ends_once_round_trips_lengthen
