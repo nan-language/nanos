@@ -6,6 +6,9 @@ pub const BACKLOG: usize = 128
 /// The bytes of datagrams a flow or port holds for its receives.
 const DATAGRAM_BYTES: u32 = 4_194_304
 
+/// The most peers a port answers.
+const MOST_HEARD: usize = 1_024
+
 /// The ephemeral ports of active opens.
 const FIRST_EPHEMERAL: u32 = 49_152
 
@@ -35,9 +38,15 @@ pub closed struct Owner derives Copy, Eq, Encode {
 /// Whether both opened through the same capability.
 pub fn Owner.shares(self, other: Owner) -> bool = self.grant == other.grant and self.minted_for == other.minted_for
 
-/// A datagram received at a port, with the peer that sent it.
-pub closed struct Received derives Encode {
+/// A peer that sent a datagram to a port, and the address it sent it to.
+pub closed struct Heard derives Copy, Eq, Encode {
+    pub local: ident::Address
     pub peer: Endpoint
+} Heard
+
+/// A datagram received at a port.
+pub closed struct Received derives Encode {
+    pub from: Heard
     pub data: Untrusted[mem::Bytes]
 } Received
 
@@ -60,13 +69,14 @@ pub closed struct Flow derives Encode {
     pub watched: bool
 } Flow
 
-/// A port a `Listen` capability opened: its number and owner, the inbound flows waiting for `accept`, and the datagrams waiting for `receive`.
+/// A port a `Listen` capability opened: its number and owner, the inbound flows waiting for `accept`, the datagrams waiting for `receive`, and the peers whose datagrams were received, the only ones it answers, the last one heard last.
 pub closed struct Opened derives Encode {
     pub port: u16
     pub owner: Owner
     pub waiting: mem::List[u64]
     pub datagrams: mem::List[Received]
     pub datagram_bytes: u32
+    pub heard: mem::List[Heard]
 } Opened
 
 /// The earliest deadline of the flow's timers.
@@ -311,7 +321,7 @@ pub fn Stack.open_port(mut self, port: u16, owner: Owner, alloc: mem::Alloc) -> 
         None => {
         }
     }
-    mut self.ports.push(Opened(port: port, owner: owner, waiting: mem::List.empty(alloc), datagrams: mem::List.empty(alloc), datagram_bytes: 0))
+    mut self.ports.push(Opened(port: port, owner: owner, waiting: mem::List.empty(alloc), datagrams: mem::List.empty(alloc), datagram_bytes: 0, heard: mem::List.empty(alloc)))
     return true
 } Stack.open_port
 
@@ -369,18 +379,24 @@ pub fn Stack.port_peek(self, port: u16, alloc: mem::Alloc) -> Option[Received] {
     let Some(first_in) = self.ports[at].datagrams.get(0) else {
         return None
     }
-    return Some(Received(peer: first_in.peer, data: first_in.data.copy_prefix(first_in.data.byte_len(), alloc)))
+    return Some(Received(from: first_in.from, data: first_in.data.copy_prefix(first_in.data.byte_len(), alloc)))
 } Stack.port_peek
 
-/// Drops the first datagram waiting at `port`, once received.
+/// Drops the first datagram waiting at `port`, once received: the port may then answer its peer, in place of the one heard longest ago past `MOST_HEARD`.
 pub fn Stack.port_drop(mut self, port: u16) {
     let Some(at) = self.port_at(port) else {
         return
     }
-    if self.ports[at].datagrams.len() > 0 {
-        let dropped = mut self.ports[at].datagrams.remove(0)
-        self.ports[at].datagram_bytes -= u32.truncate(dropped.data.byte_len())
+    if self.ports[at].datagrams.len() == 0 {
+        return
     }
+    let Received(from: from, data: data) = mut self.ports[at].datagrams.remove(0)
+    self.ports[at].datagram_bytes -= u32.truncate(data.byte_len())
+    mut self.ports[at].heard.retain(fn(each: Heard) => each.peer != from.peer)
+    if self.ports[at].heard.len() >= MOST_HEARD {
+        discard mut self.ports[at].heard.remove(0)
+    }
+    mut self.ports[at].heard.push(from)
 } Stack.port_drop
 
 /// Up to `max` bytes the flow received, or its next datagram, left there; empty once no more comes, `None` while none waits.
@@ -495,7 +511,7 @@ pub fn Stack.take_unreachable(mut self, id: u64) -> bool {
     return told
 } Stack.take_unreachable
 
-/// Sends the datagram `data` of the cause `cause` from `port` to `peer`, charged to the port's owner; dropped when no route leads there.
+/// Sends the datagram `data` of the cause `cause` from `port` to `peer`, charged to the port's owner, from the address `peer` sent its own to when that is one of the machine's; dropped when no route leads there. False when the port heard nothing from `peer`.
 pub fn Stack.port_reply(
     mut self,
     port: u16,
@@ -504,15 +520,23 @@ pub fn Stack.port_reply(
     cause: u64,
     now: u64,
     alloc: mem::Alloc,
-    ) {
+    ) -> bool {
     let Some(at) = self.port_at(port) else {
-        return
+        return false
     }
-    let lane = Lane(queue: 0, account: self.ports[at].owner.instance, cause: cause)
-    let Some(hop) = self.route(destination: peer.address, source: None) else {
-        return
+    let Some(place) = self.ports[at].heard.position(fn(each: Heard) => each.peer == peer) else {
+        return false
     }
-    discard mut self.send_udp(source: hop.source, destination: peer.address, source_port: port, destination_port: u16.truncate(peer.port), payload: data, lane, now, alloc)
+    let local = self.ports[at].heard[place].local
+    let source = match self.interfaces.position(fn(each: Interface) => each.holds(local)) {
+        Some(_) => Some(local)
+        None => None
+    }
+    let Some(hop) = self.route(destination: peer.address, source) else {
+        return true
+    }
+    discard mut self.send_udp(source: hop.source, destination: peer.address, source_port: port, destination_port: u16.truncate(peer.port), payload: data, lane: Lane(queue: 0, account: self.ports[at].owner.instance, cause: cause), now, alloc)
+    return true
 } Stack.port_reply
 
 /// Closes the flow for its holder: a FIN follows its data, a vsock shutdown its stream's, and a UDP association ends at once.
@@ -671,8 +695,7 @@ fn Stack.send_segment(
     alloc: mem::Alloc,
     ) {
     let header = frames::Segment(source_port: u16.truncate(local.port), destination_port: u16.truncate(peer.port), seq: segment.seq, ack: segment.ack, data_at: 0, flags: segment.flags, window: segment.window, options: segment.options)
-    let length = frames::TCP_HEADER_BYTES + frames::options_length(segment.options) + segment.data.len()
-    let pseudo = frames::Pseudo.of(local.address, destination: peer.address, protocol: frames::TCP_PROTOCOL, length, alloc)
+    let pseudo = frames::Pseudo.of(local.address, destination: peer.address, protocol: frames::TCP_PROTOCOL, alloc)
     let wire = frames::tcp_segment(header, data: segment.data.view(), pseudo, alloc)
     let charged = match segment.data.len() > 0 {
         true => lane

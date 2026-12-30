@@ -143,7 +143,7 @@ A `Listen` capability, minted from a `Listen` grant, receives the TCP connection
 | --- | --- | --- | --- | --- |
 | `Listen.accept` | — | `Conn`, with the peer's address | `net.port-in-use`, `net.revoked`, `net.flow-limit` | `none` |
 | `Listen.receive` | — | `Datagram { peer: SocketAddr, data: Untrusted[Bytes] }` | `net.port-in-use`, `net.revoked` | `none` |
-| `Listen.reply` | `peer: SocketAddr`, `data: Bytes` (at most 65,507 bytes) | — | `net.too-large`, `net.revoked` | `irreversible{emit}` |
+| `Listen.reply` | `peer: SocketAddr`, `data: Bytes` (at most 65,507 bytes) | — | `net.denied`, `net.too-large`, `net.revoked` | `irreversible{emit}` |
 
 A `SocketAddr` is `{ address: text::String, port: u16 }`, the address in its RFC text form.
 
@@ -151,6 +151,7 @@ A `SocketAddr` is `{ address: text::String, port: u16 }`, the address in its RFC
 - At most 128 connections wait for `accept` per port; beyond that, SYN cookies answer.
 - A TCP segment to a closed port gets a reset; a datagram to a closed UDP port gets an ICMP port unreachable. ICMP errors and echo replies are limited to 100 per second per interface.
 - An inbound flow is charged to the account of the instance that accepted it, and its replies need no `Egress`. Each accepted connection opens a [cause](17-observability.md#causes).
+- `Listen.reply` answers a peer whose datagram `Listen.receive` gave, one of the last 1,024 such peers, from the address the peer wrote to. A reply to another peer fails with `net.denied` and emits `net.egress-denied`.
 
 ## Origin labels
 
@@ -188,7 +189,7 @@ The [link](18-link.md#transports) holds a `Listen` grant for port 7710, written 
 | `net.link-up`, `net.link-down` | interface, `LinkState` | [The network stack](#the-network-stack) |
 | `net.address-added`, `net.address-removed` | interface, address, origin | [Address configuration](#address-configuration) |
 | `net.address-conflict` | interface, address, the other host's link address | [Address configuration](#address-configuration) |
-| `net.egress-denied` | account, session, principal, host, port | [Egress gate](#egress-gate) |
+| `net.egress-denied` | account, session, principal, host, port | [Egress gate](#egress-gate), [Ingress](#ingress) |
 | `net.flow-closed` | the flow record, duration | [Egress gate](#egress-gate) |
 | `net.handshake-failed` | peer address, reason (`timeout`, `unknown-key`, `limit`, `decrypt`) | [Network transports of the link](#network-transports-of-the-link) |
 
@@ -196,7 +197,7 @@ The [link](18-link.md#transports) holds a `Listen` grant for port 7710, written 
 
 | Code | Meaning | Section |
 | --- | --- | --- |
-| `net.denied` | the `Egress` capability's destination does not cover the host and port | [Egress gate](#egress-gate) |
+| `net.denied` | the `Egress` capability's destination does not cover the host and port, or the `Listen` capability's port received nothing from the peer | [Egress gate](#egress-gate), [Ingress](#ingress) |
 | `net.unresolved` | no DNS server resolved the name | [DNS](#dns) |
 | `net.unreachable` | no route leads to the peer, or neighbour discovery or ICMP reports it unreachable | [Egress gate](#egress-gate) |
 | `net.refused` | the peer refused the connection | [Egress gate](#egress-gate) |

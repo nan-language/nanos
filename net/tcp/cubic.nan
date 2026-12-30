@@ -8,12 +8,13 @@ const INITIAL_BYTES: u32 = 14_600
 /// The distance from the epoch's K that the cubic window is computed for at most, in milliseconds, so that its cube stays in range.
 const MOST_ELAPSED_MS: i64 = 100_000
 
-/// CUBIC's state: the window and the slow-start threshold in bytes, the window before the last reduction, when the current congestion avoidance epoch began, its time to reach that window again, the Reno-friendly estimate, and the MSS.
+/// CUBIC's state: the window and the slow-start threshold in bytes, the window its curve flattens at, when the current congestion avoidance epoch last grew it, the time that epoch counts and takes to reach that window, the Reno-friendly estimate, and the MSS.
 pub closed struct Cubic derives Copy, Eq, Encode {
     pub window: u32
     pub threshold: u32
-    pub before_loss: u32
-    pub epoch_ms: Option[u64]
+    pub plateau: u32
+    pub grown_ms: Option[u64]
+    pub counted_ms: u64
     pub k_ms: u64
     pub estimate: u32
     pub mss: u32
@@ -26,10 +27,10 @@ pub fn Cubic.fresh(mss: u32) -> Cubic {
     if window > bound {
         window = bound
     }
-    return Cubic(window: window, threshold: BUFFER_BYTES, before_loss: 0, epoch_ms: None, k_ms: 0, estimate: window, mss: mss)
+    return Cubic(window: window, threshold: BUFFER_BYTES, plateau: 0, grown_ms: None, counted_ms: 0, k_ms: 0, estimate: window, mss: mss)
 } Cubic.fresh
 
-/// Grows the window for `bytes` newly acknowledged at the monotonic time `now` on a path of smoothed round-trip time `rtt_ms`: by up to two segments per acknowledgement in slow start, towards the cubic window an RTT ahead in congestion avoidance, never below the Reno-friendly estimate.
+/// Grows the window for `bytes` newly acknowledged while the connection filled it, at the monotonic time `now` on a path of smoothed round-trip time `rtt_ms`: by up to two segments per acknowledgement in slow start, towards the cubic window an RTT ahead, at most half the window more, in congestion avoidance, never below the Reno-friendly estimate, which grows as Reno does once it regained the window before the last reduction. A pause in which the window did not grow counts for two RTTs at most.
 pub fn Cubic.acked(mut self, bytes: u32, now: u64, rtt_ms: u64) {
     if bytes == 0 {
         return
@@ -38,55 +39,49 @@ pub fn Cubic.acked(mut self, bytes: u32, now: u64, rtt_ms: u64) {
         self.window = self.window.saturating_add(bytes.min(2 * self.mss)).min(BUFFER_BYTES)
         return
     }
-    let Some(epoch) = self.epoch_ms else {
-        self.epoch_ms = Some(now)
+    let Some(last) = self.grown_ms else {
+        self.grown_ms = Some(now)
+        self.counted_ms = 0
         self.estimate = self.window
-        if self.window < self.before_loss {
-            self.k_ms = cube_root((u64.widen(self.before_loss - self.window) * 5 * 1_000_000_000) / (u64.widen(self.mss) * 2))
-        } else {
-            self.k_ms = 0
-            self.before_loss = self.window
-        }
+        self.plateau = self.plateau.max(self.window)
+        self.k_ms = cube_root((u64.widen(self.plateau - self.window) * 5 * 1_000_000_000) / (u64.widen(self.mss) * 2))
         return
     }
-    var elapsed = i64.saturate(now.saturating_sub(epoch) + rtt_ms) - i64.saturate(self.k_ms)
-    if elapsed > MOST_ELAPSED_MS {
-        elapsed = MOST_ELAPSED_MS
-    }
-    if elapsed < -MOST_ELAPSED_MS {
-        elapsed = -MOST_ELAPSED_MS
-    }
+    self.grown_ms = Some(now)
+    self.counted_ms += now.saturating_sub(last).min(2 * rtt_ms)
+    let elapsed = (i64.saturate(self.counted_ms + rtt_ms) - i64.saturate(self.k_ms)).max(-MOST_ELAPSED_MS).min(MOST_ELAPSED_MS)
     let cubed = (elapsed * elapsed * elapsed).div_trunc(1_000_000)
-    let target = i64.widen(self.before_loss) + (cubed * 2 * i64.widen(self.mss)).div_trunc(5_000)
-    self.estimate = self.estimate.saturating_add(u32.truncate((u64.widen(bytes) * 9 * u64.widen(self.mss)) / (17 * u64.widen(self.window.max(1)))))
-    var wanted = u32.saturate(target.max(0))
-    if wanted < self.estimate {
-        wanted = self.estimate
+    let cubic = i64.widen(self.plateau) + (cubed * 2 * i64.widen(self.mss)).div_trunc(5_000)
+    let share: u64 = match (self.estimate / 10) * 7 < self.threshold {
+        true => 9
+        false => 17
     }
+    self.estimate = self.estimate.saturating_add(u32.truncate((u64.widen(bytes) * share * u64.widen(self.mss)) / (17 * u64.widen(self.window.max(1)))))
+    let wanted = u32.saturate(cubic.max(0)).min(self.window.saturating_add(self.window / 2)).max(self.estimate)
     if wanted > self.window {
         let grown = (u64.widen(wanted - self.window) * u64.widen(bytes)) / u64.widen(self.window.max(1))
         self.window = self.window.saturating_add(u32.truncate(grown.min(u64.widen(self.mss)))).min(BUFFER_BYTES)
     }
 } Cubic.acked
 
-/// Reduces the window at a loss detected by acknowledgements: the window before it kept, lowered for fast convergence when it had not regrown, the threshold and window at 0.7 of it, at least two segments.
+/// Reduces the window at a loss detected by acknowledgements: the threshold and window at 0.7 of it, at least two segments, and the plateau at the window before it, lower for fast convergence when that had not regrown.
 pub fn Cubic.lost(mut self) {
-    if self.window < self.before_loss {
-        self.before_loss = (self.window / 20) * 17
+    if self.window < self.plateau {
+        self.plateau = (self.window / 20) * 17
     } else {
-        self.before_loss = self.window
+        self.plateau = self.window
     }
     self.threshold = ((self.window / 10) * 7).max(2 * self.mss)
     self.window = self.threshold
-    self.epoch_ms = None
+    self.grown_ms = None
 } Cubic.lost
 
-/// Reduces the window after a retransmission timeout: the threshold at 0.7 of the window, at least two segments, and the window one segment.
+/// Reduces the window after a retransmission timeout: the threshold at 0.7 of the window, at least two segments, and the window one segment, with no plateau above the window congestion avoidance then starts from.
 pub fn Cubic.timed_out(mut self) {
-    self.before_loss = self.window
+    self.plateau = 0
     self.threshold = ((self.window / 10) * 7).max(2 * self.mss)
     self.window = self.mss
-    self.epoch_ms = None
+    self.grown_ms = None
 } Cubic.timed_out
 
 /// Returns to the initial window at most once the connection sent nothing for a retransmission timeout, as RFC 5681 §4.1 restarts it.
@@ -94,7 +89,7 @@ pub fn Cubic.idled(mut self) {
     let restart = Cubic.fresh(self.mss).window
     if self.window > restart {
         self.window = restart
-        self.epoch_ms = None
+        self.grown_ms = None
     }
 } Cubic.idled
 
@@ -113,16 +108,35 @@ pub fn cube_root(value: u64) -> u64 {
     return low
 } cube_root
 
-test cubic_reduces_to_seven_tenths_and_regrows for Cubic.acked {
+/// CUBIC in congestion avoidance from an initial window lost once.
+fn reduced() -> Cubic {
     var cubic = Cubic.fresh(1_460)
-    expect cubic.window == 14_600 and cube_root(27_000_000_000) == 3_000 and cube_root(26) == 2
-    cubic.threshold = cubic.window
     mut cubic.lost()
-    expect cubic.window == 10_220 and cubic.before_loss == 14_600
+    return cubic
+} reduced
+
+test cubic_reduces_to_seven_tenths_and_regrows for Cubic.acked {
+    var cubic = reduced()
+    expect cubic.window == 10_220 and cubic.plateau == 14_600 and cube_root(27_000_000_000) == 3_000 and cube_root(26) == 2
     for step in 0..<400u64 {
         mut cubic.acked(bytes: 1_460, now: step * 10, rtt_ms: 10)
     }
     expect cubic.window > 14_600
     mut cubic.timed_out()
     expect cubic.window == 1_460 and cubic.threshold >= 2_920
+    while cubic.window < cubic.threshold {
+        mut cubic.acked(bytes: 1_460, now: 5_000, rtt_ms: 10)
+    }
+    mut cubic.acked(bytes: 1_460, now: 5_010, rtt_ms: 10)
+    expect cubic.k_ms == 0 and cubic.plateau == cubic.window
 } cubic_reduces_to_seven_tenths_and_regrows
+
+test a_pause_does_not_count_as_growth for Cubic.acked {
+    var steady = reduced()
+    var paused = reduced()
+    for step in 0..<100u64 {
+        mut steady.acked(bytes: 1_460, now: step * 20, rtt_ms: 10)
+        mut paused.acked(bytes: 1_460, now: step * 60_000, rtt_ms: 10)
+    }
+    expect paused.window == steady.window and paused.counted_ms == steady.counted_ms
+} a_pause_does_not_count_as_growth
