@@ -182,6 +182,7 @@ The [link](18-link.md#transports) holds a `Listen` grant for port 7710, written 
 - **Keys:** `link` passes message 1 to `keys` through its `KeyUse` capability of purpose `handshake`, and `keys` returns message 2, the initiator's static public key, the handshake hash and the two transport keys; no private key leaves `keys`.
 - **Binding:** the connection's binding derives from the final handshake hash ([connections and sessions](18-link.md#connections-and-sessions)); the principal whose key the initiator used is authenticated by the handshake alone.
 - **Limits:** message 1 must arrive within 10 s of the connection opening. The machine runs at most 100 handshakes per second, 10 per peer address; a connection beyond them closes before its message 1 is processed. The link holds at most 64 connections, the serial one included: past them, a new one takes the place of the TCP connection longest without its message 1 answered, which closes, or closes itself when there is none. A transport message that fails to decrypt closes the connection. Each failure emits `net.handshake-failed`.
+- **Keepalive:** on a connection with nothing else to send, the link sends a transport message with an empty payload every 60 s. A client gone without closing its connection acknowledges none, and the connection is lost within 3 min.
 
 ## Events
 

@@ -89,6 +89,7 @@ pub closed struct HelloProof derives Encode {
 | — | it opens on a connection ([transports](#transports)) | `connected` | `link.session-opened` |
 | `connected` | its connection is lost | `detached` | its blocks queue; `link.session-detached` |
 | `detached` | `hello --resume s<n> <signature>`, or on TCP `hello --resume s<n>` when the handshake's static key is the principal's | `connected` | the current connection receives the queued blocks; `link.session-resumed` |
+| `connected` | the same on another connection | `connected` | the session leaves its earlier connection as if that were lost; unless it is serial, the link closes it |
 | `detached` | 10 min pass (`LinkConfig.detach_s`) | `ended` | `link.session-ended` |
 | `connected`, `detached` | the grant it opened under expires or is revoked, by a `freeze` among others ([sessions as authority](09-authority.md#sessions-as-authority), [emergency controls](19-oversight.md#emergency-controls)), or its principal's key is revoked ([rotation and revocation](09-authority.md#rotation-and-revocation)) | `ended` | `link.session-ended` |
 
@@ -281,7 +282,7 @@ ok 7 apply age7pwuq3zqxfkwosw: records 3
 
 ### Data verbs
 
-- `put <path> <size> <blake3>` uploads a blob: lines of base64 (RFC 4648 §4) follow the request line until `<size>` bytes are decoded. At most 64 MiB pass in one `put` (`request.too-large`); bytes whose blob id differs from `<blake3>` fail with `request.hash-mismatch`. Over vsock and TCP the link reads the lines no faster than the store takes them; on the other transports, lines it has no room for fail the `put` (`request.too-large`). The blob commits at the path with the origin `upload.<session>`, and `put` prints `blob <path>, size_bytes, blake3, commit, origin`.
+- `put <path> <size> <blake3>` uploads a blob: lines of base64 (RFC 4648 §4) follow the request line until `<size>` bytes are decoded. At most 64 MiB pass in one `put` (`request.too-large`); bytes whose blob id differs from `<blake3>` fail with `request.hash-mismatch`, as a `put` whose connection is lost before its last byte does, and a line that is not base64 ends its `put` with `request.malformed`. Over vsock and TCP the link reads the lines no faster than the store takes them; on the other transports, lines it has no room for fail the `put` (`request.too-large`). The blob commits at the path with the origin `upload.<session>`, and `put` prints `blob <path>, size_bytes, blake3, commit, origin`.
 - `extract` runs an extraction ([extraction](19-oversight.md#extraction)) and prints `extracted <path>, type, tainted` with its value, in an envelope when tainted.
 
 ```text
@@ -442,12 +443,13 @@ pub closed struct PlanConfig derives Encode {
 | Code | Meaning | Section |
 | --- | --- | --- |
 | `request.ambiguous` | a name or short hash matches several | [Requests](#requests) |
+| `request.cancelled` | the request it repeats was cancelled or ended with its session | [Request keys](14-changes.md#request-keys) |
 | `request.duplicate-id` | the id is pending on the connection | [Sessions](#connections-and-sessions) |
 | `request.hash-mismatch` | the upload's blob id differs | [Data verbs](#data-verbs) |
 | `request.invalid-flag` | an unknown flag, or a flag value of the wrong form | [Requests](#requests) |
 | `request.invalid-operand` | an operand of the wrong form or value | [Requests](#requests) |
 | `request.key-reused` | a request key names a different request | [Request keys](14-changes.md#request-keys) |
-| `request.malformed` | the line is not a request | [Requests](#requests) |
+| `request.malformed` | the line is neither a request nor the data of a `put` | [Requests](#requests), [Data verbs](#data-verbs) |
 | `request.not-cancellable` | the target has committed or ended | [Acting verbs](#acting-verbs) |
 | `request.too-large` | a request or upload beyond its limit | [Framing](#framing), [Data verbs](#data-verbs) |
 | `request.unbalanced` | an empty line ended an open request | [Requests](#requests) |

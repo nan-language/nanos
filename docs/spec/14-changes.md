@@ -504,7 +504,7 @@ A step can **cut** a session when it activates, other than by `Start`, an [insta
 A **request key** names a mutating request: `apply`, `call`, `confirm`, `cancel`, `put`, `extract`, `delegate`, `approve` and `freeze`. It is the request's `--key <key>`, of 1 to 64 characters of `[A-Za-z0-9_.-]`, by default the session in its `s<b>.<n>` form, `.` and the request id (`s12.3.7`).
 
 - `link` keeps the result of the last 1,024 mutating requests of each [session](18-link.md#connections-and-sessions) (`PlanConfig.key_results`), with each request's identity: its verb, operands and flags other than `--session`, `--budget`, `--skip`, `--json` and `--fields`. The kept result of a `delegate` omits the `seed` of its `credential` record, so a repeated `delegate` prints that record without it, also while the earlier one is pending.
-- A request whose key a kept result of the [principal](09-authority.md#principals)'s sessions holds gets that result when its identity is equal; when the earlier request is still pending, it gets that request's state, and the final response follows. A different identity fails with `request.key-reused` ([codes](18-link.md#codes)).
+- A request whose key a kept result of the [principal](09-authority.md#principals)'s sessions holds gets that result when its identity is equal; when the earlier request is still pending, it gets that request's state, and the final response follows, or `request.cancelled` once that request is cancelled or ends with its session. A different identity fails with `request.key-reused` ([codes](18-link.md#codes)).
 - The key of a span [commit](11-store.md#transactions) is `<key>.<span>`. An `apply` whose key a span commit carries returns the plan's state and commits nothing.
 
 ## Concurrency
