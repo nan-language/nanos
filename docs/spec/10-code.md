@@ -243,7 +243,7 @@ The plan step `update <moniker> <hash>` writes the spec's `bundle` ([instance sp
 6. It swaps the bundle; the runner tables follow [runner tables](06-execution.md#runner-tables), and the queued messages [transfer](07-communication.md#transfer).
 7. It calls `resume` with reason `Updated`, reopens the intake, emits `update.started`, and starts probation.
 
-An aborted update leaves the instance `running` its old bundle. When the abort follows step 3, the old code decodes the pre-update encoding; when it follows the cancellation of the keyed tasks in step 2, the runner calls `resume` with reason `Updated`; the intake then reopens. The spec's `bundle` returns to the old code hash: within the update's [health window](14-changes.md#health-windows), by its revert by blame; otherwise, by a revert commit of `supervisor`. The runner emits `update.reverted` with the abort's code as its reason.
+An aborted update leaves the instance `running` its old bundle. When the abort follows step 3, the old code decodes the pre-update encoding; when it follows the cancellation of the keyed tasks in step 2, the runner calls `resume` with reason `Updated`; the intake then reopens. The specification [returns](#return-of-the-specification) to the old bundle. The runner emits `update.reverted` with the abort's code as its reason. An abandonment of the old code before step 3 ends aborts the update, and the instance's [restart policy](06-execution.md#restarts) applies.
 
 The unavailability of steps 2 to 7, without the acknowledgement of cancelled I/O, is bounded in [Performance](21-performance.md). A `hibernated` instance is revived to update; a `stopped` one runs the new bundle at its next start.
 
@@ -263,9 +263,13 @@ A **revert** runs these steps:
 2. It discards the new state, decodes the pre-update encoding with the old bundle and builds the old Env.
 3. It calls the old code's handler on each recorded input, in order, releasing none of the held effects of these calls. When a call traps, its input becomes a [dead letter](06-execution.md#dead-letters), and the replay starts again from the pre-update encoding without it.
 4. It calls `resume` with reason `Updated` and reopens the intake.
-5. The spec's `bundle` returns to the old code hash: during the update's health window, by its revert by blame ([health windows](14-changes.md#health-windows)); after it, by a revert commit of `supervisor`. The runner emits `update.reverted`.
+5. The specification [returns](#return-of-the-specification) to the old bundle. The runner emits `update.reverted`.
 
-The reason `update.reverted` gives is the trap's kind, `unhealthy`, `regression`, `grouped` for the revert of another update of its commit, or the abort's code.
+The reason `update.reverted` gives is the trap's kind, `unhealthy`, `regression`, `grouped` for the revert of another update of its commit or for a specification naming the old bundle again, or the abort's code. A specification naming a third bundle during a probation ends it as a restart does.
+
+### Return of the specification
+
+An aborted or reverted update leaves the instance under the whole specification it had before. The tree follows: a [health window](14-changes.md#health-windows) of the plan that updated the instance, when it is blamed for the revert, has that plan's commit reverted; otherwise a commit of `supervisor` writes the earlier specification back, or only its `bundle` when another commit wrote the specification since the update's. The runner takes a specification whose update it reverted again only once a later commit writes it.
 
 ## Rollback after probation
 

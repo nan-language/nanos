@@ -1,8 +1,5 @@
 //! Drivers: the task carrying out one instance's lifecycle, holding its intake, its minted capabilities and the domain of each of its incarnations.
 
-/// How long stopping waits for an instance's keyed tasks before abandoning its domain.
-const STOP_GRACE_MS: u64 = 5_000
-
 /// The stack of the first task of an instance's domain, on which its component's handlers run.
 const INSTANCE_STACK: usize = 262_144
 
@@ -19,7 +16,6 @@ enum Input {
     Ended(incarnation: u64, outcome: Result[Ended, sys::Trap])
     Elapsed(incarnation: u64)
     Overran(incarnation: u64)
-    Slow(ns: u64)
     Lingered(incarnation: u64)
     Revoke(grants: mem::Set[u64], done: task::Sender[Unit])
     /// Grants the runner did not hold are live, written by the commit `commit`.
@@ -27,6 +23,8 @@ enum Input {
     Trace(Option[TracePeriod])
     /// The dead letter `seq` read for its redelivery under the cause `cause`, and where the order's outcome goes.
     Letter(seq: u64, cause: u64, letter: Result[os::DeadLetter, os::ControlError], done: task::Sender[Result[os::Outcome, os::ControlError]])
+    /// A writer of the instance's dead letters ended.
+    Lettered(Lettered)
     /// The checkpoint read for a restore under the cause `cause`, and where the order's outcome goes.
     Restoring(cause: u64, checkpoint: Result[os::Checkpoint, os::ControlError], moving: Option[Moving], done: task::Sender[Result[os::Outcome, os::ControlError]])
     /// The first message the instance waits for falls due, as the task the driver armed `armed`th tells.
@@ -40,16 +38,25 @@ enum Input {
     JobRecorded(Recorded)
     /// The deadline of a run of the job passed.
     Overdue(incarnation: u64)
-    /// The instance's component in the bundle its new specification names, read for a live update to it.
-    Redescribed(spec: mem::Box[os::InstanceSpec], described: Result[Option[mem::Box[Hosted]], os::ControlError])
+    /// The instance's component in the bundle its specification numbered `number` names, read for its move to it.
+    Redescribed(number: u64, renewal: Renewal)
     /// The probation of the update the incarnation `incarnation` started is due to be looked at.
     ProbationTick(incarnation: u64)
     /// The order to arm the flight recorder for `duration_s` seconds, its recording holding at most `bound` bytes, and where whether it could goes.
     Arm(duration_s: u32, bound: u64, done: task::Sender[bool])
     /// The armed period ending at `until_ns` ends.
     Disarm(until_ns: u64)
+    /// The time to answer the health probe numbered `probe` has passed.
+    Unanswered(probe: u64)
     /// `/state` lacks an ingress label the instance gained.
     Labelled
+    /// A descendant failed for good after a fault of kind `kind` in work of the cause `cause`, which counts as an abandonment of the instance.
+    Escalated(kind: journal::AbandonKind, cause: u64)
+    /// The descendants of the instance have stopped.
+    Grounded
+    /// The supervisor of the instance restarts in work of the cause `cause`: the instance stops until it has, telling `done` once it did.
+    Ground(cause: u64, done: task::Sender[Result[os::Outcome, os::ControlError]])
+    Tidings(Tidings)
 } Input
 
 /// An instance as its driver holds it, `restoring` the checkpoint its next start restores a copy of, `intake` the length of `queue` for readers of its gauge, `cause` the start cause of its latest incarnation, which the capabilities it holds in an isolated space read in `own_cause`, `changed_by` the cause of the order, trap or call that last changed its lifecycle, under which its next start cause opens, `traced_until` the monotonic time until which its handler calls are traced, `suspended` while its component is, `suspend_ms` the time without a message after which it is, what it publishes of it, `paused` while no call reaches it, with the order `pausing` waiting for its holder to pause, the replay `replaying` running on it and the replay `waking` waiting for it to run; `hibernating` the hibernation order waiting, `hibernation_ordered` once its holder has it, `hibernated` while its next start is a revival, from `image` when hibernation memory keeps it, `delayed` the messages it sent itself that it waits for, armed through `due_armed`, and `next_id` the number of its next call delivered; `messaged_ns` the monotonic time it was last messaged, `hibernated_ns` the time its image was kept, `passed_over` once a hibernation for pressure ended with it running, until a handler runs, `hibernation_idle` while the hibernation ordered is one for pressure, which only an idle instance takes, `reservation` the CPU reservation admitted for its share, `pool` the number of the pool its cell last split from, `recorder` its flight recorder, and `operations` the names of its component's operations by number, as its latest incarnation gave them, `job` the job it runs, if any, `placed` the space its latest incarnation ran in, `recalled` once it has the ingress labels of its `/state`, and `lost` the grants its latest Env was built from that were revoked and are not live again; causes as a header holds them.
@@ -66,6 +73,9 @@ linear struct Driver {
     intake: mem::Shared[core::atomic::AtomicU32]
     domain: Option[Domain]
     then: Then
+    pending: Option[Then]
+    grounded: bool
+    escalation: Option[Escalation]
     abandonment: Abandonment
     cause: u64
     own_cause: mem::Shared[core::atomic::AtomicU64]
@@ -104,10 +114,18 @@ linear struct Driver {
     job: Option[mem::Box[Job]]
     hosted: Option[mem::Box[Hosted]]
     updating: Option[mem::Box[Updating]]
+    renewing: Option[Renewing]
+    renewals: u64
     probated: Option[Probated]
+    windows: mem::List[Opened]
+    planned_revert: Option[u64]
+    converging: u64
+    probing: Option[u64]
+    probes: u64
     placed: Option[os::Space]
     recalled: bool
     lost: mem::Set[u64]
+    letters: Letters
     alloc: mem::Alloc
 } Driver
 
@@ -154,22 +172,7 @@ struct Outstanding {
     redelivery: Option[u64]
 } Outstanding
 
-/// What follows the stop of the running incarnation.
-enum Then derives Copy, Eq {
-    Stop
-    Fail
-    Restart
-    Update
-} Then
-
-/// Why the runner abandoned the running incarnation's domain from outside.
-enum Abandonment derives Copy, Eq {
-    Inside
-    HandlerLimit
-    Lingered
-} Abandonment
-
-/// An order waiting for its instance's lifecycle to run, hibernate or fail, to stop, or to differ from the one an order saw, or for its suspension to differ from the one an order saw.
+/// An order waiting for its instance's lifecycle to run, hibernate or fail, to stop, or to differ from the one an order saw, for its suspension to differ from the one an order saw, or for the stop its supervisor's restart asked for.
 struct Waiter {
     done: task::Sender[Result[os::Outcome, os::ControlError]]
     awaits: Awaited
@@ -181,6 +184,7 @@ enum Awaited derives Copy, Eq {
     Change(seen: Option[os::Lifecycle])
     Suspension(seen: bool)
     Probation(bundle: ident::HashValue, probation: os::Probation)
+    Grounded
 } Awaited
 
 /// What the tasks a driver spawns need from the runner.
@@ -190,11 +194,12 @@ struct Shared[C: Components and Copy and Send, R: Machine and Send] {
     reservations: task::Cown[Reservations]
     config: Config
     directory: task::Cown[Directory]
+    routes: task::Cown[mem::Map[ident::Moniker, task::Sender[Input]]]
     orders: task::Sender[os::Order]
     withheld: Withheld
     vouching: os::Vouching
     postings: task::Sender[os::Posting]
-    logs: task::Sender[journal::Logged]
+    logs: task::Sender[journal::Handed]
     gauges: Gauges
     traced: task::Cown[mem::List[journal::TracedInstance]]
     lacking: task::Sender[ident::Moniker]
@@ -210,7 +215,7 @@ fn Driver.of(
     take hosted: Option[mem::Box[Hosted]],
     alloc: mem::Alloc,
     ) -> Driver {
-    return Driver(moniker: take moniker, slot: slot, spec: take spec, lifecycle: None, gate: take gate, incarnation: 0, traps: 0, started_ns: 0, queue: mem::List.empty(alloc), intake: mem::Shared.of(core::atomic::AtomicU32.of(0), alloc), domain: None, then: Then.Stop, abandonment: Abandonment.Inside, cause: 0, own_cause: mem::Shared.of(core::atomic::AtomicU64.of(0), alloc), changed_by: 0, traced: None, restarts: Restarts.none(alloc), waiters: mem::List.empty(alloc), minted: Minted.none(alloc), reserved: None, postponed: mem::List.empty(alloc), deleting: None, unplugged: false, suspend_ms: None, suspended: false, showing: Showing.none(), restoring: None, paused: false, pausing: None, replaying: None, waking: None, hibernating: None, hibernation_ordered: false, hibernated: false, image: None, delayed: mem::List.empty(alloc), due_armed: 0, next_id: 0, messaged_ns: 0, hibernated_ns: 0, passed_over: false, hibernation_idle: false, reservation: None, pool: 0, recorder: Recorder.of(alloc), operations: mem::List.empty(alloc), job: take job, hosted: take hosted, updating: None, probated: None, placed: None, recalled: false, lost: mem::Set[u64].empty(alloc), alloc: alloc)
+    return Driver(moniker: take moniker, slot: slot, spec: take spec, lifecycle: None, gate: take gate, incarnation: 0, traps: 0, started_ns: 0, queue: mem::List.empty(alloc), intake: mem::Shared.of(core::atomic::AtomicU32.of(0), alloc), domain: None, then: Then.Stop, pending: None, grounded: false, escalation: None, abandonment: Abandonment.Inside, cause: 0, own_cause: mem::Shared.of(core::atomic::AtomicU64.of(0), alloc), changed_by: 0, traced: None, restarts: Restarts.none(alloc), waiters: mem::List.empty(alloc), minted: Minted.none(alloc), reserved: None, postponed: mem::List.empty(alloc), deleting: None, unplugged: false, suspend_ms: None, suspended: false, showing: Showing.none(), restoring: None, paused: false, pausing: None, replaying: None, waking: None, hibernating: None, hibernation_ordered: false, hibernated: false, image: None, delayed: mem::List.empty(alloc), due_armed: 0, next_id: 0, messaged_ns: 0, hibernated_ns: 0, passed_over: false, hibernation_idle: false, reservation: None, pool: 0, recorder: Recorder.of(alloc), operations: mem::List.empty(alloc), job: take job, hosted: take hosted, updating: None, renewing: None, renewals: 0, probated: None, windows: mem::List.empty(alloc), planned_revert: None, converging: 0, probing: None, probes: 0, placed: None, recalled: false, lost: mem::Set[u64].empty(alloc), letters: Letters.unread(alloc), alloc: alloc)
 } Driver.of
 
 /// Carries out the lifecycle of the instance `driver` holds, as its inputs come, until they end or the instance, deleted, has stopped, left the directory and had its capabilities revoked; the tasks of its incarnations run in the driver's own scope.
@@ -242,6 +247,8 @@ fn Shared.drive[J: Journal and Send](
             }
             let dispatching = held.dispatching()
             try await self.take_input(mut held, take input, sender, journal, s)
+            try await self.take_pending(mut held, sender, journal, s)
+            self.attend_descendants(mut held, s)
             try await self.end_probation_recording(mut held, s)
             if held.dispatching() != dispatching {
                 self.lend(held)
@@ -296,21 +303,7 @@ fn Shared.take_input[J: Journal](
     let now_ns = now(self.config.clock)
     match input {
         Input.Order(order) => try await self.order(mut driver, take order, sender, journal, s)
-        Input.Call(call) => {
-            if not driver.takes_calls() {
-                try await refuse(take call, answer: os::Answer.Stopped)
-                return
-            }
-            let cause = call.header.cause
-            driver.messaged_ns = now_ns
-            mut driver.queue.push(Queued(call: take call, since_ns: now_ns, redelivery: None))
-            driver.counted()
-            if driver.lifecycle == Some(os::Lifecycle.Hibernated) {
-                driver.changed_by = cause
-                try await self.start(mut driver, sender, journal, s)
-            }
-            try await mut driver.deliver(now_ns)
-        }
+        Input.Call(call) => try await self.take_call(mut driver, take call, sender, journal, s, now_ns)
         Input.Report(incarnation: incarnation, report: report) => try await self.take_report(mut driver, incarnation, take report, sender, journal, s, now_ns)
         Input.Ended(incarnation: incarnation, outcome: outcome) => {
             if incarnation == driver.incarnation {
@@ -321,12 +314,11 @@ fn Shared.take_input[J: Journal](
             }
         }
         Input.Elapsed(incarnation: incarnation) => {
-            if incarnation == driver.incarnation and driver.domain.is_none() and driver.lifecycle == Some(os::Lifecycle.Starting) {
+            if incarnation == driver.incarnation and driver.domain.is_none() and driver.lifecycle == Some(os::Lifecycle.Starting) and not driver.grounded and not driver.awaits_renewal() {
                 try await self.start(mut driver, sender, journal, s)
             }
         }
         Input.Overran(incarnation: incarnation) => mut driver.overran(incarnation)
-        Input.Slow(ns: ns) => journal.record(driver.slot, cause: driver.at_fault(), event: Event.SlowHandler(ns: ns))
         Input.Lingered(incarnation: incarnation) => mut driver.lingered(incarnation)
         Input.Revoke(grants: grants, done: done) => {
             let gated = driver.minted.gated(self.config.alloc)
@@ -351,6 +343,7 @@ fn Shared.take_input[J: Journal](
             driver.traced = period
         }
         Input.Letter(seq: seq, cause: ordering, letter: letter, done: done) => try await self.redeliver(mut driver, seq, cause: ordering, take letter, take done, now_ns, sender, journal, s)
+        Input.Lettered(ended) => try await self.lettered(mut driver, take ended, sender, s)
         Input.Restoring(cause: ordering, checkpoint: read, moving: moving, done: done) => try await self.restore(mut driver, cause: ordering, take read, take moving, take done, sender, journal, s)
         Input.Due(armed: armed) => {
             if armed == driver.due_armed {
@@ -359,10 +352,14 @@ fn Shared.take_input[J: Journal](
         }
         Input.Pressed(pressing) => try await mut driver.pressed(take pressing)
         Input.JobPrepared(outcome: outcome) => try await self.job_prepared(mut driver, take outcome, sender, journal, s)
-        Input.Redescribed(spec: spec, described: described) => try await self.redescribed(mut driver, renewed: take spec, take described, journal)
-        Input.ProbationTick(incarnation: incarnation) => try await self.probation_tick(mut driver, incarnation, journal)
+        Input.Redescribed(number: number, renewal: renewal) => {
+            if driver.renewing_as(number) {
+                driver.renewing = Some(Renewing.Described(renewal: take renewal))
+            }
+        }
+        Input.ProbationTick(incarnation: incarnation) => try await self.probation_tick(mut driver, incarnation, sender, journal, s)
         Input.JobEnded(incarnation: incarnation, outcome: outcome, cpu_ns: cpu_ns) => try await self.run_ended(mut driver, incarnation, take outcome, cpu_ns, sender, journal, s)
-        Input.JobRecorded(recorded) => self.job_recorded(mut driver, recorded, sender, journal, s)
+        Input.JobRecorded(recorded) => try await self.job_recorded(mut driver, recorded, sender, journal, s)
         Input.Overdue(incarnation: incarnation) => mut driver.overdue(incarnation)
         Input.Arm(duration_s: duration_s, bound: bound, done: done) => {
             let period = Period(bound: bound, until_ns: Some(now_ns.saturating_add(u64.widen(duration_s) * NS_PER_S)), to_checkpoint: false)
@@ -370,9 +367,39 @@ fn Shared.take_input[J: Journal](
             discard attempt await done.send(armed)
         }
         Input.Disarm(until_ns: until) => try await self.disarm_at(mut driver, until_ns: until, s)
+        Input.Unanswered(probe: probe) => mut driver.probe_overdue(probe)
         Input.Labelled => try await self.keep_labels(mut driver, s)
+        Input.Escalated(kind: kind, cause: failed) => self.answer_for(mut driver, kind, cause: failed, sender, s)
+        Input.Grounded => try await self.take_grounded(mut driver, sender, journal, s)
+        Input.Ground(cause: ordering, done: done) => try await self.take_ground(mut driver, cause: ordering, take done, sender, journal, s)
+        Input.Tidings(tidings) => try await self.take_tidings(mut driver, tidings, sender, journal, s)
     }
 } Shared.take_input
+
+/// Queues `call`, reaching the instance at `now_ns`, reviving a hibernated instance for it, unless the instance takes no calls.
+fn Shared.take_call[J: Journal](
+    self,
+    mut driver: Driver,
+    take call: os::Call,
+    sender: task::Sender[Input],
+    journal: J,
+    s: task::Scope,
+    now_ns: u64,
+    ) fails task::Cancelled uses wait {
+    if not driver.takes_calls() {
+        try await refuse(take call, answer: os::Answer.Stopped)
+        return
+    }
+    let cause = call.header.cause
+    driver.messaged_ns = now_ns
+    mut driver.queue.push(Queued(call: take call, since_ns: now_ns, redelivery: None))
+    driver.counted()
+    if driver.lifecycle == Some(os::Lifecycle.Hibernated) {
+        driver.changed_by = cause
+        try await self.start(mut driver, sender, journal, s)
+    }
+    try await mut driver.deliver(now_ns)
+} Shared.take_call
 
 /// Handles what the domain of the incarnation `incarnation` reports at `now_ns`, which a later incarnation ignores.
 fn Shared.take_report[J: Journal](
@@ -389,14 +416,28 @@ fn Shared.take_report[J: Journal](
         return
     }
     match report {
-        Report.Ending => self.linger(s, inputs: sender.split(), incarnation)
+        Report.Ending => self.linger(s, inputs: sender.split(), incarnation, grace_ms: match driver.updates() and not driver.reverts() {
+            true => UPDATE_GRACE_MS
+            false => STOP_GRACE_MS
+        })
+        Report.Handed(image: image) => {
+            mut driver.handed(take image)
+            self.arm_due(mut driver, s, inputs: sender.split())
+        }
         Report.Hibernation(image: image) => try await self.hibernated(mut driver, outcome: take image, journal, now_ns)
         Report.Health(healthy: healthy) => {
-            if not healthy and driver.in_probation() {
-                try await self.revert_update(mut driver, reason: journal::RevertReason.Unhealthy, journal)
+            driver.probing = None
+            if healthy {
+                return
+            }
+            if driver.in_probation() {
+                try await self.revert_update(mut driver, reason: journal::RevertReason.Unhealthy, sender, journal, s)
+            } else {
+                mut driver.blame(update: None)
             }
         }
         Report.RecordingEnded => try await self.disarm(mut driver, s)
+        Report.Malformed(id: id, operation: operation, bytes: bytes) => try await self.malformed(mut driver, id, operation, bytes, journal, now_ns)
         else => {
             let starting = driver.lifecycle == Some(os::Lifecycle.Starting)
             match try await mut driver.report(take report, journal, now_ns) {
@@ -411,20 +452,36 @@ fn Shared.take_report[J: Journal](
     }
 } Shared.take_report
 
-/// Has the running incarnation `incarnation`, past its handler limit, abandoned for it.
-fn Driver.overran(mut self, incarnation: u64) {
-    if incarnation == self.incarnation {
-        self.abandonment = Abandonment.HandlerLimit
+/// Ends the outstanding call `id`, whose encoding of `bytes` bytes calling `operation` its component's protocol does not decode, and records it.
+fn Shared.malformed[J: Journal](
+    self,
+    mut driver: Driver,
+    id: u64,
+    operation: text::Fixed[32],
+    bytes: u64,
+    journal: J,
+    now_ns: u64,
+    ) fails task::Cancelled uses wait {
+    var ended = mut driver.take_outstanding(id, request: true, journal, now_ns)
+    if ended.is_none() {
+        ended = mut driver.take_outstanding(id, request: false, journal, now_ns)
     }
-} Driver.overran
-
-/// Abandons the domain of the incarnation `incarnation` that lingered past its stop.
-fn Driver.lingered(mut self, incarnation: u64) {
-    if incarnation == self.incarnation and self.lifecycle == Some(os::Lifecycle.Stopping) {
-        self.abandonment = Abandonment.Lingered
-        self.trigger()
+    match ended {
+        Some(outstanding) => {
+            let directory = self.directory.share()
+            let from = await when directory => directory.instance_at(outstanding.header.sender)
+            journal.record(driver.slot, cause: outstanding.header.cause, event: Event.Undecodable(sender: match from {
+                Some(moniker) => Some(moniker.text)
+                None => None
+            }, operation: operation, bytes: bytes))
+            try await take outstanding.end(answer: os::Answer.Malformed)
+        }
+        None => {
+        }
     }
-} Driver.lingered
+    try await mut driver.deliver(now_ns)
+    try await mut driver.settle()
+} Shared.malformed
 
 /// A port to the instance of `driver` with the credit `credit`, revoked when the instance is deleted.
 fn Shared.ordered_port(self, mut driver: Driver, credit: os::Credit) -> Result[os::Outcome, os::ControlError] fails task::Cancelled uses wait {
@@ -526,6 +583,11 @@ fn Shared.restore[J: Journal](
             return
         }
     }
+    if driver.updates() {
+        discard attempt await done.send(Err(os::ControlError.NotRunning))
+        return
+    }
+    try await self.end_probation(mut driver, ended: journal::ProbationEnd.Restart, journal)
     match moving {
         Some(Moving(bundle: bundle, described: described)) => {
             match described {
@@ -549,70 +611,8 @@ fn Shared.restore[J: Journal](
     driver.changed_by = cause
     driver.restoring = Some(take saved)
     mut driver.waiters.push(Waiter(done: take done, awaits: Awaited.Running))
-    try await self.stop(mut driver, then: Then.Restart, journal)
-    if driver.lifecycle == Some(os::Lifecycle.Failed) or driver.lifecycle == Some(os::Lifecycle.Stopped) or driver.lifecycle.is_none() {
-        try await self.create_or_start(mut driver, sender, journal, s, lazily: false)
-    }
+    try await self.restart(mut driver, sender, journal, s)
 } Shared.restore
-
-/// Appends the message of the dead letter `letter` read as the instance's dead letter `seq` to its intake under the cause `cause`, flagged redelivered and noted on the letter once handled, starting a hibernated instance; tells `done` once it is queued, or why it is not.
-fn Shared.redeliver[J: Journal](
-    self,
-    mut driver: Driver,
-    seq: u64,
-    cause: u64,
-    take letter: Result[os::DeadLetter, os::ControlError],
-    take done: task::Sender[Result[os::Outcome, os::ControlError]],
-    now_ns: u64,
-    sender: task::Sender[Input],
-    journal: J,
-    s: task::Scope,
-    ) fails task::Cancelled uses wait {
-    let read = match letter {
-        Ok(found) => found
-        Err(failure) => {
-            discard attempt await done.send(Err(take failure))
-            return
-        }
-    }
-    let Some(message) = read.message else {
-        discard attempt await done.send(Err(os::ControlError.DeadLetterEmpty))
-        return
-    }
-    let Some(protocols) = protocols_of(self.components, spec: driver.spec, hosted: driver.hosted) else {
-        discard attempt await done.send(Err(os::ControlError.Missing))
-        return
-    }
-    if not driver.takes_calls() {
-        discard attempt await done.send(Err(os::ControlError.Stopped))
-        return
-    }
-    let alloc = self.config.alloc
-    var encoded = sys::Encoded.empty(alloc)
-    mut encoded.bytes.append(message.view())
-    mut driver.queue.push(Queued(call: os::Call(hash: protocols.own, encoded: take encoded, reply: None, lease: os::Lease.free(alloc), header: os::Header.redelivered(cause)), since_ns: now_ns, redelivery: Some(seq)))
-    driver.counted()
-    if driver.lifecycle == Some(os::Lifecycle.Hibernated) {
-        driver.changed_by = cause
-        try await self.start(mut driver, sender, journal, s)
-    }
-    try await mut driver.deliver(now_ns)
-    discard attempt await done.send(Ok(os::Outcome.Done))
-} Shared.redeliver
-
-/// Notes `noted` on its dead letter from a task of `s`, through the instance's View of `/state`.
-fn Shared.note(self, mut driver: Driver, take noted: Noted, s: task::Scope) fails task::Cancelled uses wait {
-    let alloc = self.config.alloc
-    let directory = self.directory.share()
-    let moniker = ident::Moniker(text: driver.moniker.text)
-    let minted = await when directory => directory.state_view(mut driver.minted, moniker: ident::Moniker(text: moniker.text), principal: ident::Principal(text: driver.spec.principal.text), alloc)
-    let Some(view) = minted else {
-        return
-    }
-    discard s.spawn(fn[take noted, take moniker]() fails task::Cancelled uses wait limits stack 32_768 {
-        try await note_redelivery(view, moniker, take noted, alloc)
-    })
-} Shared.note
 
 /// Reads, from a task of `s`, the dead letter `seq` or the checkpoint `number` of the instance through its View of `/state` for an order of the cause `cause`, handing what it read to the driver through `sender` with `done`; a checkpoint of an instance keeping none is `instance.volatile`.
 fn Shared.read_state(
@@ -705,10 +705,18 @@ fn Shared.order[J: Journal](
             mut driver.set_probation(bundle, probation)
             mut driver.waiters.push(Waiter(done: take done, awaits: Awaited.Probation(bundle: bundle, probation: probation)))
         }
-        os::Action.Revert(bundle: bundle) => {
+        os::Action.Revert(bundle: bundle, planned: planned) => {
             if driver.in_probation() and driver.spec.bundle == bundle {
-                try await self.revert_update(mut driver, reason: journal::RevertReason.Grouped, journal)
+                if planned {
+                    driver.planned_revert = driver.update_commit()
+                }
+                try await self.revert_update(mut driver, reason: journal::RevertReason.Grouped, sender, journal, s)
             }
+            discard attempt await done.send(Ok(os::Outcome.Done))
+        }
+        os::Action.Watch(window: window) => mut driver.open_window(take window, take done)
+        os::Action.Probe => {
+            try await self.probe(mut driver, sender, s)
             discard attempt await done.send(Ok(os::Outcome.Done))
         }
         os::Action.SuspendAfter(ms: ms) => {
@@ -723,12 +731,6 @@ fn Shared.order[J: Journal](
             discard attempt await done.send(Ok(os::Outcome.Done))
         }
         os::Action.Suspended(seen: seen) => mut driver.waiters.push(Waiter(done: take done, awaits: Awaited.Suspension(seen: seen)))
-        os::Action.Converge(desired: desired) => {
-            if desired > driver.showing.desired {
-                driver.showing.desired = desired
-            }
-            discard attempt await done.send(Ok(os::Outcome.Done))
-        }
         os::Action.Describe => {
             discard attempt await done.send(self.described(driver))
         }
@@ -760,33 +762,49 @@ fn Shared.order_lifecycle[J: Journal](
         os::Action.Delete(unplugged: unplugged) => {
             driver.deleting = Some(take done)
             driver.unplugged = unplugged
-            try await self.stop(mut driver, then: Then.Stop, journal)
+            try await self.stop(mut driver, then: Then.Stop, sender, journal, s)
         }
-        os::Action.Specify(spec: spec) => {
+        os::Action.Specify(spec: spec, commit: commit) => {
+            if driver.went_back(commit) {
+                discard attempt await done.send(Ok(os::Outcome.Done))
+                return
+            }
             let reshared = spec.share != driver.spec.share
             if spec.bundle != driver.spec.bundle and driver.job.is_none() {
-                try await self.update(mut driver, renewed: mem::Heap.of(self.config.alloc).boxed(take spec), sender, s)
-            } else if mut driver.specify(take spec) {
-                try await self.renew(mut driver, sender, journal, s)
-            } else if reshared {
-                try await self.reshare(mut driver)
+                try await self.update(mut driver, renewed: mem::Heap.of(self.config.alloc).boxed(take spec), commit, sender, s)
+            } else {
+                driver.renewing = None
+                if mut driver.specify(take spec) {
+                    try await self.renew(mut driver, sender, journal, s)
+                } else if reshared {
+                    try await self.reshare(mut driver)
+                }
             }
             discard attempt await done.send(Ok(os::Outcome.Done))
         }
         os::Action.Start => {
             mut driver.waiters.push(Waiter(done: take done, awaits: Awaited.Running))
-            try await self.create_or_start(mut driver, sender, journal, s, lazily: true)
+            if not driver.grounded {
+                try await self.create_or_start(mut driver, sender, journal, s, lazily: true)
+            }
+        }
+        os::Action.Converge(stopped: stopped, desired: desired) => {
+            driver.converging = driver.converging.max(desired)
+            match first stopped {
+                Some(true) => try await self.stop(mut driver, then: Then.Stop, sender, journal, s)
+                Some(false) if not driver.grounded => try await self.create_or_start(mut driver, sender, journal, s, lazily: true)
+                else => {
+                }
+            }
+            discard attempt await done.send(Ok(os::Outcome.Done))
         }
         os::Action.Stop => {
             mut driver.waiters.push(Waiter(done: take done, awaits: Awaited.Stopped))
-            try await self.end_probation(mut driver, ended: journal::ProbationEnd.Stop, journal)
-            try await self.stop(mut driver, then: Then.Stop, journal)
+            try await self.stop(mut driver, then: Then.Stop, sender, journal, s)
         }
         os::Action.Fail(code: code) => {
             mut driver.waiters.push(Waiter(done: take done, awaits: Awaited.Stopped))
-            mut driver.showing.faulted(text::String.of(code.as_str(), alloc: self.config.alloc))
-            try await self.end_probation(mut driver, ended: journal::ProbationEnd.Stop, journal)
-            try await self.stop(mut driver, then: Then.Fail, journal)
+            try await self.stop(mut driver, then: Then.Fail(code: code), sender, journal, s)
         }
         os::Action.Cancel(principal: principal) => {
             if not driver.runs_job() {
@@ -799,7 +817,7 @@ fn Shared.order_lifecycle[J: Journal](
             }
             mut driver.cancel_job("cancel")
             mut driver.waiters.push(Waiter(done: take done, awaits: Awaited.Stopped))
-            try await self.stop(mut driver, then: Then.Stop, journal)
+            try await self.stop(mut driver, then: Then.Stop, sender, journal, s)
         }
         os::Action.Freeze => {
             if not driver.runs_job() or not driver.spec.principal.text.as_str().starts_with("agent.") {
@@ -808,15 +826,11 @@ fn Shared.order_lifecycle[J: Journal](
             }
             mut driver.cancel_job("freeze")
             mut driver.waiters.push(Waiter(done: take done, awaits: Awaited.Stopped))
-            try await self.stop(mut driver, then: Then.Stop, journal)
+            try await self.stop(mut driver, then: Then.Stop, sender, journal, s)
         }
         os::Action.Restart => {
             mut driver.waiters.push(Waiter(done: take done, awaits: Awaited.Running))
-            try await self.end_probation(mut driver, ended: journal::ProbationEnd.Restart, journal)
-            try await self.stop(mut driver, then: Then.Restart, journal)
-            if driver.lifecycle == Some(os::Lifecycle.Failed) or driver.lifecycle == Some(os::Lifecycle.Stopped) or driver.lifecycle.is_none() {
-                try await self.create_or_start(mut driver, sender, journal, s, lazily: false)
-            }
+            try await self.restart(mut driver, sender, journal, s)
         }
         os::Action.Replay(call: call, redelivery: redelivery, branch: branch, recorded: recorded) => try await self.replay(mut driver, waking: Waking(call: take call, redelivery: redelivery, branch: take branch, recorded: take recorded, done: take done, cause: cause), sender, journal, s)
         os::Action.Hibernate => try await mut driver.order_hibernation(take done, only_idle: false)
@@ -835,7 +849,7 @@ fn changes_lifecycle(action: os::Action) -> bool {
 
 /// Tells `done` the instance's lifecycle, `port.no-target` before it is created.
 fn Driver.tell_lifecycle(self, take done: task::Sender[Result[os::Outcome, os::ControlError]]) fails task::Cancelled uses wait {
-    let answer: Result[os::Outcome, os::ControlError] = match self.lifecycle {
+    let answer: Result[os::Outcome, os::ControlError] = match self.state() {
         Some(lifecycle) => Ok(os::Outcome.Lifecycle(lifecycle))
         None => Err(os::ControlError.Missing)
     }
@@ -930,48 +944,6 @@ fn Driver.regained(mut self, grants: mem::Map[u64, ident::Principal], commit: u6
     }
 } Driver.regained
 
-/// Restarts the instance, or starts it from `failed`, what its Env is built from having changed.
-fn Shared.renew[J: Journal](
-    self,
-    mut driver: Driver,
-    sender: task::Sender[Input],
-    journal: J,
-    s: task::Scope,
-    ) fails task::Cancelled uses wait {
-    try await self.stop(mut driver, then: Then.Restart, journal)
-    match driver.lifecycle {
-        Some(os::Lifecycle.Stopped) or Some(os::Lifecycle.Failed) => try await self.create_or_start(mut driver, sender, journal, s, lazily: false)
-        else => {
-        }
-    }
-} Shared.renew
-
-/// Creates the instance from its specification, or starts it from `stopped` or `failed`: at once, unless it is lazy and `lazily`, as for a start clearing `stopped`, when it hibernates instead.
-fn Shared.create_or_start[J: Journal](
-    self,
-    mut driver: Driver,
-    sender: task::Sender[Input],
-    journal: J,
-    s: task::Scope,
-    lazily: bool,
-    ) fails task::Cancelled uses wait {
-    match driver.lifecycle {
-        None or Some(os::Lifecycle.Stopped) or Some(os::Lifecycle.Failed) => {
-        }
-        else => return
-    }
-    if driver.lifecycle == Some(os::Lifecycle.Failed) {
-        driver.restarts = Restarts.none(self.config.alloc)
-    }
-    driver.spec.stopped = false
-    driver.gate.set(open: true)
-    if driver.spec.lazy and lazily {
-        driver.lifecycle = Some(os::Lifecycle.Hibernated)
-        return
-    }
-    try await self.start(mut driver, sender, journal, s)
-} Shared.create_or_start
-
 /// Starts a new incarnation: draws its cell and account, builds its world, and runs its domain; for a job, first prepares its run, then runs its `main`.
 fn Shared.start[J: Journal](
     self,
@@ -981,6 +953,7 @@ fn Shared.start[J: Journal](
     s: task::Scope,
     ) fails task::Cancelled uses wait {
     driver.lifecycle = Some(os::Lifecycle.Starting)
+    driver.grounded = false
     if driver.job_unprepared() {
         try await self.prepare_job(mut driver, sender, s)
         return
@@ -1003,13 +976,19 @@ fn Shared.start[J: Journal](
     try await self.place(mut driver, journal)
     let config = try await self.configuration(mut driver)
     let bundled = driver.bundled()
-    let Some(Incarnation(budget: budget, account: account, serial: serial, piping: piping, filing: filing, netting: netting, world: world, exec: exec)) = try await self.incarnation(mut driver, journal, s) else {
-        return
+    let drawn = match try await self.incarnation(mut driver, s) {
+        Ok(found) => found
+        Err(code) => {
+            try await self.not_started(mut driver, code, sender, journal, s)
+            return
+        }
     }
+    let Incarnation(budget: budget, account: account, serial: serial, piping: piping, filing: filing, netting: netting, world: world, exec: exec) = drawn
     driver.lost = mem::Set[u64].empty(self.config.alloc)
     let task::Channel(sender: deliveries, receiver: delivered) = task::Channel[Delivery].bounded(2, alloc: self.config.alloc)
     let task::Channel(sender: marks, receiver: marked) = task::Channel[Mark].bounded(2, alloc: self.config.alloc)
     let gauged = marks.split()
+    let pulse = mem::Shared.of(Pulse.still(), alloc: self.config.alloc)
     let abandoner = mem::Shared.of(sys::Abandoner.new(), alloc: self.config.alloc)
     let executor = account.id()
     self.bind(executor, account: driver.slot, reservation: driver.reservation, group: 0)
@@ -1023,9 +1002,13 @@ fn Shared.start[J: Journal](
             driver.lifecycle = Some(os::Lifecycle.Running)
             journal.record(driver.slot, cause: driver.cause, event: Event.Started(incarnation: driver.incarnation, from: journal::StartedFrom.Start))
         }
-        None => self.launch(s, component: text::String.of(driver.spec.component.as_str(), alloc: self.config.alloc), bundle: take bundled, take world, serving: Serving(deliveries: take delivered, reports: sender.split(), marks: take marks, incarnation: driver.incarnation, clock: self.config.clock, abandoner: abandoner.share(), suspend_ms: driver.suspend_ms.value_or(0), keeping: keeping, restore: take restore, revival: revival, updated: updated, replay: take replay, config: take config, forking: None, recorder: Some(driver.recorder.share()), postponed: driver.unanswered(), space: space), exec, alloc, abandoner: abandoner.share(), ended: sender.split(), incarnation: driver.incarnation, header)
+        None => self.launch(s, component: text::String.of(driver.spec.component.as_str(), alloc: self.config.alloc), bundle: take bundled, take world, serving: Serving(deliveries: take delivered, reports: sender.split(), marks: take marks, pulse: pulse.share(), slow_ns: u64.widen(driver.spec.handlers.slow_ms) * NS_PER_MS, incarnation: driver.incarnation, clock: self.config.clock, abandoner: abandoner.share(), suspend_ms: driver.suspend_ms.value_or(0), keeping: keeping, restore: take restore, revival: revival, updated: updated, replay: take replay, config: take config, forking: None, recorder: Some(driver.recorder.share()), postponed: driver.unanswered(), space: space), exec, alloc, abandoner: abandoner.share(), ended: sender.split(), incarnation: driver.incarnation, header)
     }
-    self.watch(s, marks: take marked, take held, abandoner: abandoner.share(), inputs: sender.split(), incarnation: driver.incarnation, handlers: driver.spec.handlers, number: driver.slot)
+    let limit_ns: Option[u64] = match driver.job {
+        Some(_) => None
+        None => Some(handler_limit_ns(driver.spec.handlers))
+    }
+    self.watch(s, marks: take marked, take held, take pulse, abandoner: abandoner.share(), inputs: sender.split(), incarnation: driver.incarnation, limit_ns, number: driver.slot)
     if updated {
         match driver.ticking() {
             Some(ticking) => self.probation(s, inputs: sender.split(), incarnation: driver.incarnation, take ticking)
@@ -1034,6 +1017,9 @@ fn Shared.start[J: Journal](
         }
     }
     driver.domain = Some(Domain(deliveries: take deliveries, abandoner: take abandoner, outstanding: None, executor: executor))
+    if driver.job.is_none() and driver.letters.written.is_none() {
+        try await self.write_letters(mut driver, sender, s)
+    }
     try await self.gauges.watch(driver.moniker.text.as_str(), watch: take gauged, alloc: self.config.alloc)
 } Shared.start
 
@@ -1092,21 +1078,15 @@ fn Shared.isolation(self, driver: Driver) -> Option[Isolation] {
     return Some(Isolation(space: space.label(), key: space.key(), principal: driver.spec.principal.text, bytes: driver.spec.budget.limit, vouching: self.vouching.naming(driver.slot)))
 } Shared.isolation
 
-/// The cell, account, executor, streams and world of the incarnation the driver starts; `None` once it gave up the instance for lack of one, or of an isolated space on a machine without `user-mode` (`place.unavailable`).
-fn Shared.incarnation[J: Journal](self, mut driver: Driver, journal: J, s: task::Scope) -> Option[Incarnation] fails task::Cancelled uses wait {
+/// The cell, account, executor, streams and world of the incarnation the driver starts, or the code of what it lacks, `place.unavailable` for an isolated space on a machine without `user-mode`.
+fn Shared.incarnation(self, mut driver: Driver, s: task::Scope) -> Result[Incarnation, text::Fixed[32]] fails task::Cancelled uses wait {
     if not self.config.user_mode and self.space_of(driver) != os::Space.Shared {
-        mut driver.showing.faulted(text::String.of("place.unavailable", alloc: self.config.alloc))
-        try await self.give_up(mut driver, journal, cause: driver.cause)
-        return None
+        return Err(text::Fixed[32].of("place.unavailable"))
     }
     let pacing = try await self.pacing(mut driver)
     let budget = match try await self.resources(mut driver) {
         Ok(cell) => cell
-        Err(code) => {
-            mut driver.showing.faulted(text::String.of(code.as_str(), alloc: self.config.alloc))
-            try await self.give_up(mut driver, journal, cause: driver.cause)
-            return None
-        }
+        Err(code) => return Err(code)
     }
     let account = self.config.exec.split_on(self.config.share(driver.spec.share), alloc: budget.alloc())
     var sources = Some(Sources(clock: self.config.clock, random: self.config.random))
@@ -1116,8 +1096,7 @@ fn Shared.incarnation[J: Journal](self, mut driver: Driver, journal: J, s: task:
     let Some(drawn) = sources else {
         take account.close()
         take budget.close()
-        try await self.give_up(mut driver, journal, cause: driver.cause)
-        return None
+        return Err(text::Fixed[32].of("instance.env-incomplete"))
     }
     let piping = match attempt await self.job_pipe(mut driver, s) {
         Ok(served) => served
@@ -1129,16 +1108,18 @@ fn Shared.incarnation[J: Journal](self, mut driver: Driver, journal: J, s: task:
     }
     let serial = pacing.serial(account)
     let exec = executor_of(account, serial)
-    let request = Request(moniker: ident::Moniker(text: driver.moniker.text), slot: driver.slot, cell: budget.alloc(), exec: exec, clock: pacing.clock(drawn.clock), wall: pacing.wall(self.config.wall), random: drawn.random, withheld: self.withheld, attribution: Some(os::Attribution.of(self.vouching.naming(driver.slot), own: driver.own_cause)), isolated: self.isolation(driver).is_some(), orders: self.orders.split(), logs: self.logs.split(), forking: None, alloc: self.config.alloc)
+    let request = Request(moniker: ident::Moniker(text: driver.moniker.text), slot: driver.slot, speaks: declared_ports(driver.hosted, alloc: self.config.alloc), cell: budget.alloc(), exec: exec, clock: pacing.clock(drawn.clock), wall: pacing.wall(self.config.wall), random: drawn.random, withheld: self.withheld, attribution: Some(os::Attribution.of(self.vouching.naming(driver.slot), own: driver.own_cause)), isolated: self.isolation(driver).is_some(), orders: self.orders.split(), logs: self.logs.split(), forking: None, alloc: self.config.alloc)
     let directory = self.directory.share()
     let built = await when directory => directory.world(driver.spec, minted: mut driver.minted, request)
-    let Some(granted) = built else {
-        close_pipe(take piping)
-        close_serial(take serial)
-        take account.close()
-        take budget.close()
-        try await self.give_up(mut driver, journal, cause: driver.cause)
-        return None
+    let granted = match built {
+        Ok(found) => found
+        Err(code) => {
+            close_pipe(take piping)
+            close_serial(take serial)
+            take account.close()
+            take budget.close()
+            return Err(code)
+        }
     }
     var world = granted
     match stdio_of(piping) {
@@ -1164,7 +1145,7 @@ fn Shared.incarnation[J: Journal](self, mut driver: Driver, journal: J, s: task:
         None => {
         }
     }
-    return Some(Incarnation(budget: take budget, account: take account, serial: take serial, piping: take piping, filing: take filing, netting: take netting, world: take world, exec: exec))
+    return Ok(Incarnation(budget: take budget, account: take account, serial: take serial, piping: take piping, filing: take filing, netting: take netting, world: take world, exec: exec))
 } Shared.incarnation
 
 /// What a new incarnation takes: the CPU reservation of a `latency` share, admitted unless one is, `budget.over-reservation` when no CPU holds it, then its cell, the reservation ending when the cell is refused.
@@ -1296,12 +1277,12 @@ fn leading_header(dispatched: os::Header, queue: mem::List[Queued]) -> os::Heade
     return held
 } leading_header
 
-/// The cell of a new incarnation: split at the specification's limit from the pool the machine names, `budget.memory-pressure` while every pool is at the top pressure level; or for a reserved instance from the store over its region, which its first start takes and later starts reuse, `budget.over-reservation` when no free range holds the region.
+/// The cell of a new incarnation: split at the specification's limit from the pool the machine names, `MEMORY_PRESSURE` while every pool is at the top pressure level; or for a reserved instance from the store over its region, which its first start takes and later starts reuse, `budget.over-reservation` when no free range holds the region.
 fn Shared.cell(self, mut driver: Driver) -> Result[mem::Budget, text::Fixed[32]] fails task::Cancelled uses wait {
     let limit = driver.spec.budget.limit
     if not driver.spec.budget.reserved {
         let Some(pooled) = try await self.machine.pool() else {
-            return Err(text::Fixed[32].of("budget.memory-pressure"))
+            return Err(text::Fixed[32].of(MEMORY_PRESSURE))
         }
         driver.pool = pooled.number
         return Ok(pooled.alloc.split(usize.widen(limit)))
@@ -1314,51 +1295,6 @@ fn Shared.cell(self, mut driver: Driver) -> Result[mem::Budget, text::Fixed[32]]
     }
     return Ok(store.alloc().split(usize.widen(limit)))
 } Shared.cell
-
-/// What an incarnation's watch holds: its cell, whether a reserved region supplies it, its account, the serial executor it runs on when it has one, the root entries of a job's standard streams, file view and network view, the shares it starts in, and the length of its instance's queue.
-linear struct Held {
-    budget: mem::Budget
-    reserved: bool
-    account: task::Account
-    serial: Option[task::Account]
-    piping: Option[sys::Minter[Streams, Pipe, u8]]
-    filing: Option[sys::Minter[Files, Filing, u8]]
-    netting: Option[sys::Minter[Nets, Netting, u8]]
-    shares: Shares
-    intake: mem::Shared[core::atomic::AtomicU32]
-    bundle: ident::HashValue
-    traps: u64
-} Held
-
-/// The handler calls an incarnation's watch counted: how many, by run time in the buckets of `os::Gauge`.
-struct Calls derives Copy {
-    count: u64
-    latency: Array[u64, 32]
-} Calls
-
-/// The gauge of the incarnation `incarnation` that `held` keeps, its handler calls being `calls` and its account's energy `energy`.
-fn Held.gauge(
-    self,
-    incarnation: u64,
-    calls: Calls,
-    energy: Energy,
-    cpu_ns: u64,
-    transferred: Folded,
-    shares: Shares,
-    ) -> os::Gauge {
-    return os::Gauge(intake: self.intake.contents().load(), memory: os::Usage(charged: u64.widen(self.budget.charged()), limit: u64.widen(self.budget.limit()), peak: u64.widen(self.budget.peak())), reserved: self.reserved, executor: self.account.id(), cpu_ns: cpu_ns, traffic: transferred.traffic, energy_mj: energy.used_mj(), throttled: energy.throttled, class: shares.class, bundle: self.bundle, incarnation: incarnation, messages: calls.count, latency: calls.latency, traps: self.traps)
-} Held.gauge
-
-/// The bucket of a handler call that ran `ns`: 0 below 1 µs, k from 2^(k−1) to 2^k µs, 31 beyond.
-fn latency_bucket(ns: u64) -> usize {
-    var micros = ns / 1_000
-    var bucket: usize = 0
-    while micros > 0 and bucket < 31 {
-        micros = micros >> 1
-        bucket += 1
-    }
-    return bucket
-} latency_bucket
 
 /// Runs an incarnation's domain under `header` on a task of `s` through `exec` and `alloc`, then tells its driver how it ended. For a bundle's component, the domain reads its bundle's image first, as `Unloadable` with the read's code when that fails.
 fn Shared.launch(
@@ -1414,405 +1350,6 @@ struct Launched {
     serving: Serving
 } Launched
 
-/// Watches an incarnation's handlers on a task of `s`, answering the readings of its gauge from `held` until its domain has ended, then closes its account and cell: a handler call past `handlers.handler_s` abandons the domain, and one of `handlers.slow_ms` or more is reported slow. The instance's account is numbered `number`.
-fn Shared.watch(
-    self,
-    s: task::Scope,
-    take marks: task::Receiver[Mark],
-    take held: Held,
-    take abandoner: mem::Shared[sys::Abandoner],
-    take inputs: task::Sender[Input],
-    incarnation: u64,
-    handlers: os::Limits,
-    number: u32,
-    ) {
-    let clock = self.config.clock
-    let busy_mw = self.machine.busy_mw()
-    let charging = Charging(gauges: self.gauges.share(), account: number)
-    discard s.spawn(fn[take marks, take held, take abandoner, take inputs, take busy_mw, take charging]() fails task::Cancelled uses wait limits stack 16_384 {
-        let watched = attempt await watch_marks(take marks, held, abandoner, inputs, clock, busy_mw, incarnation, handlers, charging)
-        let Held(budget: budget, reserved: _, account: account, serial: serial, piping: piping, filing: filing, netting: netting, shares: _, intake: _, bundle: _, traps: _) = held
-        close_files(take filing)
-        close_nets(take netting)
-        close_pipe(take piping)
-        close_serial(take serial)
-        take account.close()
-        take budget.close()
-        match watched {
-            Ok(_) => {
-            }
-            Err(cancelled) => fail cancelled
-        }
-    })
-} Shared.watch
-
-/// Where the CPU time of an incarnation's account goes: the gauges, which fold the handler calls of other accounts' messages into those, and the number of the incarnation's account.
-struct Charging {
-    gauges: Gauges
-    account: u32
-} Charging
-
-/// Takes the marks of an incarnation until its domain has ended, bounding each handler call it tells of and answering each reading with the gauge of `held`, folding each handler call of another account's message into that account through `charging`; charges its account's energy at the power `busy_mw` holds after each handler call and reading.
-fn watch_marks(
-    take marks: task::Receiver[Mark],
-    held: Held,
-    abandoner: mem::Shared[sys::Abandoner],
-    inputs: task::Sender[Input],
-    clock: sys::Clock,
-    busy_mw: mem::Shared[core::atomic::AtomicU64],
-    incarnation: u64,
-    handlers: os::Limits,
-    charging: Charging,
-    ) fails task::Cancelled uses wait {
-    var receiver = marks
-    var overran_at: Option[u64] = None
-    var calls = Calls(count: 0, latency: Array[u64, 32].filled(0))
-    var spent = Spent(energy: Energy.of(budget_mj_per_h: held.shares.energy_mj_per_h, now_ns: now(clock)), charged_ns: 0)
-    var resharing = Resharing.of(held.shares)
-    var folds = Folds(out_ns: 0, in_base: try await charging.gauges.folded(charging.account))
-    loop {
-        var received: Option[Mark] = None
-        match overran_at {
-            None => {
-                received = try await mut receiver.receive()
-            }
-            Some(at) => {
-                let left = at.saturating_sub(now(clock))
-                let within = try await task::within_ns(clock, ns: left, body: fn[mut receiver]() -> Option[Mark] fails task::Cancelled uses wait {
-                    return try await mut receiver.receive()
-                })
-                match within {
-                    Some(given) => {
-                        received = given
-                    }
-                    None => {
-                        overran_at = None
-                        discard attempt await inputs.send(Input.Overran(incarnation: incarnation))
-                        abandoner.contents().trigger()
-                        continue
-                    }
-                }
-            }
-        }
-        match received {
-            Some(Mark.Began) => {
-                overran_at = Some(now(clock).saturating_add(u64.widen(handlers.handler_s) * 1_000 * NS_PER_MS))
-            }
-            Some(Mark.Took(ns: ns)) => {
-                overran_at = None
-                let folded = try await charging.gauges.folded(charging.account)
-                mut spent.charge(used_ns: folds.charged(held, folded), busy_mw: busy_mw.contents().load(), now_ns: now(clock))
-                mut resharing.settle(held.account, mut spent)
-                calls.count += 1
-                calls.latency[latency_bucket(ns)] += 1
-                if ns >= u64.widen(handlers.slow_ms) * NS_PER_MS {
-                    discard attempt await inputs.send(Input.Slow(ns: ns))
-                }
-            }
-            Some(Mark.Charged(account: account, ns: ns)) => {
-                folds.out_ns = folds.out_ns.saturating_add(ns)
-                try await charging.gauges.fold(account, ns)
-            }
-            Some(Mark.Read(reply: reply)) => {
-                let folded = try await charging.gauges.folded(charging.account)
-                let used = folds.charged(held, folded)
-                mut spent.charge(used_ns: used, busy_mw: busy_mw.contents().load(), now_ns: now(clock))
-                if overran_at.is_none() {
-                    mut resharing.settle(held.account, mut spent)
-                }
-                discard attempt await reply.send(held.gauge(incarnation, calls, energy: spent.energy, cpu_ns: used, transferred: folded.since(folds.in_base), shares: resharing.shares))
-            }
-            Some(Mark.Reshare(shares: next)) => {
-                resharing.pending = Some(next)
-                if overran_at.is_none() {
-                    mut resharing.settle(held.account, mut spent)
-                }
-            }
-            else => return
-        }
-    }
-} watch_marks
-
-/// What an incarnation's account has folded: the time its handler calls of other accounts' messages took, and what had been folded into it when it started.
-struct Folds derives Copy {
-    out_ns: u64
-    in_base: Folded
-} Folds
-
-/// The CPU time charged to the incarnation's account, as `folded` holds what was folded into it: its tasks' time, less its handler calls of other accounts' messages, with those of its messages in other instances since it started.
-fn Folds.charged(self, held: Held, folded: Folded) -> u64 {
-    return held.account.used_ns().saturating_sub(self.out_ns).saturating_add(folded.since(self.in_base).ns)
-} Folds.charged
-
-/// Stops the instance, or has it start again once stopped when `then` is `Restart`, or enter `failed` when it is `Fail`: queued calls stay for a restart and are dropped or failed otherwise, what a hibernation left it is dropped, and an instance not yet created is created `stopped`.
-fn Shared.stop[J: Journal](self, mut driver: Driver, then: Then, journal: J) fails task::Cancelled uses wait {
-    mut driver.forget_hibernation()
-    if then == Then.Stop {
-        driver.spec.stopped = true
-    }
-    if then == Then.Stop or then == Then.Fail {
-        driver.gate.set(open: false)
-        try await mut driver.refuse_queued()
-    }
-    match driver.lifecycle {
-        Some(os::Lifecycle.Running) => {
-        }
-        Some(os::Lifecycle.Stopping) => {
-            driver.then = then
-            return
-        }
-        Some(os::Lifecycle.Starting) or Some(os::Lifecycle.Hibernated) => {
-            if driver.domain.is_none() {
-                if driver.lifecycle == Some(os::Lifecycle.Hibernated) {
-                    try await self.tell_released(driver)
-                }
-                mut driver.stopped(journal, abandoned: false)
-                if then == Then.Fail {
-                    try await self.give_up(mut driver, journal, cause: driver.cause)
-                }
-                return
-            }
-        }
-        None => {
-            if then == Then.Stop {
-                driver.lifecycle = Some(os::Lifecycle.Stopped)
-            }
-            if then == Then.Fail {
-                driver.lifecycle = Some(os::Lifecycle.Failed)
-            }
-            return
-        }
-        else => {
-            if then == Then.Fail {
-                try await self.give_up(mut driver, journal, cause: driver.cause)
-            }
-            return
-        }
-    }
-    driver.lifecycle = Some(os::Lifecycle.Stopping)
-    driver.then = then
-    if driver.job.is_some() {
-        mut driver.cancel_job("stop")
-        return
-    }
-    let Some(domain) = driver.domain else {
-        return
-    }
-    let hand = match then {
-        Then.Update => Some(Handing(under: self.handing_shape(driver)))
-        else => None
-    }
-    discard attempt await domain.deliveries.send(Delivery.Stop(hand: hand))
-} Shared.stop
-
-/// Handles the end of the running incarnation's domain: a stop it was asked for, or an abandonment and the restart policy.
-fn Shared.ended[J: Journal](
-    self,
-    mut driver: Driver,
-    take outcome: Result[Ended, sys::Trap],
-    sender: task::Sender[Input],
-    journal: J,
-    s: task::Scope,
-    ) fails task::Cancelled uses wait {
-    match first outcome {
-        Ok(Ended.Hibernated) => {
-            try await self.slept(mut driver, sender, journal, s)
-            try await mut driver.settle()
-            return
-        }
-        else => {
-        }
-    }
-    try await self.end_reservation(mut driver)
-    let dead = match first outcome {
-        Err(_) if driver.abandonment != Abandonment.Lingered => driver.handled_message()
-        else => None
-    }
-    let trapped = driver.at_fault()
-    let running = driver.running_span(now_ns: now(self.config.clock))
-    let outstanding = driver.outstanding_taken()
-    try await mut driver.end_domain()
-    let handed = match first outcome {
-        Ok(Ended.Stopped) => driver.then == Then.Update
-        else => false
-    }
-    if not handed {
-        try await self.tell_released(driver)
-    }
-    try await self.recording_ended(mut driver, trapped: outcome.is_err(), s)
-    if outcome.is_err() {
-        match mut driver.take_replaying() {
-            Some(input) => {
-                let Err(trap) = outcome else {
-                    return
-                }
-                try await self.replay_trapped(mut driver, trap, take input, sender, journal, s)
-                return
-            }
-            None => {
-            }
-        }
-    }
-    let ran = match first outcome {
-        Ok(Ended.Stopped) or Ok(Ended.Hibernated) => true
-        else => false
-    }
-    let updated_to = driver.spec.bundle
-    if not ran and mut driver.revert(revert_reason(outcome), alloc: self.config.alloc) {
-        driver.probated = Some(Probated(bundle: updated_to, reverted: true))
-        try await self.restart_reverted(mut driver, take outcome, take dead, outstanding, sender, journal, s)
-        return
-    }
-    match outcome {
-        Ok(Ended.Stopped) or Ok(Ended.Hibernated) => {
-            mut driver.stopped(journal, abandoned: false)
-            try await self.after_stop(mut driver, sender, journal, s)
-        }
-        Ok(Ended.EnvIncomplete) or Ok(Ended.Unhealthy) or Ok(Ended.CheckpointUndecodable) => try await self.give_up(mut driver, journal, cause: driver.cause)
-        Ok(Ended.Unloadable(code: code)) => {
-            mut driver.showing.faulted(text::String.of(code.as_str(), alloc: self.config.alloc))
-            try await self.give_up(mut driver, journal, cause: driver.cause)
-        }
-        Err(trap) => {
-            driver.recorder.trapped(outstanding)
-            match running {
-                Some(span) => {
-                    var ended = span
-                    ended.trapped = Some(trap.kind())
-                    journal.span(driver.slot, span: ended)
-                }
-                None => {
-                }
-            }
-            try await self.after_trap(mut driver, trap, take dead, trapped, sender, journal, s)
-        }
-    }
-    try await mut driver.settle()
-} Shared.ended
-
-/// Carries out what follows the stop of the instance: nothing for a stop, `failed` for a failure, and a start otherwise.
-fn Shared.after_stop[J: Journal](
-    self,
-    mut driver: Driver,
-    sender: task::Sender[Input],
-    journal: J,
-    s: task::Scope,
-    ) fails task::Cancelled uses wait {
-    match driver.then {
-        Then.Stop => {
-        }
-        Then.Fail => try await self.give_up(mut driver, journal, cause: driver.cause)
-        Then.Restart or Then.Update => try await self.create_or_start(mut driver, sender, journal, s, lazily: false)
-    }
-} Shared.after_stop
-
-/// Restarts the old code of the update that `outcome`, the end of its new code's domain, reverted, the message `dead` a trap's handler took becoming a dead letter.
-fn Shared.restart_reverted[J: Journal](
-    self,
-    mut driver: Driver,
-    take outcome: Result[Ended, sys::Trap],
-    take dead: Option[Handled],
-    outstanding: Option[Taken],
-    sender: task::Sender[Input],
-    journal: J,
-    s: task::Scope,
-    ) fails task::Cancelled uses wait {
-    let abandoned = outcome.is_err()
-    match outcome {
-        Err(trap) => {
-            driver.recorder.trapped(outstanding)
-            match dead {
-                Some(handled) => try await self.record_dead(mut driver, trap, take handled, s)
-                None => {
-                }
-            }
-        }
-        else => {
-        }
-    }
-    mut driver.stopped(journal, abandoned)
-    try await self.create_or_start(mut driver, sender, journal, s, lazily: false)
-    try await mut driver.settle()
-} Shared.restart_reverted
-
-/// Restarts the instance after `trap` abandoned its domain when it lingered, and otherwise keeps the message `dead` its handler took as a dead letter and abandons it.
-fn Shared.after_trap[J: Journal](
-    self,
-    mut driver: Driver,
-    trap: sys::Trap,
-    take dead: Option[Handled],
-    trapped: u64,
-    sender: task::Sender[Input],
-    journal: J,
-    s: task::Scope,
-    ) fails task::Cancelled uses wait {
-    if driver.abandonment == Abandonment.Lingered {
-        mut driver.stopped(journal, abandoned: true)
-        try await self.after_stop(mut driver, sender, journal, s)
-        return
-    }
-    match dead {
-        Some(handled) => try await self.record_dead(mut driver, trap, take handled, s)
-        None => {
-        }
-    }
-    try await self.abandoned(mut driver, kind: trap.kind(), trapped, sender, journal, s)
-} Shared.after_trap
-
-/// Has the revert under way replay again without `input`, whose replay on the old code ended in `trap`: the input becomes a dead letter and the old code restarts from the old encoding of the state.
-fn Shared.replay_trapped[J: Journal](
-    self,
-    mut driver: Driver,
-    trap: sys::Trap,
-    take input: os::RecordedInput,
-    sender: task::Sender[Input],
-    journal: J,
-    s: task::Scope,
-    ) fails task::Cancelled uses wait {
-    let os::RecordedInput(seq: _, hash: _, encoded: encoded, recorded: _) = input
-    try await self.record_dead(mut driver, trap, handled: Handled(header: os::Header.of_work(cause: driver.cause, slot: driver.slot), message: Some(take encoded), redelivery: None), s)
-    mut driver.stopped(journal, abandoned: true)
-    try await self.create_or_start(mut driver, sender, journal, s, lazily: false)
-    try await mut driver.settle()
-} Shared.replay_trapped
-
-/// The call whose handler call is running: its header, and a copy of its encoding when the driver kept one; `None` when no handler call runs.
-fn Driver.handled_message(self) -> Option[Handled] {
-    let Some(domain) = self.domain else {
-        return None
-    }
-    let Some(outstanding) = domain.outstanding else {
-        return None
-    }
-    let Some(kept) = outstanding.message else {
-        return Some(Handled(header: outstanding.header, message: None, redelivery: outstanding.redelivery))
-    }
-    var message = mem::Bytes.empty(self.alloc)
-    mut message.append(kept.view())
-    return Some(Handled(header: outstanding.header, message: Some(take message), redelivery: outstanding.redelivery))
-} Driver.handled_message
-
-/// The call a handler call was handling: its header, its encoding when kept, and the dead letter it delivered again.
-struct Handled {
-    header: os::Header
-    message: Option[mem::Bytes]
-    redelivery: Option[u64]
-} Handled
-
-/// The outcome of the delivery again of the dead letter `seq`.
-struct Noted {
-    seq: u64
-    redelivery: os::Redelivery
-} Noted
-
-/// The name of the operation `message` calls, empty when it was not kept.
-fn operation_in(message: Option[mem::Bytes], alloc: mem::Alloc) -> text::String {
-    return match message {
-        Some(kept) => operation_of(kept.view(), alloc)
-        None => text::String.empty(alloc)
-    }
-} operation_in
-
 /// The cause of the work running in the domain: the call whose handler call runs, else the incarnation's start.
 fn Driver.at_fault(self) -> u64 {
     let Some(domain) = self.domain else {
@@ -1840,117 +1377,6 @@ fn Driver.running_span(self, now_ns: u64) -> Option[Span] {
     return Some(span)
 } Driver.running_span
 
-/// Records the call `handled`, which the handler call of the incarnation `trap` abandoned was handling, as the instance's next dead letter with the call's header, written from a task of `s` through the instance's View of `/state`; a dead letter it delivered again notes that it became this one.
-fn Shared.record_dead(
-    self,
-    mut driver: Driver,
-    trap: sys::Trap,
-    take handled: Handled,
-    s: task::Scope,
-    ) fails task::Cancelled uses wait {
-    let Handled(header: header, message: message, redelivery: redelivery) = handled
-    let alloc = self.config.alloc
-    var bytes = Array[u8, 24].filled(0)
-    let carried = header.to_bits()
-    for at in 0..<bytes.len() {
-        bytes[at] = carried[at]
-    }
-    let operation = operation_in(message, alloc)
-    let kind = text::String.of(fault_code(trap.kind()).as_str(), alloc)
-    let report = fault_report(trap, alloc)
-    let letter = os::DeadLetter(seq: 0, incarnation: driver.incarnation, time: self.config.wall.now(self.config.clock), header: bytes, sender: None, operation: take operation, message: take message, kind: take kind, report: take report, redeliveries: mem::List.empty(alloc))
-    let directory = self.directory.share()
-    let moniker = ident::Moniker(text: driver.moniker.text)
-    let principal = ident::Principal(text: driver.spec.principal.text)
-    let minted = await when directory => directory.state_view(mut driver.minted, moniker: ident::Moniker(text: moniker.text), take principal, alloc)
-    let Some(view) = minted else {
-        return
-    }
-    let keep = driver.deleting.is_none()
-    discard s.spawn(fn[take letter, take moniker]() fails task::Cancelled uses wait limits stack 32_768 {
-        let written = try await write_dead(take letter, view, moniker: ident::Moniker(text: moniker.text), keep, alloc)
-        let Some(original) = redelivery else {
-            return
-        }
-        let Some(seq) = written else {
-            return
-        }
-        try await note_redelivery(view, moniker, noted: Noted(seq: original, redelivery: os::Redelivery(cause: header.named_cause(), outcome: os::Redelivered.Dead(seq: seq))), alloc)
-    })
-} Shared.record_dead
-
-/// Applies the restart policy after an abandonment of kind `kind` in work of the cause `trapped`: a restart under it after the backoff, or `failed`.
-fn Shared.abandoned[J: Journal](
-    self,
-    mut driver: Driver,
-    kind: sys::TrapKind,
-    trapped: u64,
-    sender: task::Sender[Input],
-    journal: J,
-    s: task::Scope,
-    ) fails task::Cancelled uses wait {
-    if kind == sys::TrapKind.Exception {
-        journal.record(driver.slot, cause: trapped, event: Event.Integrity(incarnation: driver.incarnation))
-    }
-    journal.record(driver.slot, cause: trapped, event: Event.Trapped(incarnation: driver.incarnation, kind: kind, limit: driver.abandonment == Abandonment.HandlerLimit))
-    driver.changed_by = trapped
-    driver.traps += 1
-    mut driver.forget_hibernation()
-    mut driver.showing.faulted(text::String.of(fault_code(kind).as_str(), alloc: self.config.alloc))
-    let supervisor = driver.moniker.text.as_str() == "supervisor"
-    let policy = driver.spec.restart.policy
-    if policy == os::RestartPolicy.Temporary and not supervisor {
-        try await self.give_up(mut driver, journal, cause: trapped)
-        return
-    }
-    match mut driver.restarts.next(driver.spec.restart, bounded: not supervisor, started_ns: driver.started_ns, now_ns: now(self.config.clock)) {
-        Next.Fail => try await self.give_up(mut driver, journal, cause: trapped)
-        Next.After(ns: ns) => {
-            driver.lifecycle = Some(os::Lifecycle.Starting)
-            self.elapse(s, ns, inputs: sender.split(), incarnation: driver.incarnation)
-        }
-    }
-} Shared.abandoned
-
-/// Tells the driver on a task of `s` when incarnation `incarnation` has spent the grace that ending its keyed tasks has, after which the driver abandons its domain.
-fn Shared.linger(self, s: task::Scope, take inputs: task::Sender[Input], incarnation: u64) {
-    let clock = self.config.clock
-    discard s.spawn(fn[take inputs]() fails task::Cancelled uses wait limits stack 8_192 {
-        try await clock.sleep(STOP_GRACE_MS)
-        discard attempt await inputs.send(Input.Lingered(incarnation: incarnation))
-    })
-} Shared.linger
-
-/// Tells the driver on a task of `s` that the backoff of `ns` before the restart of incarnation `incarnation` has elapsed.
-fn Shared.elapse(
-    self,
-    s: task::Scope,
-    ns: u64,
-    take inputs: task::Sender[Input],
-    incarnation: u64,
-    ) {
-    let clock = self.config.clock
-    discard s.spawn(fn[take inputs]() fails task::Cancelled uses wait limits stack 8_192 {
-        try await clock.sleep_ns(ns)
-        discard attempt await inputs.send(Input.Elapsed(incarnation: incarnation))
-    })
-} Shared.elapse
-
-/// Sends the instance to `failed` in work of the cause `cause`: its queued calls are dropped or failed, and its gate closes.
-fn Shared.give_up[J: Journal](self, mut driver: Driver, journal: J, cause: u64) fails task::Cancelled uses wait {
-    try await self.end_reservation(mut driver)
-    driver.lifecycle = Some(os::Lifecycle.Failed)
-    driver.gate.set(open: false)
-    try await mut driver.refuse_queued()
-    journal.record(driver.slot, cause, event: Event.Failed(restarts: u32.fit(driver.restarts.times.len())))
-} Shared.give_up
-
-/// Records the instance stopped, by the order that last changed its lifecycle.
-fn Driver.stopped[J: Journal](mut self, journal: J, abandoned: bool) {
-    self.lifecycle = Some(os::Lifecycle.Stopped)
-    journal.record(self.slot, cause: self.changed_by, event: Event.Stopped(abandoned: abandoned))
-} Driver.stopped
-
 /// Handles what the domain reports at `now_ns`: that it runs, that it took a call, a request's answer, that its component was suspended or woken, or that a checkpoint failed; gives the outcome of a dead letter delivered again once taken.
 fn Driver.report[J: Journal](mut self, take report: Report, journal: J, now_ns: u64) -> Option[Noted] fails task::Cancelled uses wait {
     var noted: Option[Noted] = None
@@ -1965,13 +1391,13 @@ fn Driver.report[J: Journal](mut self, take report: Report, journal: J, now_ns: 
                 }
             }
         }
-        Report.Health(healthy: _) or Report.RecordingEnded => {
+        Report.Health(healthy: _) or Report.RecordingEnded or Report.Malformed(id: _, operation: _, bytes: _) or Report.Handed(image: _) => {
         }
+        Report.Slow(operation: operation, cause: cause, ns: ns) => journal.record(self.slot, cause, event: Event.SlowHandler(operation: operation, ns: ns))
         Report.Replaying(seq: seq) => mut self.replays(seq)
         Report.ReplayDone(replayed: count) => mut self.reverted(count, journal)
         Report.CheckpointFailed(code: code, bytes: bytes) => journal.record(self.slot, cause: 0, event: Event.CheckpointFailed(code: code, bytes: bytes))
         Report.Published(summary: summary) => mut self.showing.summarize(take summary)
-        Report.Handed(state: state, schema: schema) => mut self.handed(take state, schema)
         Report.Described(schema: encoded) => mut self.described_hosted(encoded.view())
         Report.Replayed(outcome: outcome) => {
             noted = try await mut self.replayed(take outcome)
@@ -2309,7 +1735,9 @@ fn Driver.deliver(mut self, now_ns: u64) fails task::Cancelled uses wait {
     }
     var span: Option[Span] = None
     if header.traced() or self.traces(now_ns) {
-        span = Some(Span(cause: header.cause, start_ns: now_ns, wait_ns: now_ns.saturating_sub(since_ns), run_ns: 0, sender: header.sender, operation: operation_name(encoded.bytes.view(), alloc: self.alloc), trapped: None))
+        var operation = text::Fixed[20].empty()
+        push_cut(mut operation, name: operation_of(encoded.bytes.view(), alloc: self.alloc).as_str())
+        span = Some(Span(cause: header.cause, start_ns: now_ns, wait_ns: now_ns.saturating_sub(since_ns), run_ns: 0, sender: header.sender, operation: operation, trapped: None))
     }
     let outstanding = Outstanding(id: id, reply: take reply, lease: take lease, header: header, message: take message, span: span, redelivery: redelivery)
     let awaited = outstanding.awaited()
@@ -2351,6 +1779,7 @@ fn Driver.end_domain(mut self) fails task::Cancelled uses wait {
         None => {
         }
     }
+    self.probing = None
     self.hibernation_ordered = false
     match mut self.hibernating.extract() {
         Some(done) => {
@@ -2400,15 +1829,6 @@ fn Driver.counted(self) {
     self.intake.contents().store(u32.saturate(self.queue.len()))
 } Driver.counted
 
-/// Whether a call reaching the instance waits in its intake: it is not refused while the instance exists and is not `stopped`, `failed` or stopping for good.
-fn Driver.takes_calls(self) -> bool {
-    return match self.lifecycle {
-        Some(os::Lifecycle.Starting) or Some(os::Lifecycle.Running) or Some(os::Lifecycle.Hibernated) => true
-        Some(os::Lifecycle.Stopping) => self.then == Then.Restart or self.then == Then.Update
-        else => false
-    }
-} Driver.takes_calls
-
 /// Ends a call without delivering it: a one-way call is dropped, a request answered with `answer`, and its credit returns.
 fn refuse(take call: os::Call, take answer: os::Answer) fails task::Cancelled uses wait {
     let os::Call(hash: _, encoded: _, reply: reply, lease: lease, header: _) = call
@@ -2417,29 +1837,28 @@ fn refuse(take call: os::Call, take answer: os::Answer) fails task::Cancelled us
 
 /// Answers the orders waiting for the instance to settle.
 fn Driver.settle(mut self) fails task::Cancelled uses wait {
-    let Some(lifecycle) = self.lifecycle else {
+    let Some(lifecycle) = self.state() else {
         return
+    }
+    let resting = self.renewing.is_none() and (lifecycle == os::Lifecycle.Running or lifecycle == os::Lifecycle.Hibernated or lifecycle == os::Lifecycle.Stopped or lifecycle == os::Lifecycle.Failed)
+    if resting {
+        self.showing.desired = self.showing.desired.max(self.converging)
     }
     var at: usize = 0
     while at < self.waiters.len() {
         let settled = match self.waiters[at].awaits {
             Awaited.Change(seen: seen) => seen != Some(lifecycle)
             Awaited.Stopped => lifecycle == os::Lifecycle.Stopped or lifecycle == os::Lifecycle.Failed
-            Awaited.Running => lifecycle == os::Lifecycle.Running or lifecycle == os::Lifecycle.Hibernated or lifecycle == os::Lifecycle.Failed
+            Awaited.Running => resting
             Awaited.Suspension(seen: seen) => seen != self.suspended
-            Awaited.Probation(bundle: bundle, probation: _) => match self.probated {
-                Some(probated) => probated.bundle == bundle
-                None => false
-            }
+            Awaited.Probation(bundle: bundle, probation: _) => self.probation_of(bundle).is_some() or not self.moves_to(bundle)
+            Awaited.Grounded => not self.grounds()
         }
         if settled {
             let Waiter(done: done, awaits: awaits) = mut self.waiters.remove(at)
             let outcome = match awaits {
                 Awaited.Suspension(seen: _) => os::Outcome.Suspended(self.suspended)
-                Awaited.Probation(bundle: _, probation: _) => os::Outcome.Probated(reverted: match self.probated {
-                    Some(probated) => probated.reverted
-                    None => false
-                })
+                Awaited.Probation(bundle: bundle, probation: _) => os::Outcome.Probated(self.probation_of(bundle).value_or(os::ProbationOutcome.Kept))
                 else => os::Outcome.Lifecycle(lifecycle)
             }
             discard attempt await done.send(Ok(take outcome))
@@ -2460,7 +1879,7 @@ fn Driver.trigger(self) {
 
 /// Releases what the driver holds once its inputs have ended.
 fn Driver.abandon(take self) {
-    let Driver(moniker: _, slot: _, spec: _, lifecycle: _, gate: gate, incarnation: _, traps: _, started_ns: _, queue: _, intake: _, domain: _, then: _, abandonment: _, cause: _, own_cause: _, changed_by: _, traced: _, restarts: _, waiters: _, minted: minted, reserved: _, postponed: _, deleting: _, unplugged: _, suspend_ms: _, suspended: _, showing: _, restoring: _, paused: _, pausing: _, replaying: _, waking: _, hibernating: _, hibernation_ordered: _, hibernated: _, image: _, delayed: _, due_armed: _, next_id: _, messaged_ns: _, hibernated_ns: _, passed_over: _, hibernation_idle: _, reservation: _, pool: _, recorder: _, operations: _, job: _, hosted: _, updating: _, probated: _, placed: _, recalled: _, lost: _, alloc: _) = self
+    let Driver(moniker: _, slot: _, spec: _, lifecycle: _, gate: gate, incarnation: _, traps: _, started_ns: _, queue: _, intake: _, domain: _, then: _, pending: _, grounded: _, escalation: _, abandonment: _, cause: _, own_cause: _, changed_by: _, traced: _, restarts: _, waiters: _, minted: minted, reserved: _, postponed: _, deleting: _, unplugged: _, suspend_ms: _, suspended: _, showing: _, restoring: _, paused: _, pausing: _, replaying: _, waking: _, hibernating: _, hibernation_ordered: _, hibernated: _, image: _, delayed: _, due_armed: _, next_id: _, messaged_ns: _, hibernated_ns: _, passed_over: _, hibernation_idle: _, reservation: _, pool: _, recorder: _, operations: _, job: _, hosted: _, updating: _, renewing: _, renewals: _, probated: _, windows: _, planned_revert: _, converging: _, probing: _, probes: _, placed: _, recalled: _, lost: _, letters: _, alloc: _) = self
     gate.set(open: false)
     take minted.close()
 } Driver.abandon

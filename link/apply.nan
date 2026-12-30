@@ -25,9 +25,11 @@ pub closed struct Applying derives Encode {
     pub untainted: Option[ident::Principal]
 } Applying
 
-/// How an apply goes on: a span committed, its health window or confirmation running until `until`; the encoding of the reply to the request of a call step; an outbox entry ended `Delivered`, `Failed` or `Cancelled`; the plan awaits the approval `approval`, pending until `expires`; or the plan ended in `state`, with the code of its failure.
+/// How an apply goes on: a span committed; the health window or the confirmation wait of that span running until `until`, once its activations ended; both passed; the encoding of the reply to the request of a call step; an outbox entry ended `Delivered`, `Failed` or `Cancelled`; the plan awaits the approval `approval`, pending until `expires`; or the plan ended in `state`, with the code of its failure.
 pub closed enum Moved derives Encode {
-    Committed(span: u32, commit: ident::CommitId, until: Option[ident::WallTime])
+    Committed(span: u32, commit: ident::CommitId)
+    Waiting(until: ident::WallTime)
+    Passed
     Replied(step: u32, reply: mem::Bytes, origins: mem::List[ident::OriginLabel])
     Delivered(entry: text::String, status: DeliveryStatus)
     Awaiting(approval: ident::ApprovalId, expires: ident::WallTime, crossing: Option[Record])
@@ -61,9 +63,10 @@ fn apply_plan(
     events: journal::Source,
     clocks: Clocks,
     moves: task::Sender[Moved],
+    exec: task::Executor,
     alloc: mem::Alloc,
     ) fails task::Cancelled uses wait {
-    let outcome = try await applied(applying, tree, control, oversight, events, clocks, moves, alloc)
+    let outcome = try await applied(applying, tree, control, oversight, events, clocks, moves, exec, alloc)
     discard attempt await moves.send(take outcome)
 } apply_plan
 
@@ -101,7 +104,7 @@ fn apply_charged(
                     let Some(taken) = mut given.extract() else {
                         return
                     }
-                    try await apply_plan(take taken, tree, control, oversight, events, clocks, moves, alloc: account.alloc)
+                    try await apply_plan(take taken, tree, control, oversight, events, clocks, moves, exec: account.exec, alloc: account.alloc)
                 })
             }, exec: account.exec, alloc: account.alloc) {
                 Ok(_) => None
@@ -135,6 +138,7 @@ fn applied(
     events: journal::Source,
     clocks: Clocks,
     moves: task::Sender[Moved],
+    exec: task::Executor,
     alloc: mem::Alloc,
     ) -> Moved fails task::Cancelled uses wait {
     let acting = match first attempt await acting_on(tree, branch: applying.plan.effects.branch.as_str(), principal: ident::Principal(text: applying.plan.principal.text), session: applying.session, origins: origins_of(applying, alloc), alloc) {
@@ -181,12 +185,18 @@ fn applied(
     }
     var commits = mem::List[ident::CommitId].empty(alloc)
     for span in applying.spans {
+        var windows = mem::List[Windowed].empty(alloc)
+        defer close_windows(windows)
+        if applying.plan.options.health_s > 0 {
+            try await open_windows(mut windows, activations: span.activations, updates: true, commit: None, control, alloc)
+        }
         let commit = match try await replayed_commit(applying, span, earlier: commits, acting, control, clocks, alloc) {
             Ok(done) => done
             Err(code) => return finish_as(PlanState.Failed, code: code.as_str(), alloc)
         }
         mut commits.push(commit)
-        match try await committed_span(applying, span, commit, acting, control, events, clocks, moves, alloc) {
+        watch_commit(windows, commit)
+        match try await committed_span(applying, span, commit, mut windows, acting, control, events, clocks, moves, exec, alloc) {
             Some(ended) => return ended
             None => {
             }
@@ -200,16 +210,18 @@ fn reply_move(commanded: InstanceStep, take reply: mem::Bytes, tree: store::serv
     return Moved.Replied(step: commanded.step, reply: take reply, origins: try await author_labels(tree, moniker: commanded.moniker, alloc))
 } reply_move
 
-/// Follows the span `span` of `applying` once `commit` committed it: adds its entries to the audit chain through `events`, tells `out` of the commit and the end of its window and of the replies its replays gave, carries out its other commands below the point of no return through `control`, telling `out` of their replies, awaits its activations, watches its health window and awaits its confirmation, then delivers its outbox; the end of the plan when one of them ends it.
+/// Follows the span `span` of `applying` once `commit` committed it: adds its entries to the audit chain through `events`, tells `out` of the commit and the end of its window and of the replies its replays gave, carries out its other commands below the point of no return through `control`, telling `out` of their replies, awaits its activations, watches its health window through `windows` and awaits its confirmation, both from the end of the activations, then delivers its outbox; the end of the plan when one of them ends it.
 fn committed_span(
     applying: Applying,
     span: SpanWork,
     commit: ident::CommitId,
+    mut windows: mem::List[Windowed],
     acting: store::service::View,
     control: os::Control,
     events: journal::Source,
     clocks: Clocks,
     moves: task::Sender[Moved],
+    exec: task::Executor,
     alloc: mem::Alloc,
     ) -> Option[Moved] fails task::Cancelled uses wait {
     match try await audit_span(applying, span, commit, acting, events, alloc) {
@@ -223,16 +235,7 @@ fn committed_span(
         false => 0
     }
     let confirm_s = applying.plan.options.confirm_within_s.value_or(0)
-    let window_s = match health_s > confirm_s {
-        true => health_s
-        false => confirm_s
-    }
-    let started = clocks.wall.now(clocks.clock)
-    var until: Option[ident::WallTime] = None
-    if window_s > 0 {
-        until = Some(ident::WallTime(utc_ns: started.utc_ns.saturating_add(i64.widen(window_s) * 1_000_000_000), uncertainty_ns: started.uncertainty_ns))
-    }
-    discard attempt await moves.send(Moved.Committed(span: span.span, commit: commit, until: until))
+    discard attempt await moves.send(Moved.Committed(span: span.span, commit: commit))
     for commanded in span.commands {
         match commanded.foreseen {
             Some(foreseen) => {
@@ -272,12 +275,21 @@ fn committed_span(
         }
     }
     try await converged(tree_activations(span, alloc), commit, tree: acting, clocks, alloc)
-    if health_s > 0 and not try await healthy(span.activations, window_s: health_s, tree: acting, clocks, alloc) {
-        return Some(try await reverted(applying, span, commit, acting, control, code: "plan.unhealthy", moves, alloc))
+    let wait_s = health_s.max(confirm_s)
+    if wait_s > 0 {
+        let begun = clocks.wall.now(clocks.clock)
+        discard attempt await moves.send(Moved.Waiting(until: ident::WallTime(utc_ns: begun.utc_ns.saturating_add(i64.widen(wait_s) * 1_000_000_000), uncertainty_ns: begun.uncertainty_ns)))
     }
-    if confirm_s > 0 and not try await confirmed(applying.hash, within_s: confirm_s, tree: acting, clocks, alloc) {
+    if health_s > 0 {
+        try await open_windows(mut windows, activations: span.activations, updates: false, commit: Some(commit), control, alloc)
+        if not try await healthy(mut windows, window_ms: u64.widen(health_s) * 1_000, control, clock: clocks.clock, exec, alloc) {
+            return Some(try await reverted(applying, span, commit, acting, control, code: "plan.unhealthy", moves, alloc))
+        }
+    }
+    if confirm_s > 0 and not try await confirmed(applying.hash, within_s: confirm_s.saturating_sub(health_s), tree: acting, clocks, alloc) {
         return Some(try await reverted(applying, span, commit, acting, control, code: "plan.unconfirmed", moves, alloc))
     }
+    discard attempt await moves.send(Moved.Passed)
     return match try await deliver_outbox(applying, span, control, acting, events, clocks, moves, alloc) {
         Some(code) => Some(finish_as(PlanState.Failed, code: code.as_str(), alloc))
         None => None
@@ -472,57 +484,6 @@ fn converged(
         }
     }
 } converged
-
-/// Whether the instances `activations` activates, other than those it stops, stay healthy for `window_s` seconds: none enters `failed`, restarts after a trap or goes missing.
-fn healthy(
-    activations: mem::List[Activation],
-    window_s: u32,
-    tree: store::service::View,
-    clocks: Clocks,
-    alloc: mem::Alloc,
-    ) -> bool fails task::Cancelled uses wait {
-    var watched = mem::List[ident::Moniker].empty(alloc)
-    var restarts = mem::List[u32].empty(alloc)
-    var bundles = mem::List[Option[ident::HashValue]].empty(alloc)
-    for activation in activations {
-        if activation.kind == ActivationKind.Stop {
-            continue
-        }
-        let Some(live) = try await live_instance(tree, moniker: activation.moniker, alloc) else {
-            return false
-        }
-        mut watched.push(ident::Moniker(text: activation.moniker.text))
-        mut restarts.push(live.restarts)
-        mut bundles.push(match activation.kind {
-            ActivationKind.Update => Some(live.bundle)
-            else => None
-        })
-    }
-    let window_ms = u64.widen(window_s) * 1_000
-    var waited: u64 = 0
-    while waited < window_ms {
-        for at in 0..<watched.len() {
-            let Some(live) = try await live_instance(tree, moniker: watched[at], alloc) else {
-                return false
-            }
-            if live.state == os::Lifecycle.Failed or live.restarts > restarts[at] {
-                return false
-            }
-            match bundles[at] {
-                Some(updated) => {
-                    if live.bundle != updated {
-                        return false
-                    }
-                }
-                None => {
-                }
-            }
-        }
-        try await clocks.clock.sleep(POLL_MS)
-        waited += POLL_MS
-    }
-    return true
-} healthy
 
 /// Whether `confirm` deletes the plan's record at `/sys/plans` within `within_s` seconds.
 fn confirmed(

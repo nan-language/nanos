@@ -1,0 +1,169 @@
+//! Reconciling: one pass brings the instances that run to the specifications the store holds.
+
+/// What a reconciling pass found: the monikers of the specifications, and the updates it started.
+struct Reconciled {
+    listed: mem::List[ident::Moniker]
+    updates: mem::List[Update]
+} Reconciled
+
+/// Brings the instances to the specifications of `/instances`, those of the base instances alone when `recovery`: each stopped as its specification asks or started, created first when the runner has none, and each instance of `before` whose specification is gone deleted; gives the monikers it found and the updates it started.
+fn reconcile(
+    control: os::Control,
+    view: store::service::View,
+    take before: mem::List[ident::Moniker],
+    recovery: bool,
+    alloc: mem::Alloc,
+    ) -> Reconciled fails task::Cancelled uses wait {
+    var listed = mem::List[ident::Moniker].empty(alloc)
+    var updates = mem::List[Update].empty(alloc)
+    var after: Option[text::String] = None
+    loop {
+        let listing = match first attempt await view.list(desired("/instances", alloc), take after, limit: PAGE, alloc) {
+            Ok(found) => found
+            Err(store::service::ViewError.Cancelled(cancelled)) => fail cancelled
+            Err(_) => return Reconciled(listed: take before, updates: take updates)
+        }
+        for entry in listing.entries {
+            var name = text::Fixed[59].empty()
+            mut name.append(entry.name.as_str())
+            if not ident::is_moniker(name) or (recovery and name.as_str().find(".").is_some()) {
+                continue
+            }
+            match try await converge(control, view, moniker: ident::Moniker(text: name), alloc) {
+                Some(update) => mut updates.push(take update)
+                None => {
+                }
+            }
+            mut listed.push(ident::Moniker(text: name))
+        }
+        let Some(next) = listing.next else {
+            break
+        }
+        after = Some(take next)
+    }
+    for gone in take before {
+        if not holds(listed, moniker: gone) {
+            match attempt await control.delete(take gone, alloc) {
+                Err(os::ControlError.Cancelled(cancelled)) => fail cancelled
+                else => {
+                }
+            }
+        }
+    }
+    return Reconciled(listed: take listed, updates: take updates)
+} reconcile
+
+/// A specification, and the commit that last wrote it.
+struct Specified {
+    spec: os::InstanceSpec
+    version: u64
+} Specified
+
+/// The specification of the instance `moniker` the View's `/instances` holds, with the commit that last wrote it; `None` when it holds none that decodes.
+fn spec_of(view: store::service::View, moniker: ident::Moniker, alloc: mem::Alloc) -> Option[Specified] fails task::Cancelled uses wait {
+    return try await spec_as_of(view, moniker, at: None, alloc)
+} spec_of
+
+/// `spec_of` as of the commit `at`, or at the head.
+fn spec_as_of(view: store::service::View, moniker: ident::Moniker, at: Option[ident::CommitId], alloc: mem::Alloc) -> Option[Specified] fails task::Cancelled uses wait {
+    let Some(path) = desired("/instances", alloc).child(moniker.text.as_bytes(), alloc) else {
+        return None
+    }
+    let node = match first attempt await view.get(take path, at, alloc) {
+        Ok(found) => found
+        Err(store::service::ViewError.Cancelled(cancelled)) => fail cancelled
+        Err(_) => return None
+    }
+    let Some(value) = node.value else {
+        return None
+    }
+    let Ok(spec) = attempt mem::wire::Codec[os::InstanceSpec].decode(value.view(), alloc) else {
+        return None
+    }
+    return Some(Specified(spec: take spec, version: node.version.number))
+} spec_as_of
+
+/// Brings the instance `moniker` to its specification: has the runner take it, creating the instance when it has none, then stop it when the specification asks, else start it, whatever time that takes. Gives the update it started when the specification names another bundle than the instance runs.
+fn converge(control: os::Control, view: store::service::View, moniker: ident::Moniker, alloc: mem::Alloc) -> Option[Update] fails task::Cancelled uses wait {
+    let Some(Specified(spec: spec, version: version)) = try await spec_of(view, moniker, alloc) else {
+        return None
+    }
+    let stopped = spec.stopped
+    var update: Option[Update] = None
+    match first attempt await control.describe(ident::Moniker(text: moniker.text), alloc) {
+        Ok(described) => {
+            if described.bundle != spec.bundle and not stopped {
+                update = Some(Update(moniker: ident::Moniker(text: moniker.text), old: described.bundle, new: spec.bundle, commit: version))
+            }
+        }
+        Err(os::ControlError.Cancelled(cancelled)) => fail cancelled
+        Err(_) => {
+        }
+    }
+    match attempt await control.specify(ident::Moniker(text: moniker.text), take spec, commit: version, alloc) {
+        Err(os::ControlError.Missing) => {
+            let Some(Specified(spec: created, version: _)) = try await spec_of(view, moniker, alloc) else {
+                return None
+            }
+            try settled(attempt await control.create(ident::Moniker(text: moniker.text), spec: take created, grants: mem::Map.empty(alloc), alloc))
+        }
+        Err(os::ControlError.Cancelled(cancelled)) => fail cancelled
+        else => {
+        }
+    }
+    try settled(attempt await control.converge(ident::Moniker(text: moniker.text), stopped: Some(stopped), desired: version, alloc))
+    return update
+} converge
+
+/// An order's outcome, which the next pass acts on again when it failed; a cancellation stays one.
+fn settled[T](take outcome: Result[T, os::ControlError]) fails task::Cancelled {
+    match outcome {
+        Err(os::ControlError.Cancelled(cancelled)) => fail cancelled
+        else => {
+        }
+    }
+} settled
+
+/// Sets `stopped` in the specification of the instance `moniker`, which the reconciling pass its commit starts then stops.
+fn mark_stopped(view: store::service::View, take moniker: ident::Moniker, alloc: mem::Alloc) fails task::Cancelled uses wait {
+    let Some(Specified(spec: held, version: _)) = try await spec_of(view, moniker, alloc) else {
+        return
+    }
+    let Some(path) = desired("/instances", alloc).child(moniker.text.as_bytes(), alloc) else {
+        return
+    }
+    var spec = held
+    spec.stopped = true
+    try await write_spec(view, take path, spec, expects: mem::List.empty(alloc), intent: "stop", alloc)
+} mark_stopped
+
+/// Commits `spec` at `path` with the intent `intent`, if `expects` holds.
+fn write_spec(
+    view: store::service::View,
+    take path: ident::Path,
+    spec: os::InstanceSpec,
+    take expects: mem::List[store::Expect],
+    intent: Str,
+    alloc: mem::Alloc,
+    ) fails task::Cancelled uses wait {
+    var bytes = mem::Bytes.empty(alloc)
+    mem::wire::Codec[os::InstanceSpec].encode(spec, out: mut bytes)
+    var writes = mem::List[store::Write].empty(alloc)
+    mut writes.push(store::Write.Put(path: take path, value: store::Value.Record(type: store::service::spec_type(alloc), bytes: take bytes, secret: false)))
+    let transaction = store::Transaction(base: None, reads: mem::List.empty(alloc), expects: take expects, writes: take writes, key: None, plan: None, intent: Some(text::String.of(intent, alloc)))
+    match attempt await view.commit(take transaction, typed: true, alloc) {
+        Err(store::service::ViewError.Cancelled(cancelled)) => fail cancelled
+        else => {
+        }
+    }
+} write_spec
+
+/// Whether `monikers` holds `moniker`.
+fn holds(monikers: mem::List[ident::Moniker], moniker: ident::Moniker) -> bool {
+    for held in monikers {
+        if held == moniker {
+            return true
+        }
+    }
+    return false
+} holds

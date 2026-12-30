@@ -234,10 +234,10 @@ fn file_answer[T: Send](take answers: task::Receiver[Result[T, sys::fs::FsError]
     }
 } file_answer
 
-/// Serves the file view of `view`, a View of the dir a job's grant `fs` names, until every sender of `orders` is gone, keeping by number the files it opens; the drafts of files left open are discarded.
-fn serve_files(view: store::service::View, take orders: task::Receiver[FileOrder], alloc: mem::Alloc) fails task::Cancelled uses wait {
+/// Serves the file view of `view`, a View of the dir a job's grant `fs` names, until every sender of `orders` is gone, keeping by number the files it opens and telling `logs` of those it loses; the drafts of files left open are discarded.
+fn serve_files(view: store::service::View, take orders: task::Receiver[FileOrder], take logs: task::Sender[journal::Handed], alloc: mem::Alloc) fails task::Cancelled uses wait {
     var receiver = orders
-    var files = OpenFiles(open: mem::Map.empty(alloc), next: 1)
+    var files = OpenFiles(open: mem::Map.empty(alloc), next: 1, logs: take logs)
     loop {
         let Some(order) = try await mut receiver.receive() else {
             return
@@ -246,10 +246,11 @@ fn serve_files(view: store::service::View, take orders: task::Receiver[FileOrder
     }
 } serve_files
 
-/// The files a file view holds open, by number, and the number the next one gets.
+/// The files a file view holds open, by number, the number the next one gets, and where the files it loses are told.
 struct OpenFiles {
     open: mem::Map[u64, OpenFile]
     next: u64
+    logs: task::Sender[journal::Handed]
 } OpenFiles
 
 /// Carries out `order` on the file view of `view`, telling its answer.
@@ -413,7 +414,7 @@ fn OpenFiles.length(self, file: u64) -> Result[u64, sys::fs::FsError] {
     }
 } OpenFiles.length
 
-/// Lets go of the open file `file`: the draft of a writing one becomes the blob at its path, in one blind commit.
+/// Lets go of the open file `file`: the draft of a writing one becomes the blob at its path, in one blind commit. A file is told lost when that commit fails, unless the device failed, after which the next mount may replay the commit, or the View was revoked.
 fn OpenFiles.release(mut self, view: store::service::View, file: u64, alloc: mem::Alloc) fails task::Cancelled uses wait {
     let Some(released) = mut self.open.remove(file) else {
         return
@@ -421,30 +422,45 @@ fn OpenFiles.release(mut self, view: store::service::View, file: u64, alloc: mem
     let OpenFile.Writing(path: path, draft: draft, written: _) = released else {
         return
     }
-    discard try await file_draft_put(view, take path, draft, alloc)
+    let whole = view.path_of(path, alloc)
+    let code = match first attempt await file_draft_put(view, take path, draft, alloc) {
+        Ok(_) => return
+        Err(store::service::ViewError.Cancelled(cancelled)) => fail cancelled
+        Err(store::service::ViewError.Failed(store::service::Failure.Io)) or Err(store::service::ViewError.Revoked) => return
+        Err(failed) => failed.code()
+    }
+    let Some(lost) = whole else {
+        return
+    }
+    discard attempt await self.logs.send(journal::Handed.Lost(journal::FileLost(path: take lost, code: text::String.of(code.as_str(), alloc))))
 } OpenFiles.release
 
 /// Closes the draft `draft` and puts its blob at `path` of `view` in one blind commit.
-fn file_draft_put(view: store::service::View, take path: ident::Path, draft: u64, alloc: mem::Alloc) -> Result[Unit, sys::fs::FsError] fails task::Cancelled uses wait {
-    let closed = match first attempt await view.draft_close(draft, expected: None, alloc) {
-        Ok(blob) => blob
-        Err(store::service::ViewError.Cancelled(cancelled)) => fail cancelled
-        Err(failed) => return Err(fs_failure(failed))
-    }
+fn file_draft_put(view: store::service::View, take path: ident::Path, draft: u64, alloc: mem::Alloc) fails store::service::ViewError uses wait {
+    let closed = try await view.draft_close(draft, expected: None, alloc)
     var writes = mem::List[store::Write].empty(alloc)
     mut writes.push(store::Write.Put(path: take path, value: store::Value.Blob(closed.id)))
-    return try await file_committed(view, take writes, alloc)
+    try await commit_blind(view, take writes, alloc)
 } file_draft_put
 
 /// Commits `writes` through `view` as one blind transaction.
+fn commit_blind(view: store::service::View, take writes: mem::List[store::Write], alloc: mem::Alloc) fails store::service::ViewError uses wait {
+    discard try await view.commit(store::Transaction(base: None, reads: mem::List.empty(alloc), expects: mem::List.empty(alloc), writes: take writes, key: None, plan: None, intent: None), typed: true, alloc)
+} commit_blind
+
+/// Commits `writes` through `view` as one blind transaction, for a caller of the file view.
 fn file_committed(view: store::service::View, take writes: mem::List[store::Write], alloc: mem::Alloc) -> Result[Unit, sys::fs::FsError] fails task::Cancelled uses wait {
-    let transaction = store::Transaction(base: None, reads: mem::List.empty(alloc), expects: mem::List.empty(alloc), writes: take writes, key: None, plan: None, intent: None)
-    return match first attempt await view.commit(take transaction, typed: true, alloc) {
+    return try file_outcome(attempt await commit_blind(view, take writes, alloc))
+} file_committed
+
+/// What a caller of the file view hears of `outcome`; it fails when the call was cancelled.
+fn file_outcome(take outcome: Result[Unit, store::service::ViewError]) -> Result[Unit, sys::fs::FsError] fails task::Cancelled {
+    return match first outcome {
         Ok(_) => Ok(Unit)
         Err(store::service::ViewError.Cancelled(cancelled)) => fail cancelled
         Err(failed) => Err(fs_failure(failed))
     }
-} file_committed
+} file_outcome
 
 /// Sends the bytes of the blob at `relative` through `pieces` a piece at a time, then `None`, or the failure ending the read.
 fn file_read_pieces(view: store::service::View, relative: Str, take pieces: task::Sender[Result[Option[mem::Bytes], sys::fs::FsError]], alloc: mem::Alloc) fails task::Cancelled uses wait {
@@ -498,7 +514,7 @@ fn file_written_pieces(view: store::service::View, relative: Str, take pieces: t
             return Err(sys::fs::FsError.Denied)
         }
         let Some(piece) = given else {
-            return try await file_draft_put(view, take path, draft, alloc)
+            return try file_outcome(attempt await file_draft_put(view, take path, draft, alloc))
         }
         match first attempt await view.draft_append(draft, bytes: take piece, alloc) {
             Ok(_) => {
@@ -607,9 +623,10 @@ fn Shared.job_files(self, driver: Driver, world: nanos::World, s: task::Scope) -
         return None
     }
     let alloc = self.config.alloc
+    let logs = self.logs.split()
     let task::Channel(sender: orders, receiver: ordered) = task::Channel[FileOrder].bounded(1, alloc)
-    discard s.spawn(fn[take ordered]() fails task::Cancelled uses wait limits stack 32_768 {
-        try await serve_files(view, orders: take ordered, alloc)
+    discard s.spawn(fn[take ordered, take logs]() fails task::Cancelled uses wait limits stack 32_768 {
+        try await serve_files(view, orders: take ordered, take logs, alloc)
     })
     return Some(sys::Minter[Files, Filing, u8].of(Filing(orders: take orders, alloc: world.alloc), alloc))
 } Shared.job_files

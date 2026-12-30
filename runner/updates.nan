@@ -3,16 +3,18 @@
 /// How often a probation is looked at, in nanoseconds.
 const PROBATION_TICK_NS: u64 = 1_000_000_000
 
-/// A live update of an instance: the code hash and the description of the component it ran before, the old code's encoding of its state once handed, the inputs its new code handled during its probation, the revert under way, the old bundle running again from that encoding and replaying those inputs, the probation it runs under, the p99 handler latency of the old bundle in µs when it handled enough messages to give one, when the new code began running and when its health was last asked, in monotonic nanoseconds, 0 until it runs, and whether its probation is still looked at.
+/// A live update of an instance: the code hash it ran before, the commit that wrote the specification it moves to, the specification and the description of the component it ran before, the old code's encoding of its state once handed, the inputs its new code handled during its probation, the revert under way, the old bundle running again from that encoding and replaying those inputs, the probation it runs under, the p99 handler latency of the old bundle in µs when it handled enough messages to give one, when the new code began running and when its health was last asked, in monotonic nanoseconds, 0 until it runs, and whether its probation is still looked at.
 struct Updating {
     old: ident::HashValue
+    commit: u64
+    spec: Option[os::InstanceSpec]
     hosted: Option[mem::Box[Hosted]]
     handed: Option[PreUpdate]
     inputs: mem::List[os::RecordedInput]
     reverting: Option[Reverting]
     probation: os::Probation
     baseline_us: Option[u64]
-    started_ns: u64
+    started_ns: Option[u64]
     probed_ns: u64
     ticking: mem::Shared[core::atomic::AtomicBool]
 } Updating
@@ -25,10 +27,11 @@ struct Reverting derives Copy {
     dead_lettered: u64
 } Reverting
 
-/// How the latest probation of an instance ended: the bundle it put on probation, and whether it was reverted.
+/// How the latest update of an instance ended: the bundle it moved to, the commit that wrote the specification naming it, and how.
 struct Probated derives Copy, Eq {
     bundle: ident::HashValue
-    reverted: bool
+    commit: u64
+    ended: os::ProbationOutcome
 } Probated
 
 /// The old code's encoding of an instance's state as an update stopped it, and the schema of that state.
@@ -37,14 +40,19 @@ struct PreUpdate {
     schema: ident::HashValue
 } PreUpdate
 
-/// Starts a live update of the instance to the bundle the specification `renewed` names: on a task of `s`, reads the description of the instance's component in that bundle, which the driver takes as `Input.Redescribed`; a specification of the base bundle needs none.
+/// Starts the move of the instance to the bundle that the specification `renewed`, written by the commit `commit`, names: on a task of `s`, reads the description of the instance's component in that bundle, which the driver takes as `Input.Redescribed`; a specification of the base bundle needs none.
 fn Shared.update(
     self,
     mut driver: Driver,
     take renewed: mem::Box[os::InstanceSpec],
+    commit: u64,
     sender: task::Sender[Input],
     s: task::Scope,
     ) fails task::Cancelled uses wait {
+    driver.probated = None
+    driver.renewals = driver.renewals.wrapping_add(1)
+    let number = driver.renewals
+    driver.renewing = Some(Renewing.Describing(number: number))
     let alloc = self.config.alloc
     let bundle = renewed.contents().bundle
     let base = self.config.base
@@ -54,7 +62,7 @@ fn Shared.update(
     let inputs = sender.split()
     discard s.spawn(fn[take renewed, take component, take inputs]() fails task::Cancelled uses wait limits stack 65_536 {
         let described = try await described_in(codes, bundle, base, component: component.as_str(), alloc)
-        discard attempt await inputs.send(Input.Redescribed(spec: take renewed, described: take described))
+        discard attempt await inputs.send(Input.Redescribed(number: number, renewal: Renewal(spec: take renewed, commit: commit, described: take described)))
     })
 } Shared.update
 
@@ -84,57 +92,183 @@ fn described_in(
     }
 } described_in
 
-/// Moves the instance to the bundle the specification `renewed` names, its component there as `described` gives it: a running instance stops, handing its state, and restarts under the new bundle from it. A component the bundle lacks, or one serving another protocol than the instance's, leaves the instance on its old bundle.
+/// The specification `spec` naming another bundle than the instance's, the commit that wrote it, and the instance's component there as `described` gives it.
+struct Renewal {
+    spec: mem::Box[os::InstanceSpec]
+    commit: u64
+    described: Result[Option[mem::Box[Hosted]], os::ControlError]
+} Renewal
+
+/// A move to another bundle that has not begun: for the specification numbered `number`, the component there being described, or described and waiting for the instance to run or to have no domain.
+enum Renewing {
+    Describing(number: u64)
+    Described(renewal: Renewal)
+} Renewing
+
+/// Whether the instance awaits the description of its component for the specification numbered `number`, which no later one replaced.
+fn Driver.renewing_as(self, number: u64) -> bool {
+    return match self.renewing {
+        Some(Renewing.Describing(number: awaited)) => awaited == number
+        else => false
+    }
+} Driver.renewing_as
+
+/// Whether the next start of the instance waits for the specification naming another bundle, under which it starts.
+fn Driver.awaits_renewal(self) -> bool = self.renewing.is_some() and not self.updates()
+
+/// Whether the instance has still to move to the bundle `bundle`, or to end the probation of its update to it.
+fn Driver.moves_to(self, bundle: ident::HashValue) -> bool {
+    return self.renewing.is_some() or (self.updating.is_some() and self.spec.bundle == bundle)
+} Driver.moves_to
+
+/// How the latest update ended, one to `bundle`; `None` before it has.
+fn Driver.probation_of(self, bundle: ident::HashValue) -> Option[os::ProbationOutcome] {
+    let Some(probated) = self.probated else {
+        return None
+    }
+    if probated.bundle != bundle {
+        return None
+    }
+    return Some(probated.ended)
+} Driver.probation_of
+
+/// Moves the instance to the bundle its latest specification names, once its component there is described: a running instance stops, handing its state, and restarts under the new bundle from it, a hibernated one is revived first, one whose update from that bundle is in probation goes back to it, and any other starts under it, at once when it was to start. An update under way, or a start or stop, ends before it.
+fn Shared.take_renewal[J: Journal](
+    self,
+    mut driver: Driver,
+    sender: task::Sender[Input],
+    journal: J,
+    s: task::Scope,
+    ) fails task::Cancelled uses wait {
+    match driver.renewing {
+        Some(Renewing.Described(renewal: _)) => {
+        }
+        else => return
+    }
+    if driver.updates() or (driver.domain.is_some() and driver.lifecycle != Some(os::Lifecycle.Running)) {
+        return
+    }
+    if driver.hibernated {
+        try await self.start(mut driver, sender, journal, s)
+        return
+    }
+    let Some(Renewing.Described(renewal: Renewal(spec: renewed, commit: commit, described: described))) = mut driver.renewing.extract() else {
+        return
+    }
+    if driver.goes_back_to(renewed.contents().bundle) {
+        try await self.revert_update(mut driver, reason: journal::RevertReason.Grouped, sender, journal, s)
+        discard mut driver.specify(spec: take renewed.into_contents())
+        return
+    }
+    try await self.redescribed(mut driver, take renewed, commit, take described, sender, journal, s)
+    if driver.lifecycle == Some(os::Lifecycle.Starting) and driver.domain.is_none() and not driver.grounded and not driver.updates() {
+        try await self.start(mut driver, sender, journal, s)
+    }
+} Shared.take_renewal
+
+/// Whether the instance is in the probation of an update from the bundle `bundle`.
+fn Driver.goes_back_to(self, bundle: ident::HashValue) -> bool {
+    return match self.updating {
+        Some(boxed) => self.in_probation() and boxed.contents().old == bundle
+        None => false
+    }
+} Driver.goes_back_to
+
+/// Moves the instance, which runs or has no domain, to the bundle that the specification `renewed`, written by the commit `commit`, names, its component there as `described` gives it: a running one stops to be updated, any other takes the specification.
 fn Shared.redescribed[J: Journal](
     self,
     mut driver: Driver,
     take renewed: mem::Box[os::InstanceSpec],
+    commit: u64,
     take described: Result[Option[mem::Box[Hosted]], os::ControlError],
+    sender: task::Sender[Input],
     journal: J,
+    s: task::Scope,
     ) fails task::Cancelled uses wait {
     let bundle = renewed.contents().bundle
-    let Ok(hosted) = described else {
-        try await self.refuse_update(mut driver, bundle, journal)
+    let hosted = match described {
+        Ok(found) => found
+        Err(failure) => {
+            try await self.refuse_update(mut driver, bundle, commit, code: failure.code(), journal)
+            return
+        }
+    }
+    let running = protocols_of(self.components, spec: driver.spec, hosted: driver.hosted)
+    let replacing = protocols_of(self.components, spec: renewed.contents(), hosted)
+    if not serves_alike(running, replacing) {
+        try await self.refuse_update(mut driver, bundle, commit, code: text::Fixed[32].of("port.incompatible"), journal)
         return
     }
-    let Some(serving) = protocols_of(self.components, spec: driver.spec, hosted: driver.hosted) else {
-        try await self.refuse_update(mut driver, bundle, journal)
+    if driver.lifecycle != Some(os::Lifecycle.Running) {
+        driver.hosted = hosted
+        try await self.take_bundle(mut driver, take renewed)
         return
     }
-    let Some(serves) = protocols_of(self.components, spec: renewed.contents(), hosted) else {
-        try await self.refuse_update(mut driver, bundle, journal)
-        return
-    }
-    if serves.own != serving.own {
-        try await self.refuse_update(mut driver, bundle, journal)
-        return
-    }
+    try await self.end_probation(mut driver, ended: journal::ProbationEnd.Restart, journal)
+    let alloc = self.config.alloc
     let probation = driver.waiting_probation(bundle).value_or(os::Probation.defaults())
-    let baseline_us = match try await self.gauges.read(driver.moniker.text.as_str(), alloc: self.config.alloc) {
+    let baseline_us = match try await self.gauges.read(driver.moniker.text.as_str(), alloc) {
         Some(gauge) => p99_us(gauge.latency, least: probation.min_messages)
         None => None
     }
-    let old = driver.spec.bundle
-    var before: Option[mem::Box[Hosted]] = None
-    match mut driver.hosted.extract() {
-        Some(running) => {
-            before = Some(take running)
-        }
-        None => {
-        }
-    }
+    let before = mut driver.hosted.extract()
+    let updating = Updating(old: driver.spec.bundle, commit: commit, spec: duplicate(driver.spec, alloc), hosted: take before, handed: None, inputs: mem::List.empty(alloc), reverting: None, probation: probation, baseline_us: baseline_us, started_ns: None, probed_ns: 0, ticking: mem::Shared.of(core::atomic::AtomicBool.of(true), alloc))
     driver.hosted = hosted
+    try await self.take_bundle(mut driver, take renewed)
+    driver.updating = Some(mem::Heap.of(alloc).boxed(take updating))
+    try await self.stop(mut driver, then: Then.Update, sender, journal, s)
+} Shared.redescribed
+
+/// Takes the specification `renewed`, naming another bundle, whose code the world of the instance's next start holds as its component there needs.
+fn Shared.take_bundle(self, mut driver: Driver, take renewed: mem::Box[os::InstanceSpec]) fails task::Cancelled uses wait {
     if driver.hosted.is_some() {
         let directory = self.directory.share()
         await when directory => directory.read_code(mut driver, alloc: self.config.alloc)
     }
     discard mut driver.specify(spec: take renewed.into_contents())
-    if driver.lifecycle != Some(os::Lifecycle.Running) {
-        return
+} Shared.take_bundle
+
+/// Whether two components serve one protocol, which neither does when the bundle of one lacks it.
+fn serves_alike(running: Option[os::Protocols], replacing: Option[os::Protocols]) -> bool {
+    let Some(before) = running else {
+        return false
     }
-    driver.updating = Some(mem::Heap.of(self.config.alloc).boxed(Updating(old: old, hosted: take before, handed: None, inputs: mem::List.empty(self.config.alloc), reverting: None, probation: probation, baseline_us: baseline_us, started_ns: 0, probed_ns: 0, ticking: mem::Shared.of(core::atomic::AtomicBool.of(true), alloc: self.config.alloc))))
-    try await self.stop(mut driver, then: Then.Update, journal)
-} Shared.redescribed
+    let Some(after) = replacing else {
+        return false
+    }
+    return before.own == after.own
+} serves_alike
+
+/// Leaves the instance on its bundle when the bundle `bundle`, which the specification written by the commit `commit` names, cannot replace it, for the reason `code`: the update is reverted before it began.
+fn Shared.refuse_update[J: Journal](
+    self,
+    mut driver: Driver,
+    bundle: ident::HashValue,
+    commit: u64,
+    code: text::Fixed[32],
+    journal: J,
+    ) fails task::Cancelled uses wait {
+    journal.record(driver.slot, cause: driver.cause, event: Event.UpdateReverted(old: driver.spec.bundle, new: bundle, reason: journal::RevertReason.Aborted(code: code), replayed: 0, dead_lettered: 0))
+    mut driver.blame(update: Some(commit))
+    driver.probated = Some(Probated(bundle: bundle, commit: commit, ended: os::ProbationOutcome.Reverted(planned: driver.planned_revert == Some(commit))))
+    try await mut driver.settle()
+} Shared.refuse_update
+
+/// Whether an update or its revert is under way: from the stop of the code it replaces until the code replacing it serves.
+fn Driver.updates(self) -> bool {
+    return match self.updating {
+        Some(boxed) => boxed.contents().started_ns.is_none() or boxed.contents().reverting.is_some()
+        None => false
+    }
+} Driver.updates
+
+/// Whether the update under way is being reverted.
+fn Driver.reverts(self) -> bool {
+    return match self.updating {
+        Some(boxed) => boxed.contents().reverting.is_some()
+        None => false
+    }
+} Driver.reverts
 
 /// The schema the state of the instance of `driver` is handed under as an update stops it: that of its component in the bundle it moves to, when the bundle it runs declares an inverse of its state converting back to it.
 fn Shared.handing_shape(self, driver: Driver) -> Option[ident::HashValue] {
@@ -156,13 +290,6 @@ fn Shared.handing_shape(self, driver: Driver) -> Option[ident::HashValue] {
     }
     return None
 } Shared.handing_shape
-
-/// Leaves the instance on its bundle when the bundle `bundle` cannot replace it: the update is reverted before it began.
-fn Shared.refuse_update[J: Journal](self, mut driver: Driver, bundle: ident::HashValue, journal: J) fails task::Cancelled uses wait {
-    journal.record(driver.slot, cause: driver.cause, event: Event.UpdateReverted(old: driver.spec.bundle, new: bundle, reason: journal::RevertReason.Malformed, replayed: 0, dead_lettered: 0))
-    driver.probated = Some(Probated(bundle: bundle, reverted: true))
-    try await mut driver.settle()
-} Shared.refuse_update
 
 /// The probation the supervisor's order waiting for the update to `bundle` gives, `None` when no order waits for it.
 fn Driver.waiting_probation(self, bundle: ident::HashValue) -> Option[os::Probation] {
@@ -204,7 +331,7 @@ fn Driver.update_started[J: Journal](mut self, journal: J, now_ns: u64) {
     }
     var updating = take boxed.into_contents()
     if updating.reverting.is_none() {
-        updating.started_ns = now_ns
+        updating.started_ns = Some(now_ns)
         updating.probed_ns = now_ns
         var migrations = mem::List[ident::HashValue].empty(self.alloc)
         match self.hosted {
@@ -249,7 +376,7 @@ fn Updating.handed_schema(self) -> Option[ident::HashValue] {
 /// Whether a probation runs: the new code of an update not reverted began running.
 fn Driver.in_probation(self) -> bool {
     return match self.updating {
-        Some(boxed) => boxed.contents().started_ns != 0 and boxed.contents().reverting.is_none()
+        Some(boxed) => boxed.contents().started_ns.is_some() and boxed.contents().reverting.is_none()
         None => false
     }
 } Driver.in_probation
@@ -268,14 +395,24 @@ fn Driver.probation_ends_ns(self) -> Option[u64] {
         return None
     }
     let updating = boxed.contents()
-    if updating.started_ns == 0 or updating.reverting.is_some() {
+    if updating.reverting.is_some() {
         return None
     }
-    return Some(updating.started_ns + u64.widen(updating.probation.max_s) * NS_PER_S)
+    return match updating.started_ns {
+        Some(started_ns) => Some(started_ns.saturating_add(u64.widen(updating.probation.max_s) * NS_PER_S))
+        None => None
+    }
 } Driver.probation_ends_ns
 
 /// Looks at the probation of the incarnation `incarnation` at `now_ns`: asks its health when due, and ends it once its bounds are met, reverting the update on a latency regression, or once its recording reached its bound.
-fn Shared.probation_tick[J: Journal](self, mut driver: Driver, incarnation: u64, journal: J) fails task::Cancelled uses wait {
+fn Shared.probation_tick[J: Journal](
+    self,
+    mut driver: Driver,
+    incarnation: u64,
+    sender: task::Sender[Input],
+    journal: J,
+    s: task::Scope,
+    ) fails task::Cancelled uses wait {
     if incarnation != driver.incarnation or driver.lifecycle != Some(os::Lifecycle.Running) or not driver.in_probation() {
         return
     }
@@ -306,13 +443,13 @@ fn Shared.probation_tick[J: Journal](self, mut driver: Driver, incarnation: u64,
         try await mut driver.settle()
         return
     }
-    let elapsed_s = now_ns.saturating_sub(started_ns) / NS_PER_S
+    let elapsed_s = now_ns.saturating_sub(started_ns.value_or(now_ns)) / NS_PER_S
     let bounded = elapsed_s >= u64.widen(probation.max_s) or (elapsed_s >= u64.widen(probation.min_s) and gauge.messages >= probation.min_messages)
     if not bounded {
         return
     }
     if regressed(baseline_us, latency: gauge.latency, probation) {
-        try await self.revert_update(mut driver, reason: journal::RevertReason.Regression, journal)
+        try await self.revert_update(mut driver, reason: journal::RevertReason.Regression, sender, journal, s)
         return
     }
     mut driver.pass_probation(messages: gauge.messages, ended: journal::ProbationEnd.Bounds, journal)
@@ -320,13 +457,18 @@ fn Shared.probation_tick[J: Journal](self, mut driver: Driver, incarnation: u64,
 } Shared.probation_tick
 
 /// Reverts the update in probation for `reason`: the old bundle restarts from the old code's encoding of the state, replaying the inputs the new code handled.
-fn Shared.revert_update[J: Journal](self, mut driver: Driver, reason: journal::RevertReason, journal: J) fails task::Cancelled uses wait {
-    let new = driver.spec.bundle
-    if not mut driver.revert(reason, alloc: self.config.alloc) {
+fn Shared.revert_update[J: Journal](
+    self,
+    mut driver: Driver,
+    reason: journal::RevertReason,
+    sender: task::Sender[Input],
+    journal: J,
+    s: task::Scope,
+    ) fails task::Cancelled uses wait {
+    if not mut driver.revert(reason) {
         return
     }
-    driver.probated = Some(Probated(bundle: new, reverted: true))
-    try await self.stop(mut driver, then: Then.Restart, journal)
+    try await self.stop(mut driver, then: Then.Update, sender, journal, s)
     try await mut driver.settle()
 } Shared.revert_update
 
@@ -338,9 +480,10 @@ fn Driver.pass_probation[J: Journal](mut self, messages: u64, ended: journal::Pr
     let Some(boxed) = mut self.updating.extract() else {
         return
     }
+    let commit = boxed.contents().commit
     boxed.contents().ticking.contents().store(false)
     journal.record(self.slot, cause: self.cause, event: Event.UpdatePassed(code: self.spec.bundle, messages: messages, ended: ended))
-    self.probated = Some(Probated(bundle: self.spec.bundle, reverted: false))
+    self.probated = Some(Probated(bundle: self.spec.bundle, commit: commit, ended: os::ProbationOutcome.Kept))
 } Driver.pass_probation
 
 /// Ends the probation running as a stop or restart of the instance, `ended`, ends it.
@@ -355,18 +498,16 @@ fn Shared.end_probation[J: Journal](self, mut driver: Driver, ended: journal::Pr
     mut driver.pass_probation(messages: messages, ended, journal)
 } Shared.end_probation
 
-/// The reason a failed start or a trap of an update's new code gives its revert.
-fn revert_reason(outcome: Result[Ended, sys::Trap]) -> journal::RevertReason {
-    return match outcome {
-        Err(trap) => journal::RevertReason.Trapped(kind: trap.kind())
-        Ok(Ended.EnvIncomplete) => journal::RevertReason.EnvIncomplete
-        Ok(Ended.CheckpointUndecodable) => journal::RevertReason.DecodeFailed
-        Ok(Ended.Unhealthy) => journal::RevertReason.Unhealthy
-        Ok(Ended.Unloadable(code: code)) => match code.as_str() == "code.no-image" {
-            true => journal::RevertReason.NoImage
-            false => journal::RevertReason.Malformed
+/// The reason the end with `outcome` of the domain of an update's new code, or of its old code asked to stop, gives its revert, `raised` telling what abandoned the domain, unless it lingered past its stop, and `minted` what the start held.
+fn revert_reason(outcome: Result[Ended, sys::Trap], raised: Option[Raised], minted: Minted) -> journal::RevertReason {
+    return match first outcome {
+        Err(_) => match raised {
+            Some(fault) => journal::RevertReason.Trapped(kind: fault.kind)
+            None => journal::RevertReason.Aborted(code: text::Fixed[32].of("plan.activation-timeout"))
         }
-        else => journal::RevertReason.Malformed
+        Ok(Ended.CheckpointUndecodable) => journal::RevertReason.Aborted(code: text::Fixed[32].of("update.decode-failed"))
+        Ok(Ended.Unhealthy) => journal::RevertReason.Unhealthy
+        Ok(refused) => journal::RevertReason.Aborted(code: refused.code(minted))
     }
 } revert_reason
 
@@ -536,36 +677,6 @@ fn copied_inputs(inputs: Slice[os::RecordedInput], alloc: mem::Alloc) -> mem::Li
     return copies
 } copied_inputs
 
-/// Keeps `state`, the old code's encoding of the instance's state of schema `schema`, for the update under way.
-fn Driver.handed(mut self, take state: mem::Bytes, schema: ident::HashValue) {
-    let Some(boxed) = mut self.updating.extract() else {
-        return
-    }
-    var updating = take boxed.into_contents()
-    var kept = mem::Bytes.empty(self.alloc)
-    mut kept.append(state.view())
-    updating.handed = Some(PreUpdate(state: take kept, schema: schema))
-    self.updating = Some(mem::Heap.of(self.alloc).boxed(take updating))
-} Driver.handed
-
-/// Reverts the update under way for `reason` once its new code failed: the specification's bundle and the component's description go back to the old bundle's, which restarts from the old code's encoding of the state; whether there was one to revert.
-fn Driver.revert(mut self, reason: journal::RevertReason, alloc: mem::Alloc) -> bool {
-    let Some(boxed) = mut self.updating.extract() else {
-        return false
-    }
-    var updating = take boxed.into_contents()
-    if updating.reverting.is_some() or updating.handed.is_none() {
-        self.updating = Some(mem::Heap.of(alloc).boxed(take updating))
-        return false
-    }
-    updating.reverting = Some(Reverting(new: self.spec.bundle, reason: reason, replaying: None, dead_lettered: 0))
-    self.spec.bundle = updating.old
-    self.hosted = mut updating.hosted.extract()
-    updating.ticking.contents().store(false)
-    self.updating = Some(mem::Heap.of(alloc).boxed(take updating))
-    return true
-} Driver.revert
-
 /// Has the driver look at the probation of the update its incarnation `incarnation` started every second, on a task of `s`, until `ticking` clears.
 fn Shared.probation(
     self,
@@ -593,3 +704,80 @@ fn Driver.ticking(self) -> Option[mem::Shared[core::atomic::AtomicBool]] {
         None => None
     }
 } Driver.ticking
+
+/// Keeps the old code's encoding of the instance's state that `image` holds for the update under way, and the messages its handlers sent it that wait for their delay, for the code replacing it.
+fn Driver.handed(mut self, take image: Image) {
+    let Image(state: state, schema: schema, delayed: delayed) = image
+    for message in take delayed {
+        delay(mut self.delayed, take message)
+    }
+    let Some(boxed) = mut self.updating.extract() else {
+        return
+    }
+    var updating = take boxed.into_contents()
+    var kept = mem::Bytes.empty(self.alloc)
+    mut kept.append(state.view())
+    updating.handed = Some(PreUpdate(state: take kept, schema: schema))
+    self.updating = Some(mem::Heap.of(self.alloc).boxed(take updating))
+} Driver.handed
+
+/// Reverts the update under way for `reason` once the old code handed its state: the instance takes its old specification and component back, whose bundle starts again from that state; whether there was one to revert.
+fn Driver.revert(mut self, reason: journal::RevertReason) -> bool {
+    let Some(boxed) = mut self.updating.extract() else {
+        return false
+    }
+    var updating = take boxed.into_contents()
+    if updating.reverting.is_some() or updating.handed.is_none() {
+        self.updating = Some(mem::Heap.of(self.alloc).boxed(take updating))
+        return false
+    }
+    updating.reverting = Some(Reverting(new: self.spec.bundle, reason: reason, replaying: None, dead_lettered: 0))
+    mut self.take_back(mut updating, reason)
+    self.updating = Some(mem::Heap.of(self.alloc).boxed(take updating))
+    return true
+} Driver.revert
+
+/// Gives the instance back the specification and the component it had before `updating`, which reverts for `reason`: a fault to blame on a health window, unless its record as a trap was, or it follows the revert of another update.
+fn Driver.take_back(mut self, mut updating: Updating, reason: journal::RevertReason) {
+    match reason {
+        journal::RevertReason.Trapped(kind: _) or journal::RevertReason.Grouped => {
+        }
+        else => mut self.blame(update: Some(updating.commit))
+    }
+    self.probated = Some(Probated(bundle: self.spec.bundle, commit: updating.commit, ended: os::ProbationOutcome.Reverted(planned: self.planned_revert == Some(updating.commit))))
+    match mut updating.spec.extract() {
+        Some(before) => {
+            let stopped = self.spec.stopped
+            self.spec = before
+            self.spec.stopped = stopped
+        }
+        None => {
+            self.spec.bundle = updating.old
+        }
+    }
+    self.hosted = mut updating.hosted.extract()
+    updating.ticking.contents().store(false)
+} Driver.take_back
+
+/// Whether the instance went back from the bundle that the specification written by the commit `commit` names, which it does not take again.
+fn Driver.went_back(self, commit: u64) -> bool {
+    return match self.probated {
+        Some(probated) => probated.ended != os::ProbationOutcome.Kept and probated.commit == commit
+        None => false
+    }
+} Driver.went_back
+
+/// Aborts the update under way for `reason` when its old code ended before it handed its state: the instance keeps its old bundle, whose restart policy applies.
+fn Driver.abort_update[J: Journal](mut self, reason: journal::RevertReason, journal: J) {
+    let Some(boxed) = mut self.updating.extract() else {
+        return
+    }
+    var updating = take boxed.into_contents()
+    if updating.reverting.is_some() or updating.handed.is_some() {
+        self.updating = Some(mem::Heap.of(self.alloc).boxed(take updating))
+        return
+    }
+    let new = self.spec.bundle
+    mut self.take_back(mut updating, reason)
+    journal.record(self.slot, cause: self.cause, event: Event.UpdateReverted(old: updating.old, new: new, reason: reason, replayed: 0, dead_lettered: 0))
+} Driver.abort_update

@@ -1,0 +1,280 @@
+//! Escalation: the failure of a nested instance counts as an abandonment of its supervisor, the instance the prefix of its moniker names. The descendants of the supervisor stop meanwhile, keeping their intakes, and start again after it.
+
+/// The base instance supervising the drivers, whose failures end at their devices.
+const DRIVERS_SUPERVISOR: Str = "devices"
+
+/// The failure of a descendant that counts as an abandonment of the instance: the kind of its fault, the cause of the work that failed, and how far the restart it asks for has come.
+struct Escalation derives Copy {
+    kind: journal::AbandonKind
+    cause: u64
+    stage: Stage
+} Escalation
+
+/// How far the restart an escalation asks for has come: the descendants of the instance stop, the instance restarts, or it entered `failed` and its descendants wait for its next start.
+enum Stage derives Copy, Eq {
+    Grounding
+    Restarting
+    Failed
+} Stage
+
+/// What an escalation tells a descendant of the instance that restarts, as work of the cause `cause`: to start again, or that it does not until that instance next starts.
+enum Tidings derives Copy {
+    Released(cause: u64)
+    Forsaken
+} Tidings
+
+/// The supervisor of the instance `moniker` its failure counts against, the instance the text before its last `.` names; `None` for a top-level instance and for a driver.
+fn answerable(moniker: ident::Moniker) -> Option[ident::Moniker] {
+    let text = moniker.text.as_str()
+    var last: Option[usize] = None
+    let bytes = text.as_bytes()
+    for at in 0..<bytes.len() {
+        if bytes[at] == b'.' {
+            last = Some(at)
+        }
+    }
+    let Some(end) = last else {
+        return None
+    }
+    let Some(prefix) = text.slice_bytes(start: 0, end) else {
+        return None
+    }
+    if prefix == DRIVERS_SUPERVISOR {
+        return None
+    }
+    return Some(ident::Moniker(text: text::Fixed[59].of(prefix)))
+} answerable
+
+/// Whether the instance `moniker` descends from the instance `ancestor`.
+fn descends(moniker: ident::Moniker, ancestor: ident::Moniker) -> bool {
+    let text = moniker.text.as_str()
+    let above = ancestor.text.as_str()
+    return text.byte_len() > above.byte_len() and text.starts_with(above) and text.as_bytes()[above.byte_len()] == b'.'
+} descends
+
+/// How many instances the instance `moniker` descends from.
+fn depth_of(moniker: ident::Moniker) -> usize {
+    var depth: usize = 0
+    for byte in moniker.text.as_str().as_bytes() {
+        if byte == b'.' {
+            depth = depth.saturating_add(1)
+        }
+    }
+    return depth
+} depth_of
+
+test the_failures_of_nested_instances_count_against_their_supervisors_but_those_of_drivers for answerable {
+    let nested = answerable(named("app.mail.in"))
+    let top = answerable(named("app"))
+    let driver = answerable(named("devices.ahci0"))
+    expect nested == Some(named("app.mail")) and top.is_none() and driver.is_none()
+    expect descends(named("app.mail.in"), ancestor: named("app")) and not descends(named("apps"), ancestor: named("app")) and not descends(named("app"), ancestor: named("app"))
+    expect depth_of(named("app.mail.in")) == 2 and depth_of(named("app")) == 0
+} the_failures_of_nested_instances_count_against_their_supervisors_but_those_of_drivers
+
+/// The supervisor whose driver answers for a failure of the instance `moniker`, `None` when it has none.
+fn Shared.answering(self, moniker: ident::Moniker) -> Option[ident::Moniker] fails task::Cancelled uses wait {
+    let Some(supervisor) = answerable(moniker) else {
+        return None
+    }
+    let routes = self.routes.share()
+    let held = await when routes => routes.get(supervisor).is_some()
+    if not held {
+        return None
+    }
+    return Some(take supervisor)
+} Shared.answering
+
+/// Sends the instance to `failed` after a fault of kind `kind` in work of the cause `cause` that its restart policy does not restart it from, which its supervisor answers for.
+fn Shared.fail_for_good[J: Journal](
+    self,
+    mut driver: Driver,
+    kind: journal::AbandonKind,
+    cause: u64,
+    journal: J,
+    ) fails task::Cancelled uses wait {
+    let Some(target) = try await self.answering(driver.moniker) else {
+        try await self.fail_instance(mut driver, code: kind.code(), escalation: None, journal, cause)
+        return
+    }
+    try await self.fail_instance(mut driver, code: kind.code(), escalation: Some(target.text), journal, cause)
+    let routes = self.routes.share()
+    let found = await when mut routes => mut route_of(mut routes, moniker: target, deleting: false)
+    match found {
+        Some(inputs) => {
+            discard attempt await inputs.send(Input.Escalated(kind: kind, cause: cause))
+        }
+        None => {
+        }
+    }
+} Shared.fail_for_good
+
+/// Has the failure of a descendant, of kind `kind` in work of the cause `cause`, count as an abandonment of the instance, whose descendants a task of `s` stops first; nothing for an instance that does not run, is deleted, waits for its own supervisor or restarts for another failure.
+fn Shared.answer_for(
+    self,
+    mut driver: Driver,
+    kind: journal::AbandonKind,
+    cause: u64,
+    sender: task::Sender[Input],
+    s: task::Scope,
+    ) {
+    if driver.deleting.is_some() or driver.grounded or driver.escalation.is_some() or not driver.runs() {
+        return
+    }
+    driver.escalation = Some(Escalation(kind: kind, cause: cause, stage: Stage.Grounding))
+    let routes = self.routes.share()
+    let alloc = self.config.alloc
+    let moniker = ident::Moniker(text: driver.moniker.text)
+    let inputs = sender.split()
+    discard s.spawn(fn[take routes, take moniker, take inputs]() fails task::Cancelled uses wait limits stack 16_384 {
+        try await ground(routes, moniker, cause, alloc)
+        discard attempt await inputs.send(Input.Grounded)
+    })
+} Shared.answer_for
+
+/// The drivers of the instances `routes` reaches that descend from the instance `moniker`, those nearest to it first.
+fn descending(routes: mem::Map[ident::Moniker, task::Sender[Input]], moniker: ident::Moniker, alloc: mem::Alloc) -> mem::List[Routed] {
+    var found = mem::List[Routed].empty(alloc)
+    for route in routes {
+        if descends(route.key(), ancestor: moniker) {
+            mut found.push(Routed(moniker: ident::Moniker(text: route.key().text), inputs: route.value().split()))
+        }
+    }
+    mut found.sort_by(order: fn(left: Routed, right: Routed) => depth_of(left.moniker).cmp(depth_of(right.moniker)))
+    return found
+} descending
+
+/// Stops the descendants of the instance `moniker` for work of the cause `cause`, the deepest first, each keeping its intake, until all have stopped.
+fn ground(routes: task::Cown[mem::Map[ident::Moniker, task::Sender[Input]]], moniker: ident::Moniker, cause: u64, alloc: mem::Alloc) fails task::Cancelled uses wait {
+    var left = await when routes => descending(routes, moniker, alloc)
+    while left.len() > 0 {
+        let depth = depth_of(left[left.len() - 1].moniker)
+        let task::Channel(sender: done, receiver: stopping) = task::Channel[Result[os::Outcome, os::ControlError]].bounded(1, alloc)
+        while left.len() > 0 and depth_of(left[left.len() - 1].moniker) == depth {
+            let Some(Routed(moniker: _, inputs: inputs)) = mut left.pop() else {
+                break
+            }
+            discard attempt await inputs.send(Input.Ground(cause: cause, done: done.split()))
+        }
+        discard done
+        var stopped = stopping
+        while (try await mut stopped.receive()).is_some() {
+        }
+    }
+} ground
+
+/// Stops the instance for the restart of its supervisor, in work of the cause `cause`, telling `done` once it has: it keeps its intake and starts again once released. One in `failed` starts again then too, unless its restart policy restarts nothing.
+fn Shared.take_ground[J: Journal](
+    self,
+    mut driver: Driver,
+    cause: u64,
+    take done: task::Sender[Result[os::Outcome, os::ControlError]],
+    sender: task::Sender[Input],
+    journal: J,
+    s: task::Scope,
+    ) fails task::Cancelled uses wait {
+    if driver.lifecycle.is_none() {
+        discard attempt await done.send(Ok(os::Outcome.Done))
+        return
+    }
+    mut driver.waiters.push(Waiter(done: take done, awaits: Awaited.Grounded))
+    if driver.lifecycle == Some(os::Lifecycle.Failed) {
+        driver.grounded = driver.spec.restart.policy != os::RestartPolicy.Temporary
+        return
+    }
+    if not driver.runs() or driver.grounded {
+        return
+    }
+    driver.changed_by = cause
+    try await self.stop(mut driver, then: Then.Ground, sender, journal, s)
+} Shared.take_ground
+
+/// Whether the instance is to stop for the restart of its supervisor and has not yet.
+fn Driver.grounds(self) -> bool = self.pending == Some(Then.Ground) or (self.lifecycle == Some(os::Lifecycle.Stopping) and self.then == Then.Ground)
+
+/// Restarts the instance, whose descendants have stopped, as after an abandonment: an update in probation is reverted, and otherwise its restart policy applies once it has stopped.
+fn Shared.take_grounded[J: Journal](
+    self,
+    mut driver: Driver,
+    sender: task::Sender[Input],
+    journal: J,
+    s: task::Scope,
+    ) fails task::Cancelled uses wait {
+    let Some(Escalation(kind: kind, cause: cause, stage: _)) = driver.escalation else {
+        return
+    }
+    driver.escalation = Some(Escalation(kind: kind, cause: cause, stage: Stage.Restarting))
+    if not driver.runs() {
+        return
+    }
+    driver.changed_by = cause
+    if driver.in_probation() {
+        mut driver.blame(update: driver.update_commit())
+        try await self.revert_update(mut driver, reason: journal::RevertReason.Trapped(kind: kind), sender, journal, s)
+        return
+    }
+    try await self.stop(mut driver, then: Then.Abandon(kind: kind), sender, journal, s)
+} Shared.take_grounded
+
+/// Tells the descendants of an instance restarting for the failure of one of them, from a task of `s`, to start again once it runs or an order stopped it, and that they wait for its next start once it entered `failed`.
+fn Shared.attend_descendants(self, mut driver: Driver, s: task::Scope) {
+    let Some(Escalation(kind: kind, cause: cause, stage: stage)) = driver.escalation else {
+        return
+    }
+    if stage == Stage.Grounding {
+        return
+    }
+    var tidings = Tidings.Forsaken
+    match driver.lifecycle {
+        Some(os::Lifecycle.Running) or Some(os::Lifecycle.Hibernated) or Some(os::Lifecycle.Stopped) => {
+            driver.escalation = None
+            tidings = Tidings.Released(cause: cause)
+        }
+        Some(os::Lifecycle.Failed) => {
+            if stage == Stage.Failed {
+                return
+            }
+            driver.escalation = Some(Escalation(kind: kind, cause: cause, stage: Stage.Failed))
+        }
+        else => return
+    }
+    let routes = self.routes.share()
+    let alloc = self.config.alloc
+    let moniker = ident::Moniker(text: driver.moniker.text)
+    discard s.spawn(fn[take routes, take moniker]() fails task::Cancelled uses wait limits stack 16_384 {
+        for each in await when routes => descending(routes, moniker, alloc) {
+            discard attempt await each.inputs.send(Input.Tidings(tidings))
+        }
+    })
+} Shared.attend_descendants
+
+/// Has the instance, stopped for the restart of its supervisor, start again, a lazy one no message waits for hibernating instead, or refuse its calls until its supervisor next starts, as `tidings` tells.
+fn Shared.take_tidings[J: Journal](
+    self,
+    mut driver: Driver,
+    tidings: Tidings,
+    sender: task::Sender[Input],
+    journal: J,
+    s: task::Scope,
+    ) fails task::Cancelled uses wait {
+    if not driver.grounded {
+        return
+    }
+    match tidings {
+        Tidings.Released(cause: cause) => {
+            driver.changed_by = cause
+            driver.grounded = false
+            if driver.lifecycle == Some(os::Lifecycle.Starting) {
+                driver.lifecycle = Some(os::Lifecycle.Stopped)
+            }
+            try await self.create_or_start(mut driver, sender, journal, s, lazily: driver.queue.len() == 0)
+        }
+        Tidings.Forsaken => {
+            if driver.lifecycle == Some(os::Lifecycle.Starting) {
+                driver.lifecycle = Some(os::Lifecycle.Stopped)
+                driver.gate.set(open: false)
+                try await mut driver.refuse_queued()
+            }
+        }
+    }
+} Shared.take_tidings

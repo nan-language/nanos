@@ -9,7 +9,7 @@ This chapter defines how the store lies on a volume: conventions, placement, the
 - A **checksum** is XXH3-128 with seed 0 and the default secret, stored as 16 bytes: the low 64 bits, then the high 64 bits.
 - Hashes are NaN hash values; BLAKE3 is BLAKE3-256; "wire" is `mem::wire` ([NaN 13 §Wire format](https://github.com/nan-language/nan/blob/main/docs/spec/13-text-encode.md#wire-format)). A pointer inside a wire record is its 32 bytes as `mem::Bytes`.
 - Reserved and padding bytes are zero when written and ignored when read.
-- The store reads every structure from the device through a validator ([NaN 15 §Validators](https://github.com/nan-language/nan/blob/main/docs/spec/15-untrusted.md#validators)). A structure failing its magic, checksum or decoding is corrupt: the read fails with `store.corrupt` and the store emits `store.corruption`.
+- The store reads every structure from the device through a validator ([NaN 15 §Validators](https://github.com/nan-language/nan/blob/main/docs/spec/15-untrusted.md#validators)). A structure failing its magic, checksum or decoding is corrupt: the read fails with `store.corrupt` and the store emits `store.corruption`, once per structure from one mount to the next.
 
 ## Placement
 

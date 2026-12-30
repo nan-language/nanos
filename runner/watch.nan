@@ -1,0 +1,324 @@
+//! The watch of an incarnation: a task of the runner that bounds each handler call running in the incarnation's domain, answers the readings of its gauge, and closes its cell and account once the domain has ended.
+
+/// The time of a handler call nothing bounds, in nanoseconds.
+const UNBOUNDED_NS: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+/// What the watch of an incarnation takes: that the holder of its domain begins handler calls, and that it waits again; how long a handler call of a message charged to the account `account` took; a reading of its gauge; the shares it goes on in; and the end of its domain.
+enum Mark {
+    Busy
+    Idle
+    Charged(account: u32, ns: u64)
+    Read(reply: task::Sender[os::Gauge])
+    Reshare(shares: Shares)
+    Ended
+} Mark
+
+/// What the holder of a domain shows its watch: the monotonic time the running handler call began, 0 while none runs, and the calls that returned.
+struct Pulse {
+    since: core::atomic::AtomicU64
+    calls: hw::SpinLock[Calls]
+} Pulse
+
+/// The pulse of a domain no handler call ran in.
+fn Pulse.still() -> Pulse {
+    return Pulse(since: core::atomic::AtomicU64.of(0), calls: hw::SpinLock.of(Calls(count: 0, latency: Array[u64, 32].filled(0))))
+} Pulse.still
+
+/// Notes that a handler call begins at the monotonic time `at`.
+fn Pulse.begin(self, at: u64) {
+    self.since.store(at)
+} Pulse.begin
+
+/// Notes that no handler call runs, the step begun last having found no message.
+fn Pulse.rest(self) {
+    self.since.store(0)
+} Pulse.rest
+
+/// Counts the running handler call, which returned after `ran_ns`.
+fn Pulse.end(self, ran_ns: u64) {
+    self.rest()
+    hw::without_irqs(fn(t: hw::IrqsDisabled) limits notrap {
+        self.calls.with(t, body: fn(mut calls: Calls) limits notrap, terminates, noalloc {
+            calls.count = calls.count.saturating_add(1)
+            let bucket = latency_bucket(ran_ns)
+            calls.latency[bucket] = calls.latency[bucket].saturating_add(1)
+        })
+    })
+} Pulse.end
+
+/// The handler calls that returned.
+fn Pulse.counted(self) -> Calls {
+    return hw::without_irqs(fn(t: hw::IrqsDisabled) -> Calls limits notrap {
+        return self.calls.with(t, body: fn(mut calls: Calls) -> Calls limits notrap, terminates, noalloc {
+            return calls
+        })
+    })
+} Pulse.counted
+
+/// When the running handler call has run for `limit_ns`, or, while none runs, the earliest one beginning at `now_ns` would have.
+fn Pulse.due(self, limit_ns: u64, now_ns: u64) -> u64 {
+    let since = self.since.load()
+    if since == 0 {
+        return now_ns.saturating_add(limit_ns)
+    }
+    return since.saturating_add(limit_ns)
+} Pulse.due
+
+/// How long `handlers` lets a handler call run, in nanoseconds.
+fn handler_limit_ns(handlers: os::Limits) -> u64 = u64.widen(handlers.handler_s) * NS_PER_S
+
+test pulses_bound_the_running_call_and_count_those_that_returned for Pulse.due {
+    let pulse = Pulse.still()
+    let still = pulse.due(limit_ns: 100, now_ns: 40)
+    pulse.begin(50)
+    let running = pulse.due(limit_ns: 100, now_ns: 140)
+    pulse.rest()
+    let unmoved = pulse.counted()
+    let resting = pulse.due(limit_ns: 100, now_ns: 140)
+    expect still == 140 and running == 150 and unmoved.count == 0 and resting == 240
+    pulse.begin(200)
+    pulse.end(3_000)
+    pulse.begin(300)
+    pulse.end(500)
+    let calls = pulse.counted()
+    expect calls.count == 2 and calls.latency[2] == 1 and calls.latency[0] == 1
+} pulses_bound_the_running_call_and_count_those_that_returned
+
+/// Shows `pulse` twenty calls of 60 ms, then one still running: whether `overran` was set after the twenty, and once the last ran for 150 ms.
+fn overrunning(pulse: Pulse, overran: core::atomic::AtomicBool, clock: sys::Clock) -> Array[bool, 2] fails task::Cancelled uses wait {
+    var seen = Array[bool, 2].filled(false)
+    var ran: u32 = 0
+    while ran < 20 {
+        ran += 1
+        pulse.begin(now(clock))
+        try await clock.sleep(60)
+        pulse.end(60_000_000)
+    }
+    seen[0] = overran.load()
+    pulse.begin(now(clock))
+    try await clock.sleep(150)
+    seen[1] = overran.load()
+    return seen
+} overrunning
+
+test a_call_past_its_limit_abandons_its_domain_and_a_long_run_of_short_ones_does_not for bound_calls {
+    let world = testing::world()
+    let alloc = world.alloc
+    let clock = world.clock
+    let pulse = mem::Shared.of(Pulse.still(), alloc)
+    let abandoner = mem::Shared.of(sys::Abandoner.new(), alloc)
+    let overran = mem::Shared.of(core::atomic::AtomicBool.of(false), alloc)
+    var seen = Array[bool, 2].filled(false)
+    try await task::scope(world.exec, body: fn[mut seen](s: task::Scope) fails task::Cancelled uses wait {
+        let watched = pulse.share()
+        let abandoned = abandoner.share()
+        let noted = overran.share()
+        discard s.spawn(fn[take watched, take abandoned, take noted]() fails task::Cancelled uses wait {
+            try await bound_calls(watched, abandoner: abandoned, overran: noted, limit_ns: 100_000_000, clock)
+        })
+        seen = try await overrunning(pulse.contents(), overran: overran.contents(), clock)
+        s.cancel()
+    })
+    expect not seen[0] and seen[1]
+} a_call_past_its_limit_abandons_its_domain_and_a_long_run_of_short_ones_does_not
+
+/// What an incarnation's watch holds: its cell, whether a reserved region supplies it, its account, the serial executor it runs on when it has one, the root entries of a job's standard streams, file view and network view, the shares it starts in, and the length of its instance's queue.
+linear struct Held {
+    budget: mem::Budget
+    reserved: bool
+    account: task::Account
+    serial: Option[task::Account]
+    piping: Option[sys::Minter[Streams, Pipe, u8]]
+    filing: Option[sys::Minter[Files, Filing, u8]]
+    netting: Option[sys::Minter[Nets, Netting, u8]]
+    shares: Shares
+    intake: mem::Shared[core::atomic::AtomicU32]
+    bundle: ident::HashValue
+    traps: u64
+} Held
+
+/// The handler calls of an incarnation that returned: how many, by run time in the buckets of `os::Gauge`.
+struct Calls derives Copy {
+    count: u64
+    latency: Array[u64, 32]
+} Calls
+
+/// The gauge of the incarnation `incarnation` that `held` keeps, its handler calls being `calls` and its account's energy `energy`.
+fn Held.gauge(
+    self,
+    incarnation: u64,
+    calls: Calls,
+    energy: Energy,
+    cpu_ns: u64,
+    transferred: Folded,
+    shares: Shares,
+    ) -> os::Gauge {
+    return os::Gauge(intake: self.intake.contents().load(), memory: os::Usage(charged: u64.widen(self.budget.charged()), limit: u64.widen(self.budget.limit()), peak: u64.widen(self.budget.peak())), reserved: self.reserved, executor: self.account.id(), cpu_ns: cpu_ns, traffic: transferred.traffic, energy_mj: energy.used_mj(), throttled: energy.throttled, class: shares.class, bundle: self.bundle, incarnation: incarnation, messages: calls.count, latency: calls.latency, traps: self.traps)
+} Held.gauge
+
+/// The bucket of a handler call that ran `ns`: 0 below 1 µs, k from 2^(k−1) to 2^k µs, 31 beyond.
+fn latency_bucket(ns: u64) -> usize
+    ensures result < 32
+{
+    return usize.widen((64 - (ns / 1_000).leading_zeros()).min(31))
+} latency_bucket
+
+/// Watches the handler calls `pulse` shows on a task of `s`, from the component's start, one running for more than `limit_ns` abandoning the domain, `None` for a job's run, and answers the readings of the incarnation's gauge from `held`, until its domain has ended, then closes its account and cell. The instance's account is numbered `number`.
+fn Shared.watch(
+    self,
+    s: task::Scope,
+    take marks: task::Receiver[Mark],
+    take held: Held,
+    take pulse: mem::Shared[Pulse],
+    take abandoner: mem::Shared[sys::Abandoner],
+    take inputs: task::Sender[Input],
+    incarnation: u64,
+    limit_ns: Option[u64],
+    number: u32,
+    ) {
+    let clock = self.config.clock
+    let busy_mw = self.machine.busy_mw()
+    let charging = Charging(gauges: self.gauges.share(), account: number)
+    discard s.spawn(fn[take marks, take held, take pulse, take abandoner, take inputs, take busy_mw, take charging]() fails task::Cancelled uses wait limits stack 16_384 {
+        let watched = attempt await watch_marks(take marks, held, pulse: pulse.contents(), abandoner, inputs, clock, busy_mw, incarnation, limit_ns, charging)
+        let Held(budget: budget, reserved: _, account: account, serial: serial, piping: piping, filing: filing, netting: netting, shares: _, intake: _, bundle: _, traps: _) = held
+        close_files(take filing)
+        close_nets(take netting)
+        close_pipe(take piping)
+        close_serial(take serial)
+        take account.close()
+        take budget.close()
+        match watched {
+            Ok(_) => {
+            }
+            Err(cancelled) => fail cancelled
+        }
+    })
+} Shared.watch
+
+/// Where the CPU time of an incarnation's account goes: the gauges, which fold the handler calls of other accounts' messages into those, and the number of the incarnation's account.
+struct Charging {
+    gauges: Gauges
+    account: u32
+} Charging
+
+/// Takes the marks of an incarnation until its domain has ended, abandoning the domain once a handler call `pulse` shows passes `limit_ns` and answering each reading with the gauge of `held`, folding each handler call of another account's message into that account through `charging`; charges its account's energy at the power `busy_mw` holds each time its holder waits and at each reading.
+fn watch_marks(
+    take marks: task::Receiver[Mark],
+    held: Held,
+    pulse: Pulse,
+    abandoner: mem::Shared[sys::Abandoner],
+    inputs: task::Sender[Input],
+    clock: sys::Clock,
+    busy_mw: mem::Shared[core::atomic::AtomicU64],
+    incarnation: u64,
+    limit_ns: Option[u64],
+    charging: Charging,
+    ) fails task::Cancelled uses wait {
+    var receiver = marks
+    var bound_at = bound_after(limit_ns, clock)
+    var spent = Spent(energy: Energy.of(budget_mj_per_h: held.shares.energy_mj_per_h, now_ns: now(clock)), charged_ns: 0)
+    var resharing = Resharing.of(held.shares)
+    var folds = Folds(out_ns: 0, in_base: try await charging.gauges.folded(charging.account))
+    loop {
+        var received: Option[Mark] = None
+        match bound_at {
+            None => {
+                received = try await mut receiver.receive()
+            }
+            Some(at) => {
+                let left = at.saturating_sub(now(clock))
+                let within = try await task::within_ns(clock, ns: left, body: fn[mut receiver]() -> Option[Mark] fails task::Cancelled uses wait {
+                    return try await mut receiver.receive()
+                })
+                match within {
+                    Some(given) => {
+                        received = given
+                    }
+                    None => {
+                        let now_ns = now(clock)
+                        let due_ns = pulse.due(limit_ns: limit_ns.value_or(UNBOUNDED_NS), now_ns)
+                        if due_ns > now_ns {
+                            bound_at = Some(due_ns)
+                            continue
+                        }
+                        bound_at = None
+                        discard attempt await inputs.send(Input.Overran(incarnation: incarnation))
+                        abandoner.contents().trigger()
+                        continue
+                    }
+                }
+            }
+        }
+        match received {
+            Some(Mark.Busy) => {
+                bound_at = bound_after(limit_ns, clock)
+            }
+            Some(Mark.Idle) => {
+                bound_at = None
+                let folded = try await charging.gauges.folded(charging.account)
+                mut spent.charge(used_ns: folds.charged(held, folded), busy_mw: busy_mw.contents().load(), now_ns: now(clock))
+                mut resharing.settle(held.account, mut spent)
+            }
+            Some(Mark.Charged(account: account, ns: ns)) => {
+                folds.out_ns = folds.out_ns.saturating_add(ns)
+                try await charging.gauges.fold(account, ns)
+            }
+            Some(Mark.Read(reply: reply)) => {
+                let folded = try await charging.gauges.folded(charging.account)
+                let used = folds.charged(held, folded)
+                mut spent.charge(used_ns: used, busy_mw: busy_mw.contents().load(), now_ns: now(clock))
+                if bound_at.is_none() {
+                    mut resharing.settle(held.account, mut spent)
+                }
+                discard attempt await reply.send(held.gauge(incarnation, calls: pulse.counted(), energy: spent.energy, cpu_ns: used, transferred: folded.since(folds.in_base), shares: resharing.shares))
+            }
+            Some(Mark.Reshare(shares: next)) => {
+                resharing.pending = Some(next)
+                if bound_at.is_none() {
+                    mut resharing.settle(held.account, mut spent)
+                }
+            }
+            else => return
+        }
+    }
+} watch_marks
+
+/// When a handler call beginning now has run for `limit_ns`, `None` without a limit.
+fn bound_after(limit_ns: Option[u64], clock: sys::Clock) -> Option[u64] {
+    return match limit_ns {
+        Some(ns) => Some(now(clock).saturating_add(ns))
+        None => None
+    }
+} bound_after
+
+/// Abandons the domain of `abandoner` once a handler call `pulse` shows has run for `limit_ns`, noting it in `overran`.
+fn bound_calls(
+    pulse: mem::Shared[Pulse],
+    abandoner: mem::Shared[sys::Abandoner],
+    overran: mem::Shared[core::atomic::AtomicBool],
+    limit_ns: u64,
+    clock: sys::Clock,
+    ) fails task::Cancelled uses wait {
+    loop {
+        let now_ns = now(clock)
+        let due_ns = pulse.contents().due(limit_ns, now_ns)
+        if due_ns <= now_ns {
+            overran.contents().store(true)
+            abandoner.contents().trigger()
+            return
+        }
+        try await clock.sleep_ns(due_ns - now_ns)
+    }
+} bound_calls
+
+/// What an incarnation's account has folded: the time its handler calls of other accounts' messages took, and what had been folded into it when it started.
+struct Folds derives Copy {
+    out_ns: u64
+    in_base: Folded
+} Folds
+
+/// The CPU time charged to the incarnation's account, as `folded` holds what was folded into it: its tasks' time, less its handler calls of other accounts' messages, with those of its messages in other instances since it started.
+fn Folds.charged(self, held: Held, folded: Folded) -> u64 {
+    return held.account.used_ns().saturating_sub(self.out_ns).saturating_add(folded.since(self.in_base).ns)
+} Folds.charged

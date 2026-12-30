@@ -1,0 +1,192 @@
+//! Faults: what follows a trap, an integrity fault or a handler call past its time limit, which abandons an incarnation's domain: its record for `journal`, the instance's dead letter and its restart policy.
+
+/// What abandoned an incarnation's domain: its kind, and its report, whose first line starts with the kind's code.
+struct Fault {
+    kind: journal::AbandonKind
+    report: text::String
+} Fault
+
+/// The bytes a fault's report is cut to.
+const REPORT_BYTES: usize = 4_096
+
+/// How the report of a trap ending an instance that breached the isolated transport begins.
+const BREACH: Str = "trap.bounds writing what no end of a channel writes"
+
+/// The fault `trap` tells: an integrity fault for a CPU exception or a breach of the isolated transport, a handler call past its time limit when `limited`, otherwise NaN's trap.
+fn Fault.of(trap: sys::Trap, limited: bool, alloc: mem::Alloc) -> Fault {
+    var rendered = text::String.empty(alloc)
+    mut rendered.write(Dyn[Render].view(trap), budget: REPORT_BYTES)
+    var kind = journal::AbandonKind.Trap(kind: trap.kind())
+    if limited {
+        kind = journal::AbandonKind.HandlerLimit
+    } else if trap.kind() == sys::TrapKind.Exception or rendered.as_str().starts_with(BREACH) {
+        kind = journal::AbandonKind.Integrity
+    }
+    let code = journal::trap_code(trap.kind())
+    if not rendered.as_str().starts_with(code.as_str()) {
+        return Fault(kind: kind, report: take rendered)
+    }
+    var report = text::String.of(kind.code().as_str(), alloc)
+    match rendered.as_str().slice_bytes(start: code.byte_len(), end: rendered.as_str().byte_len()) {
+        Some(rest) => mut report.append(rest)
+        None => {
+        }
+    }
+    return Fault(kind: kind, report: take report)
+} Fault.of
+
+/// The report of `trap`, its first line starting with the code of what it tells: NaN's trap kind, or `fault.integrity`.
+pub fn fault_report(trap: sys::Trap, alloc: mem::Alloc) -> text::String {
+    let Fault(kind: _, report: report) = Fault.of(trap, limited: false, alloc)
+    return report
+} fault_report
+
+/// The fault that ended a run of a job with `outcome`, `None` unless its `main` trapped.
+fn Fault.of_job(outcome: os::JobOutcome, alloc: mem::Alloc) -> Option[Fault] {
+    let os::JobOutcome.Trapped(text: report) = outcome else {
+        return None
+    }
+    var code = text::Fixed[32].empty()
+    for character in report.as_str().cursor() {
+        if character == ' ' or character == '\n' or character.utf8_len() > code.room() {
+            break
+        }
+        mut code.push(character)
+    }
+    return Some(Fault(kind: journal::AbandonKind.named(code.as_str()).value_or(journal::AbandonKind.Trap(kind: sys::TrapKind.Abandoned)), report: text::String.of(report.as_str(), alloc)))
+} Fault.of_job
+
+test faults_of_jobs_keep_the_report_and_the_kind_its_first_line_gives for Fault.of_job {
+    let alloc = testing::world().alloc
+    let trapped = Fault.of_job(os::JobOutcome.Trapped(text: text::String.of("trap.overflow at jobs/x.nan:3\n    x + 1", alloc)), alloc)
+    let breached = Fault.of_job(os::JobOutcome.Trapped(text: text::String.of("fault.integrity writing what no end of a channel writes", alloc)), alloc)
+    let returned = Fault.of_job(os::JobOutcome.Returned(bytes: mem::Bytes.empty(alloc)), alloc)
+    let Some(overflowed) = trapped else {
+        expect false
+        return
+    }
+    let Some(integrity) = breached else {
+        expect false
+        return
+    }
+    expect overflowed.kind == journal::AbandonKind.Trap(kind: sys::TrapKind.Overflow) and overflowed.report.as_str() == "trap.overflow at jobs/x.nan:3\n    x + 1"
+    expect integrity.kind == journal::AbandonKind.Integrity and returned.is_none()
+} faults_of_jobs_keep_the_report_and_the_kind_its_first_line_gives
+
+/// Records `fault`, which abandoned the running incarnation's domain in work of the cause `cause`: the call `dead` its handler call was handling becomes the instance's next dead letter, `journal` takes the fault, and `instance.trapped` tells of both.
+fn Shared.record_fault[J: Journal](
+    self,
+    mut driver: Driver,
+    take fault: Fault,
+    take dead: Option[Handled],
+    cause: u64,
+    sender: task::Sender[Input],
+    journal: J,
+    s: task::Scope,
+    ) fails task::Cancelled uses wait {
+    var letter: Option[u64] = None
+    match dead {
+        Some(handled) => {
+            letter = try await self.record_dead(mut driver, fault, take handled, sender, s)
+        }
+        None => {
+        }
+    }
+    let Fault(kind: kind, report: report) = fault
+    if not driver.reverts() {
+        mut driver.blame(update: driver.update_commit())
+    }
+    driver.traps += 1
+    journal.record(driver.slot, cause, event: Event.Trapped(incarnation: driver.incarnation, kind: kind, dead_letter: letter))
+    discard attempt await self.logs.send(journal::Handed.Faulted(journal::Faulted(time_ns: now(self.config.clock), source: ident::Moniker(text: driver.moniker.text), incarnation: driver.incarnation, bundle: driver.spec.bundle, kind: kind, report: take report, dead_letter: letter, cause: cause)))
+} Shared.record_fault
+
+/// What abandoned an incarnation's domain: the kind of the fault, the cause of the work it ran, and whether it replayed an input for the revert of an update.
+struct Raised derives Copy {
+    kind: journal::AbandonKind
+    cause: u64
+    replaying: bool
+} Raised
+
+/// Leaves the domain of the running incarnation, which ended with `outcome`, and records the fault that abandoned it, if any, with the call or the replayed input its handler call was handling.
+fn Shared.leave_domain[J: Journal](
+    self,
+    mut driver: Driver,
+    outcome: Result[Ended, sys::Trap],
+    sender: task::Sender[Input],
+    journal: J,
+    s: task::Scope,
+    ) -> Option[Raised] fails task::Cancelled uses wait {
+    let fault = driver.fault_of(outcome)
+    let cause = driver.at_fault()
+    let running = driver.running_span(now_ns: now(self.config.clock))
+    let outstanding = driver.outstanding_taken()
+    var dead = driver.handled_message()
+    try await mut driver.end_domain()
+    let handed = match first outcome {
+        Ok(Ended.Stopped) => driver.updates() and not driver.reverts()
+        else => false
+    }
+    if not handed {
+        try await self.tell_released(driver)
+    }
+    try await self.recording_ended(mut driver, trapped: fault.is_some(), s)
+    let Some(raised) = fault else {
+        return None
+    }
+    let kind = raised.kind
+    var replaying = false
+    match mut driver.take_replaying() {
+        Some(os::RecordedInput(seq: _, hash: _, encoded: encoded, recorded: _)) => {
+            dead = Some(Handled(header: os::Header.of_work(cause: driver.cause, slot: 0), message: Some(take encoded), redelivery: None))
+            replaying = true
+        }
+        None => {
+        }
+    }
+    driver.recorder.trapped(outstanding)
+    match running {
+        Some(span) => {
+            var ended = span
+            ended.trapped = Some(kind)
+            journal.span(driver.slot, span: ended)
+        }
+        None => {
+        }
+    }
+    try await self.record_fault(mut driver, fault: take raised, take dead, cause, sender, journal, s)
+    return Some(Raised(kind: kind, cause: cause, replaying: replaying))
+} Shared.leave_domain
+
+/// The fault that abandoned the running incarnation's domain, which ended with `outcome`; `None` for a domain that ended otherwise or was abandoned for lingering past its stop.
+fn Driver.fault_of(self, outcome: Result[Ended, sys::Trap]) -> Option[Fault] {
+    return match first outcome {
+        Err(trap) if self.abandonment != Abandonment.Lingered => Some(Fault.of(trap, limited: self.abandonment == Abandonment.HandlerLimit, alloc: self.alloc))
+        else => None
+    }
+} Driver.fault_of
+
+/// Applies the restart policy after an abandonment of kind `kind` in work of the cause `cause`: a restart under it after the backoff, or `failed`.
+fn Shared.abandoned[J: Journal](
+    self,
+    mut driver: Driver,
+    kind: journal::AbandonKind,
+    cause: u64,
+    sender: task::Sender[Input],
+    journal: J,
+    s: task::Scope,
+    ) fails task::Cancelled uses wait {
+    driver.changed_by = cause
+    mut driver.forget_hibernation()
+    mut driver.showing.faulted(text::String.of(kind.code().as_str(), alloc: self.config.alloc))
+    let supervisor = driver.moniker.text.as_str() == "supervisor"
+    let restart = driver.spec.restart
+    let now_ns = now(self.config.clock)
+    if not supervisor and (restart.policy == os::RestartPolicy.Temporary or mut driver.restarts.spent(restart, now_ns)) {
+        try await self.fail_for_good(mut driver, kind, cause, journal)
+        mut driver.end_job()
+        return
+    }
+    let ns = mut driver.restarts.count(restart, started_ns: driver.started_ns, now_ns)
+    self.start_after(mut driver, ns, sender, s)
+} Shared.abandoned

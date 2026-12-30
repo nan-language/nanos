@@ -48,7 +48,7 @@ The lazy base instances have `lazy` set, start at their first message ([lazy sta
 
 ## `supervisor`
 
-`supervisor` reconciles `/sys/instances` and `/sys/config` with the instances that run ([Execution](06-execution.md)) and `/sys/code` with the bundles loaded for their [contributions](10-code.md#registries), has `admission` run `recompute` when `/sys/policy` or `/sys/principals` change, supervises every top-level instance, and runs [health windows](14-changes.md#health-windows) and [probations](10-code.md#probation). Its operations write desired state ([desired and observed state](13-tree.md#desired-and-observed-state)):
+`supervisor` reconciles `/sys/instances` and `/sys/config` with the instances that run ([Execution](06-execution.md)) and `/sys/code` with the bundles loaded for their [contributions](10-code.md#registries), has `admission` run `recompute` when `/sys/policy` or `/sys/principals` change, supervises every top-level instance, and follows [probations](10-code.md#probation), whose reverted specifications it [returns](10-code.md#return-of-the-specification). Its operations write desired state ([desired and observed state](13-tree.md#desired-and-observed-state)):
 
 | Operation | Arguments | Result | Failures | Reversibility |
 | --- | --- | --- | --- | --- |

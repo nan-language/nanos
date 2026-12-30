@@ -1,0 +1,301 @@
+//! Dead letters: the messages whose handler calls ended with their domain's abandonment. An instance's driver numbers them, and tasks of its scope write them to `/state/<moniker>/dead`, note what became of those delivered again and read them for that.
+
+/// The dead letters the runner keeps of each instance.
+const DEAD_LETTERS: u32 = 64
+
+/// The pause before a writer that could not read or write an instance's letters ends, after which its driver starts another, in milliseconds.
+const LETTERS_RETRY_MS: u64 = 1_000
+
+/// The type of the records of `dead`.
+const DEAD_LETTER_TYPE: Str = "os::DeadLetter"
+
+/// The call a handler call was handling: its header, its encoding when kept, and the dead letter it delivered again.
+struct Handled {
+    header: os::Header
+    message: Option[mem::Bytes]
+    redelivery: Option[u64]
+} Handled
+
+/// A dead letter to write, and the header of its message with the dead letter that message delivered again, if any.
+struct Letter {
+    letter: os::DeadLetter
+    header: os::Header
+    redelivery: Option[u64]
+} Letter
+
+/// The dead letters of an instance as its driver numbers them: the number of the last one written, `None` while it is not known, how many the running writer holds, `None` while none runs, and those waiting for the next writer.
+struct Letters {
+    written: Option[u64]
+    held: Option[u64]
+    waiting: mem::List[Letter]
+} Letters
+
+/// How a writer of letters ended: the number of the last one the instance keeps, `None` when it could not be read or a letter written, and the letters it did not write, oldest first.
+struct Lettered {
+    written: Option[u64]
+    left: mem::List[Letter]
+} Lettered
+
+/// The outcome of the delivery again of the dead letter `seq`.
+struct Noted {
+    seq: u64
+    redelivery: os::Redelivery
+} Noted
+
+/// The letters of an instance whose last one is not known.
+fn Letters.unread(alloc: mem::Alloc) -> Letters = Letters(written: None, held: None, waiting: mem::List.empty(alloc))
+
+/// The number the next letter takes, `None` while that of the last one written is not known.
+fn Letters.next(self) -> Option[u64] {
+    let Some(written) = self.written else {
+        return None
+    }
+    return Some(written.saturating_add(self.held.value_or(0)).saturating_add(u64.widen(self.waiting.len())).saturating_add(1))
+} Letters.next
+
+test letters_are_numbered_after_those_written_held_and_waiting for Letters.next {
+    let alloc = testing::world().alloc
+    let unknown = Letters.unread(alloc).next()
+    let writing = Letters(written: Some(5), held: Some(2), waiting: mem::List.empty(alloc)).next()
+    expect unknown.is_none() and writing == Some(8)
+} letters_are_numbered_after_those_written_held_and_waiting
+
+/// The call whose handler call is running: its header, and a copy of its encoding when the driver kept one; `None` when no handler call runs.
+fn Driver.handled_message(self) -> Option[Handled] {
+    let Some(domain) = self.domain else {
+        return None
+    }
+    let Some(outstanding) = domain.outstanding else {
+        return None
+    }
+    let Some(kept) = outstanding.message else {
+        return Some(Handled(header: outstanding.header, message: None, redelivery: outstanding.redelivery))
+    }
+    var message = mem::Bytes.empty(self.alloc)
+    mut message.append(kept.view())
+    return Some(Handled(header: outstanding.header, message: Some(take message), redelivery: outstanding.redelivery))
+} Driver.handled_message
+
+/// Keeps the call `handled`, which the handler call `fault` ended was handling, as the instance's next dead letter, written by a task of `s`; its number, `None` while that of the last one is not known.
+fn Shared.record_dead(
+    self,
+    mut driver: Driver,
+    fault: Fault,
+    take handled: Handled,
+    sender: task::Sender[Input],
+    s: task::Scope,
+    ) -> Option[u64] fails task::Cancelled uses wait {
+    let Handled(header: header, message: message, redelivery: redelivery) = handled
+    let alloc = self.config.alloc
+    var bytes = Array[u8, 24].filled(0)
+    let carried = header.to_bits()
+    for at in 0..<bytes.len() {
+        bytes[at] = carried[at]
+    }
+    let operation = operation_in(message, alloc)
+    let number = driver.letters.next()
+    let directory = self.directory.share()
+    let from = await when directory => directory.instance_at(header.sender)
+    let letter = os::DeadLetter(seq: number.value_or(0), incarnation: driver.incarnation, time: self.config.wall.now(self.config.clock), header: bytes, sender: take from, operation: take operation, message: take message, kind: text::String.of(fault.kind.code().as_str(), alloc), report: text::String.of(fault.report.as_str(), alloc), redeliveries: mem::List.empty(alloc))
+    mut driver.letters.waiting.push(Letter(letter: take letter, header: header, redelivery: redelivery))
+    try await self.write_letters(mut driver, sender, s)
+    return number
+} Shared.record_dead
+
+/// The name of the operation `message` calls, empty when it was not kept.
+fn operation_in(message: Option[mem::Bytes], alloc: mem::Alloc) -> text::String {
+    return match message {
+        Some(kept) => operation_of(kept.view(), alloc)
+        None => text::String.empty(alloc)
+    }
+} operation_in
+
+/// Has a task of `s` write the letters waiting through the instance's View of `/state`, after reading the number of the last one kept while the driver does not know it, unless one runs: the driver learns how it ended as `Input.Lettered`.
+fn Shared.write_letters(self, mut driver: Driver, sender: task::Sender[Input], s: task::Scope) fails task::Cancelled uses wait {
+    if driver.letters.held.is_some() {
+        return
+    }
+    let alloc = self.config.alloc
+    let clock = self.config.clock
+    let directory = self.directory.share()
+    let moniker = ident::Moniker(text: driver.moniker.text)
+    let view = await when directory => directory.state_view(mut driver.minted, moniker: ident::Moniker(text: moniker.text), principal: ident::Principal(text: driver.spec.principal.text), alloc)
+    var given = mem::List[Letter].empty(alloc)
+    move_letters(mut given, from: mut driver.letters.waiting)
+    driver.letters.held = Some(u64.widen(given.len()))
+    let written = driver.letters.written
+    let keep = driver.deleting.is_none()
+    let inputs = sender.split()
+    discard s.spawn(fn[take given, take moniker, take inputs]() fails task::Cancelled uses wait limits stack 32_768 {
+        let ended = try await write_dead(take given, view, moniker, after: written, keep, alloc)
+        if ended.written.is_none() {
+            try await clock.sleep(LETTERS_RETRY_MS)
+        }
+        discard attempt await inputs.send(Input.Lettered(take ended))
+    })
+} Shared.write_letters
+
+/// Takes the end `ended` of a writer of letters, and has another one write those it left and those that came meanwhile, of which the last `DEAD_LETTERS` are kept, or read the number it could not.
+fn Shared.lettered(
+    self,
+    mut driver: Driver,
+    take ended: Lettered,
+    sender: task::Sender[Input],
+    s: task::Scope,
+    ) fails task::Cancelled uses wait {
+    let Lettered(written: written, left: left) = ended
+    var waiting = left
+    move_letters(mut waiting, from: mut driver.letters.waiting)
+    while waiting.len() > usize.widen(DEAD_LETTERS) {
+        discard mut waiting.remove(0)
+    }
+    driver.letters = Letters(written: written, held: None, waiting: take waiting)
+    if written.is_none() or driver.letters.waiting.len() > 0 {
+        try await self.write_letters(mut driver, sender, s)
+    }
+} Shared.lettered
+
+/// Moves the letters of `from` to the end of `letters`.
+fn move_letters(mut letters: mem::List[Letter], mut from: mem::List[Letter]) {
+    while from.len() > 0 {
+        mut letters.push(mut from.remove(0))
+    }
+} move_letters
+
+/// Writes each of `letters` as a dead letter of the instance `moniker`, numbered from the one after `after`, or after the last one `/<moniker>/dead` of `view` keeps when `None`, noting it on the letter its message delivered again, until the dir cannot be read or a commit fails. The instance's `/state` subtree no longer expires when `keep`.
+fn write_dead(
+    take letters: mem::List[Letter],
+    view: Option[store::service::View],
+    moniker: ident::Moniker,
+    after: Option[u64],
+    keep: bool,
+    alloc: mem::Alloc,
+    ) -> Lettered fails task::Cancelled uses wait {
+    var left = letters
+    let Some(state) = view else {
+        return Lettered(written: None, left: take left)
+    }
+    if keep and left.len() > 0 {
+        try await keep_state(state, moniker, alloc)
+    }
+    let dead = state_dir(moniker, name: "dead", alloc)
+    var last = match after {
+        Some(number) => number
+        None => match first attempt await last_number(state, dir: ident::Path(text: text::String.of(dead.text.as_str(), alloc)), keep: DEAD_LETTERS, alloc) {
+            Ok(found) => found
+            Err(store::service::ViewError.Cancelled(cancelled)) => fail cancelled
+            Err(_) => return Lettered(written: None, left: take left)
+        }
+    }
+    while left.len() > 0 {
+        left[0].letter.seq = last.saturating_add(1)
+        var bytes = mem::Bytes.empty(alloc)
+        mem::wire::Codec[os::DeadLetter].encode(left[0].letter, out: mut bytes)
+        let type = store::TypeRef.of(DEAD_LETTER_TYPE, schema: mem::wire::Codec[os::DeadLetter].schema_hash(), alloc)
+        if (try await add_kept(state, dir: ident::Path(text: text::String.of(dead.text.as_str(), alloc)), take type, take bytes, keep: DEAD_LETTERS, alloc)).is_some() {
+            return Lettered(written: None, left: take left)
+        }
+        let Letter(letter: letter, header: header, redelivery: redelivery) = mut left.remove(0)
+        last = letter.seq
+        match redelivery {
+            Some(original) => try await note_redelivery(state, moniker, noted: Noted(seq: original, redelivery: os::Redelivery(cause: header.named_cause(), outcome: os::Redelivered.Dead(seq: last))), alloc)
+            None => {
+            }
+        }
+    }
+    return Lettered(written: Some(last), left: take left)
+} write_dead
+
+/// The dead letter `seq` of the instance `moniker`, `instance.no-dead-letter` when it is not kept.
+fn read_dead(view: store::service::View, moniker: ident::Moniker, seq: u64, alloc: mem::Alloc) -> Result[os::DeadLetter, os::ControlError] fails task::Cancelled uses wait {
+    let Some(value) = try await kept_value(view, moniker, dir: "dead", number: seq, alloc) else {
+        return Err(os::ControlError.NoDeadLetter)
+    }
+    return match attempt mem::wire::Codec[os::DeadLetter].decode(value.view(), alloc) {
+        Ok(letter) => Ok(take letter)
+        Err(_) => Err(os::ControlError.NoDeadLetter)
+    }
+} read_dead
+
+/// Appends the message of the dead letter `letter` read as the instance's dead letter `seq` to its intake under the cause `cause`, flagged redelivered and noted on the letter once handled, starting a hibernated instance; tells `done` once it is queued, or why it is not.
+fn Shared.redeliver[J: Journal](
+    self,
+    mut driver: Driver,
+    seq: u64,
+    cause: u64,
+    take letter: Result[os::DeadLetter, os::ControlError],
+    take done: task::Sender[Result[os::Outcome, os::ControlError]],
+    now_ns: u64,
+    sender: task::Sender[Input],
+    journal: J,
+    s: task::Scope,
+    ) fails task::Cancelled uses wait {
+    let read = match letter {
+        Ok(found) => found
+        Err(failure) => {
+            discard attempt await done.send(Err(take failure))
+            return
+        }
+    }
+    let Some(message) = read.message else {
+        discard attempt await done.send(Err(os::ControlError.DeadLetterEmpty))
+        return
+    }
+    let Some(protocols) = protocols_of(self.components, spec: driver.spec, hosted: driver.hosted) else {
+        discard attempt await done.send(Err(os::ControlError.Missing))
+        return
+    }
+    if not driver.takes_calls() {
+        discard attempt await done.send(Err(os::ControlError.Stopped))
+        return
+    }
+    let alloc = self.config.alloc
+    var encoded = sys::Encoded.empty(alloc)
+    mut encoded.bytes.append(message.view())
+    mut driver.queue.push(Queued(call: os::Call(hash: protocols.own, encoded: take encoded, reply: None, lease: os::Lease.free(alloc), header: os::Header.redelivered(cause)), since_ns: now_ns, redelivery: Some(seq)))
+    driver.counted()
+    if driver.lifecycle == Some(os::Lifecycle.Hibernated) {
+        driver.changed_by = cause
+        try await self.start(mut driver, sender, journal, s)
+    }
+    try await mut driver.deliver(now_ns)
+    discard attempt await done.send(Ok(os::Outcome.Done))
+} Shared.redeliver
+
+/// Notes `noted` on its dead letter from a task of `s`, through the instance's View of `/state`.
+fn Shared.note(self, mut driver: Driver, take noted: Noted, s: task::Scope) fails task::Cancelled uses wait {
+    let alloc = self.config.alloc
+    let directory = self.directory.share()
+    let moniker = ident::Moniker(text: driver.moniker.text)
+    let minted = await when directory => directory.state_view(mut driver.minted, moniker: ident::Moniker(text: moniker.text), principal: ident::Principal(text: driver.spec.principal.text), alloc)
+    let Some(view) = minted else {
+        return
+    }
+    discard s.spawn(fn[take noted, take moniker]() fails task::Cancelled uses wait limits stack 32_768 {
+        try await note_redelivery(view, moniker, take noted, alloc)
+    })
+} Shared.note
+
+/// Adds the redelivery `noted` holds to the redeliveries of its dead letter of the instance `moniker`, unless the letter is no longer kept.
+fn note_redelivery(view: store::service::View, moniker: ident::Moniker, take noted: Noted, alloc: mem::Alloc) fails task::Cancelled uses wait {
+    let Noted(seq: seq, redelivery: redelivery) = noted
+    let read = try await read_dead(view, moniker: ident::Moniker(text: moniker.text), seq, alloc)
+    let Ok(letter) = read else {
+        return
+    }
+    var updated = letter
+    mut updated.redeliveries.push(take redelivery)
+    var bytes = mem::Bytes.empty(alloc)
+    mem::wire::Codec[os::DeadLetter].encode(updated, out: mut bytes)
+    let Some(path) = state_dir(moniker, name: "dead", alloc).child(store::decimal_name(seq, alloc).view(), alloc) else {
+        return
+    }
+    var writes = mem::List[store::Write].empty(alloc)
+    mut writes.push(store::Write.Put(path: take path, value: store::Value.Record(type: store::TypeRef.of(DEAD_LETTER_TYPE, schema: mem::wire::Codec[os::DeadLetter].schema_hash(), alloc), bytes: take bytes, secret: false)))
+    let transaction = store::Transaction(base: None, reads: mem::List.empty(alloc), expects: mem::List.empty(alloc), writes: take writes, key: None, plan: None, intent: None)
+    match first attempt await view.commit(take transaction, typed: true, alloc) {
+        Err(store::service::ViewError.Cancelled(cancelled)) => fail cancelled
+        else => {
+        }
+    }
+} note_redelivery

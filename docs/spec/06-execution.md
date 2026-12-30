@@ -115,7 +115,7 @@ A component state type may implement the std interfaces below (requires [N1](22-
 
 ### Handler limits
 
-`Limits {slow_ms: u32, handler_s: u32}` bounds handler calls:
+`Limits {slow_ms: u32, handler_s: u32}` bounds handler calls, those of `start` and of the [system interfaces](#system-interfaces) included:
 
 - A handler call that returns after running 50 ms or more (`Limits.slow_ms`) emits `instance.slow-handler`.
 - A handler call still running after 10 s (`Limits.handler_s`) abandons the instance's domain from outside (requires [N2](22-nan.md#n2)). The runner handles it as a trap, with `instance.handler-limit` as its kind.
@@ -208,7 +208,7 @@ An instance that ends by an abandonment and is not restarted enters `failed`: it
 
 - **Backoff.** The instance restarts 10 ms × 2^n after its end, at most 30 s, where n counts its restarts since it last ran 60 s (`Restart.period_s`) without an abandonment.
 - **Intensity.** An instance that has restarted 5 times (`Restart.intensity`) within the last 60 s (`Restart.period_s`) is not restarted after its next abandonment.
-- **Escalation.** When a failed instance's supervisor is not `supervisor`, and the instance is not a driver ([reset](15-devices.md#reset)), its failure counts as an abandonment of that supervisor S: the descendants of S stop, deepest first and keeping their intakes, the policy of S applies to S, and the descendants start again after S.
+- **Escalation.** When an abandonment sends an instance to `failed`, its supervisor is not `supervisor`, and it is not a driver ([reset](15-devices.md#reset)), its failure counts as an abandonment of that supervisor S: the descendants of S stop, deepest first and keeping their intakes; S stops, and its policy applies to it, or its update in [probation](10-code.md#probation) reverts; the descendants start again once S runs, but those that had failed under `temporary`. They are `starting` until then. When S does not start again, they become `stopped`, and start when S next does.
 - **`supervisor`** is restarted by the runner after every abandonment, with the backoff and without the intensity rule.
 
 ## Durability
@@ -245,7 +245,7 @@ The message a handler call was handling when its domain was abandoned is deliver
 | `incarnation` | `u64` | the incarnation that trapped |
 | `time` | `WallTime` | when it trapped |
 | `header` | `Array[u8, 24]` | the message's [header](07-communication.md#headers) |
-| `sender` | `Moniker` | the sending instance |
+| `sender` | `Option[Moniker]` | the sending instance, none for the core |
 | `operation` | `text::String` | the operation's name |
 | `message` | `Option[mem::Bytes]` | its `mem::wire` encoding, present when it arrived encoded or the flight recorder was armed |
 | `kind` | `text::String` | the trap kind |

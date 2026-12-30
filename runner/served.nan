@@ -1,10 +1,12 @@
 //! The task of an instance's domain: it builds the Env, starts or restores the component, serves the calls its driver delivers, one at a time, keeps its checkpoints, and hands its driver the replies the component gives postponed requests.
 
-/// What an instance's driver gives the task of its domain: the calls it delivers, where the domain reports what it takes and answers and when its handlers run, the abandoner of the domain, the time without a message after which the component is suspended, never when 0, for a checkpointed instance how its checkpoints are kept, the checkpoint it restores, which its hibernation image gives a revival and the old code's encoding of its state an update, whether it starts as an update, the inputs it replays first as the old code of a revert, the instance's configuration record, for a fork what it runs and where it tells what it saw, otherwise the instance's flight recorder, the requests it has yet to answer, and the isolated space it runs in, none when it runs in the shared space.
+/// What an instance's driver gives the task of its domain: the calls it delivers, where the domain reports what it takes and answers and when its handlers run, the pulse its handler calls show through, how long one runs before it counts as slow, the abandoner of the domain, the time without a message after which the component is suspended, never when 0, for a checkpointed instance how its checkpoints are kept, the checkpoint it restores, which its hibernation image gives a revival and the old code's encoding of its state an update, whether it starts as an update, the inputs it replays first as the old code of a revert, the instance's configuration record, for a fork what it runs and where it tells what it saw, otherwise the instance's flight recorder, the requests it has yet to answer, and the isolated space it runs in, none when it runs in the shared space.
 pub open struct Serving {
     deliveries: task::Receiver[Delivery]
     reports: task::Sender[Input]
     marks: task::Sender[Mark]
+    pulse: mem::Shared[Pulse]
+    slow_ns: u64
     incarnation: u64
     clock: sys::Clock
     pub abandoner: mem::Shared[sys::Abandoner]
@@ -47,11 +49,13 @@ struct Handing derives Copy {
 enum Report {
     Running(from: journal::StartedFrom, operations: mem::List[text::String])
     Described(schema: mem::Bytes)
-    Handed(state: mem::Bytes, schema: ident::HashValue)
+    Handed(image: Image)
     Hibernation(image: Option[Image])
     Taken(id: u64)
     Postponed(id: u64)
     Answered(id: u64, answer: os::Answer)
+    Malformed(id: u64, operation: text::Fixed[32], bytes: u64)
+    Slow(operation: text::Fixed[32], cause: u64, ns: u64)
     Suspended
     Woken
     Ending
@@ -64,16 +68,6 @@ enum Report {
     ReplayDone(replayed: u64)
 } Report
 
-/// What the watch of an incarnation takes: when its handlers run, which it bounds, their start, then how long they took; how long a handler call of a message charged to the account `account` took; a reading of its gauge; and the end of its domain.
-enum Mark {
-    Began
-    Took(ns: u64)
-    Charged(account: u32, ns: u64)
-    Read(reply: task::Sender[os::Gauge])
-    Reshare(shares: Shares)
-    Ended
-} Mark
-
 /// How an instance's domain ended other than by abandonment: stopped, hibernated, without an Env, unhealthy at its start, with a latest checkpoint that does not decode, or with a bundle that does not load, the load's code given.
 pub closed enum Ended derives Copy, Eq {
     Stopped
@@ -83,6 +77,20 @@ pub closed enum Ended derives Copy, Eq {
     CheckpointUndecodable
     Unloadable(code: text::Fixed[32])
 } Ended
+
+/// The code of an end other than a stop or a hibernation of an instance built on the capabilities `minted`: that of the starting check it failed, `port.incompatible` when no Env was built because the target of a wire serves another protocol.
+fn Ended.code(self, minted: Minted) -> text::Fixed[32] {
+    return match self {
+        Ended.Stopped or Ended.Hibernated => text::Fixed[32].of("instance.stopped")
+        Ended.EnvIncomplete => match minted.mismatched() {
+            true => text::Fixed[32].of("port.incompatible")
+            false => text::Fixed[32].of("instance.env-incomplete")
+        }
+        Ended.Unhealthy => text::Fixed[32].of("instance.unhealthy")
+        Ended.CheckpointUndecodable => text::Fixed[32].of("instance.checkpoint-undecodable")
+        Ended.Unloadable(code: code) => code
+    }
+} Ended.code
 
 /// The instances of a component of state S serving P whose Env is Env, which they build from their world.
 pub open struct Served[S: sys::Component[Env, P] and Encode, Env: nanos::Environment and Send, P: sys::Protocol and Send] {
@@ -141,16 +149,18 @@ pub fn Driven.run(
     if serving.forking.is_some() {
         return try await Driven[S, Env, P].forked(take env, exec, alloc, take serving, release)
     }
-    let Serving(deliveries: deliveries, reports: reports, marks: marks, incarnation: incarnation, clock: clock, abandoner: _, suspend_ms: suspend_ms, keeping: keeping, restore: restore, revival: revival, updated: updated, replay: replay, config: _, forking: _, recorder: recorder, postponed: left, space: _) = serving
+    let Serving(deliveries: deliveries, reports: reports, marks: marks, pulse: pulse, slow_ns: slow_ns, incarnation: incarnation, clock: clock, abandoner: _, suspend_ms: suspend_ms, keeping: keeping, restore: restore, revival: revival, updated: updated, replay: replay, config: _, forking: _, recorder: recorder, postponed: left, space: _) = serving
     var postponed = left
     let handing = alloc.split(HANDED_LIMIT)
     defer take handing.close()
     let outgoing = mem::Shared.of(Outgoing.of(keeps: keeping.is_some(), mut postponed, alloc: handing.alloc()), alloc)
     let replier = sys::Minter[Replier, mem::Shared[Outgoing], u8].of(outgoing.share(), alloc)
     defer take replier.close()
+    pulse.contents().begin(now(clock))
     let Some(Begun(stepper: begun, reason: reason, restored: restored)) = try Driven[S, Env, P].begin(take env, take restore, exec, alloc, release) else {
         return Ended.CheckpointUndecodable
     }
+    pulse.contents().rest()
     var stepper = begun
     var due_at = epoch_after(keeping, clock)
     defer take stepper.abandon()
@@ -163,19 +173,19 @@ pub fn Driven.run(
     }
     let steps = mem::Shared.of(Steps(begun: core::atomic::AtomicU64.of(0), done: core::atomic::AtomicU64.of(0), wanted: core::atomic::AtomicU64.of(0), deadline: core::atomic::AtomicU64.of(os::NO_DEADLINE), posted: hw::SpinLock.of(None), operations: operation_names(sys::Wire[P].operations(alloc), alloc)), alloc)
     let task::Channel(sender: finished, receiver: finishes) = task::Channel[u64].bounded(1, alloc)
-    let telling = Telling(reports: reports.split(), marks: marks.split(), steps: steps.share(), finished: take finished, clock: clock, incarnation: incarnation, recorder: take recorder, alloc: alloc)
+    let telling = Telling(reports: reports.split(), marks: marks.split(), pulse: take pulse, slow_ns: slow_ns, steps: steps.share(), finished: take finished, clock: clock, incarnation: incarnation, recorder: take recorder, alloc: alloc)
     match replay {
         Some(inputs) => try await replay_served(mut stepper, take inputs, telling, exec, alloc)
         None => {
         }
     }
-    let resuming = telling.begin(call: SystemCall.Resume)
+    let resuming = try await telling.begin(call: SystemCall.Resume)
     mut stepper.resumed(resumed_for(reason, revival, updated))
-    telling.end_system(resuming)
+    try await telling.end(resuming)
     discard mut stepper.start_keyed()
-    let probing = telling.begin(call: SystemCall.Health)
+    let probing = try await telling.begin(call: SystemCall.Health)
     let health = mut stepper.health()
-    telling.end_system(probing)
+    try await telling.end(probing)
     match health {
         sys::HealthReply.Healthy => {
         }
@@ -257,7 +267,7 @@ fn Driven.stop(
             if not shaped {
                 mem::wire::Codec[S].encode(ending.state(), out: mut state)
             }
-            try await telling.tell(report: Report.Handed(state: take state, schema: schema))
+            try await telling.tell(report: Report.Handed(image: Image(state: take state, schema: schema, delayed: delayed_of(mut ending, clock: telling.clock, alloc: telling.alloc))))
         }
         None => {
         }
@@ -331,12 +341,13 @@ fn Driven.forked(
     take serving: Serving,
     release: fn(take ended: Env) limits stack 8_192,
     ) -> Ended fails task::Cancelled uses wait {
-    let Serving(deliveries: _, reports: _, marks: _, incarnation: _, clock: _, abandoner: _, suspend_ms: _, keeping: _, restore: restore, revival: _, updated: _, replay: _, config: _, forking: forking, recorder: _, postponed: _, space: _) = serving
+    let Serving(deliveries: _, reports: _, marks: _, pulse: pulse, slow_ns: _, incarnation: _, clock: clock, abandoner: _, suspend_ms: _, keeping: _, restore: restore, revival: _, updated: _, replay: _, config: _, forking: forking, recorder: _, postponed: _, space: _) = serving
     let Some(ForkRun(call: call, reporting: reporting, tape: tape, reaching: reaching, served: served)) = forking else {
         release(take env)
         return Ended.Stopped
     }
     let state_bytes = restored_bytes(restore)
+    pulse.contents().begin(now(clock))
     let Some(Begun(stepper: begun, reason: reason, restored: _)) = try Driven[S, Env, P].begin(take env, take restore, exec, alloc, release) else {
         return Ended.CheckpointUndecodable
     }
@@ -346,6 +357,7 @@ fn Driven.forked(
     var state: Option[os::StateCopy] = None
     var recorded = os::Recorded.empty(alloc)
     var reached = false
+    pulse.contents().begin(now(clock))
     match call {
         Some(given) => {
             discard held_outputs(mut stepper, alloc)
@@ -364,10 +376,12 @@ fn Driven.forked(
     }
     let sent = held_outputs(mut stepper, alloc)
     let spawns = held_spawns(mut stepper, alloc)
+    pulse.contents().begin(now(clock))
     let fault: Option[os::ForkFault] = match mut stepper.health() {
         sys::HealthReply.Healthy => None
         sys::HealthReply.Unhealthy(why) => Some(os::ForkFault.Unhealthy(reason: text::String.of(why.as_str(), alloc)))
     }
+    pulse.contents().rest()
     discard attempt await reporting.send(os::Forked(state_bytes: state_bytes, reply: take reply, sent: take sent, spawns: take spawns, state: take state, recorded: take recorded, reached: reached, fault: take fault))
     undefer stepper
     let sys::Stopped(state: _, env: ended) = try await take stepper.end()
@@ -545,10 +559,12 @@ fn keep_checkpoint(keeping: Keeping, take bytes: mem::Bytes, schema: mem::wire::
     return false
 } keep_checkpoint
 
-/// What the holder of an instance's domain tells and counts through: the driver's inputs for the incarnation `incarnation`, the marks of its watch, the steps it counts for the dispatcher with the signal of those finished, the monotonic clock, the instance's flight recorder, and the allocator of the domain.
+/// What the holder of an instance's domain tells and counts through: the driver's inputs for the incarnation `incarnation`, the marks of its watch and the pulse it reads, how long a handler call runs before the driver is told of it as slow, the steps it counts for the dispatcher with the signal of those finished, the monotonic clock, the instance's flight recorder, and the allocator of the domain.
 struct Telling {
     reports: task::Sender[Input]
     marks: task::Sender[Mark]
+    pulse: mem::Shared[Pulse]
+    slow_ns: u64
     steps: mem::Shared[Steps]
     finished: task::Sender[u64]
     clock: sys::Clock
@@ -557,8 +573,9 @@ struct Telling {
     alloc: mem::Alloc
 } Telling
 
-/// A system interface call the holder began: the monotonic time it did, and what the flight recorder takes of it.
+/// A system interface call the holder began: which, the monotonic time it did, and what the flight recorder takes of it.
 struct Began derives Copy {
+    call: SystemCall
     time: u64
     taken: Taken
 } Began
@@ -571,9 +588,11 @@ fn Telling.armed(self) -> Option[Recorder] {
     }
 } Telling.armed
 
-/// Notes in the flight recorder that the holder calls the system interface `call`.
-fn Telling.begin(self, call: SystemCall) -> Began {
-    let began = Began(time: now(self.clock), taken: Taken.system(call, cause: os::Header.current().cause))
+/// Notes for the watch and in the flight recorder that the holder calls the system interface `call`.
+fn Telling.begin(self, call: SystemCall) -> Began fails task::Cancelled uses wait {
+    try await mark(self.marks, marked: Mark.Busy)
+    let began = Began(call: call, time: now(self.clock), taken: Taken.system(call, cause: os::Header.current().cause))
+    self.pulse.contents().begin(began.time)
     match self.recorder {
         Some(recorder) => recorder.begin(time: began.time, taken: Some(began.taken))
         None => {
@@ -582,17 +601,29 @@ fn Telling.begin(self, call: SystemCall) -> Began {
     return began
 } Telling.begin
 
-/// Records in the flight recorder the end of the system interface call `began`.
-fn Telling.end_system(self, began: Began) {
+/// Notes the end of the system interface call `began`.
+fn Telling.end(self, began: Began) fails task::Cancelled uses wait {
+    let ran_ns = now(self.clock).saturating_sub(began.time)
     match self.recorder {
-        Some(recorder) => recorder.end(run_ns: now(self.clock).saturating_sub(began.time), taken: Some(began.taken))
+        Some(recorder) => recorder.end(run_ns: ran_ns, taken: Some(began.taken))
         None => {
         }
     }
-} Telling.end_system
+    try await self.returned(ran_ns, operation: began.call.name(), cause: began.taken.cause)
+    try await mark(self.marks, marked: Mark.Idle)
+} Telling.end
 
-/// Notes in the flight recorder that a step of the holder begins at `began`, on the call the dispatcher posted when one waits.
+/// Counts the handler call of the operation `operation` in work of the cause `cause`, which returned after `ran_ns`, telling the driver of it when it was slow.
+fn Telling.returned(self, ran_ns: u64, operation: text::Fixed[32], cause: u64) fails task::Cancelled uses wait {
+    self.pulse.contents().end(ran_ns)
+    if ran_ns >= self.slow_ns {
+        try await self.tell(report: Report.Slow(operation: operation, cause: cause, ns: ran_ns))
+    }
+} Telling.returned
+
+/// Notes for the watch and in the flight recorder that a step of the holder begins at `began`, on the call the dispatcher posted when one waits.
 fn Telling.begin_step(self, began: u64) {
+    self.pulse.contents().begin(began)
     match self.recorder {
         Some(recorder) => recorder.begin(time: began, taken: self.steps.contents().posted_taken())
         None => {
@@ -600,22 +631,19 @@ fn Telling.begin_step(self, began: u64) {
     }
 } Telling.begin_step
 
-/// Records in the flight recorder the end of the handler call begun at `began`, which took the input `taken`.
-fn Telling.end_taken(self, began: u64, taken: Taken) {
+/// Notes the end of the step begun at `began`, whose handler call took the input `taken`, none when no message waited; how long it ran.
+fn Telling.end_step(self, began: u64, taken: Option[Taken]) -> u64 fails task::Cancelled uses wait {
+    let ran_ns = now(self.clock).saturating_sub(began)
     match self.recorder {
-        Some(recorder) => recorder.end(run_ns: now(self.clock).saturating_sub(began), taken: Some(taken))
+        Some(recorder) => recorder.end(run_ns: ran_ns, taken)
         None => {
         }
     }
-} Telling.end_taken
-
-/// Records in the flight recorder the end of the step begun at `began`, which handled `stepped`.
-fn Telling.end_step(self, began: u64, stepped: Option[sys::Handled]) {
-    match self.recorder {
-        Some(recorder) => recorder.end(run_ns: now(self.clock).saturating_sub(began), taken: self.steps.contents().taken_by(stepped))
-        None => {
-        }
+    match taken {
+        Some(input) => try await self.returned(ran_ns, operation: self.steps.contents().name_of(input.operation), cause: input.cause)
+        None => self.pulse.contents().rest()
     }
+    return ran_ns
 } Telling.end_step
 
 /// Counts a finished step, signalling the dispatcher when it waits for that count.
@@ -646,14 +674,16 @@ struct Steps {
     operations: mem::List[text::String]
 } Steps
 
-/// The number of the component's operation that the call `encoding` calls, unknown when none has its name.
-fn Steps.operation_of(self, encoding: Slice[u8], alloc: mem::Alloc) -> u8 {
-    let name = operation_of(encoding, alloc)
-    return match self.operations.position(fn(each: text::String) => each.as_str() == name.as_str()) {
-        Some(number) => u8.saturate(number)
-        None => UNKNOWN_OPERATION
+/// The name of the component's operation numbered `number`, cut to 32 bytes, empty when none has the number.
+fn Steps.name_of(self, number: u8) -> text::Fixed[32] {
+    var operation = text::Fixed[32].empty()
+    match self.operations.get(usize.widen(number)) {
+        Some(name) => push_cut(mut operation, name: name.as_str())
+        None => {
+        }
     }
-} Steps.operation_of
+    return operation
+} Steps.name_of
 
 /// What the flight recorder takes of the call posted to the component, which it takes, the step that just handled a message having taken it; nothing known when none is posted.
 fn Steps.claimed(self) -> Taken {
@@ -670,11 +700,31 @@ fn Steps.claimed(self) -> Taken {
     }
 } Steps.claimed
 
-/// A call posted to the component: the header the step handling it gives, and what the flight recorder takes of it.
+/// A call posted to the component: the header the step handling it gives, what the flight recorder takes of it, and the operation it calls, cut to 32 bytes, empty when its encoding names none.
 struct Posted derives Copy {
     header: sys::Header
     taken: Taken
+    operation: text::Fixed[32]
 } Posted
+
+/// The call `encoding`, sent with the header `sent`, as the component takes it under the header `carried`.
+fn Steps.posting(
+    self,
+    carried: sys::Header,
+    sent: os::Header,
+    encoding: Slice[u8],
+    request: bool,
+    alloc: mem::Alloc,
+    ) -> Posted {
+    let name = operation_of(encoding, alloc)
+    let number = match self.operations.position(fn(each: text::String) => each.as_str() == name.as_str()) {
+        Some(found) => u8.saturate(found)
+        None => UNKNOWN_OPERATION
+    }
+    var operation = text::Fixed[32].empty()
+    push_cut(mut operation, name: name.as_str())
+    return Posted(header: carried, taken: Taken.encoded(sent, encoding, request, operation: number), operation: operation)
+} Steps.posting
 
 /// Holds `posted` as the call posted to the component, or none.
 fn Steps.post(self, posted: Option[Posted]) {
@@ -784,25 +834,36 @@ fn serve_call[P: sys::Protocol and Send](
     ) fails Stopping uses wait {
     let work = header.handled_by(os::Header.current().sender)
     let counts = steps.contents()
-    counts.post(Some(Posted(header: work.carried(), taken: Taken.encoded(header, encoding: encoded.bytes.view(), request, operation: counts.operation_of(encoded.bytes.view(), alloc)))))
+    let posted = counts.posting(carried: work.carried(), sent: header, encoding: encoded.bytes.view(), request, alloc)
+    counts.post(Some(posted))
     let outcome = attempt await sys::run_headed(work.carried(), body: fn() -> Option[sys::Encoded] fails sys::CallError[Never] uses wait {
         return try await sys::Wire[P].serve(out, request: id, hash, peers: peers.view(), raw: Untrusted.of(encoded.bytes.view()), handles: encoded.handles.view(), alloc)
     })
-    steps.contents().post(None)
-    try await settle_call(take outcome, id, request, steps: steps.contents(), mut signals, reports, incarnation, outgoing)
+    counts.post(None)
+    try await settle_call(take outcome, id, request, posted, steps: counts, mut signals, reports, incarnation, outgoing)
 } serve_call
 
-/// Tells the driver how the call `id` its component was served ended with `outcome`: a request answered, which ends it in `outgoing`, or postponed, or a one-way call taken once the handler call that took it has returned.
+/// Tells the driver how the call `id` its component was served as `posted` ended with `outcome`: a request answered, which ends it in `outgoing`, or postponed, a one-way call taken once the handler call that took it has returned, or either not decoding.
 fn settle_call(
     take outcome: Result[Option[sys::Encoded], sys::CallError[Never]],
     id: u64,
     request: bool,
+    posted: Posted,
     steps: Steps,
     mut signals: task::Receiver[u64],
     reports: task::Sender[Input],
     incarnation: u64,
     outgoing: Outgoing,
     ) fails Stopping uses wait {
+    match outcome {
+        Err(sys::CallError.Malformed(_)) => {
+            outgoing.forget(id)
+            try await tell(reports, incarnation, report: Report.Malformed(id: id, operation: posted.operation, bytes: u64.widen(posted.taken.size)))
+            return
+        }
+        else => {
+        }
+    }
     if not request {
         if outcome.is_ok() {
             try await finish_step(steps, mut signals)
@@ -816,7 +877,6 @@ fn settle_call(
             try await tell(reports, incarnation, report: Report.Postponed(id: id))
             return
         }
-        Err(sys::CallError.Malformed(_)) => os::Answer.Malformed
         else => os::Answer.ServerStopped
     }
     outgoing.forget(id)
@@ -859,21 +919,20 @@ fn idle[S, Env: Any, P: Any](mut stepper: sys::Stepper[S, Env, P], quiet: core::
             break
         }
     }
-    let suspending = telling.begin(call: SystemCall.Suspend)
+    let suspending = try await telling.begin(call: SystemCall.Suspend)
     mut stepper.suspend()
-    telling.end_system(suspending)
+    try await telling.end(suspending)
     try await telling.tell(report: Report.Suspended)
     try await stepper.incoming()
-    let waking = telling.begin(call: SystemCall.Wake)
+    let waking = try await telling.begin(call: SystemCall.Wake)
     mut stepper.wake()
-    telling.end_system(waking)
+    try await telling.end(waking)
     try await telling.tell(report: Report.Woken)
 } idle
 
-/// Calls the handlers of every message waiting in the component's intake, starting the keyed tasks they spawn but those `kept` names, and counting each step for the dispatcher; tells the watchdog when they begin and how long they took, and the time of each handler call of a message charged to another account than the running work's, and returns whether it called any. An armed flight recorder records each message handled, then takes the quiescent state as its base once its recording passed its bound.
+/// Calls the handlers of every message waiting in the component's intake, starting the keyed tasks they spawn but those `kept` names, and counting each step for the dispatcher; tells the watch when they begin and when they are over, and the time of each handler call of a message charged to another account than the running work's, and returns whether it called any. An armed flight recorder records each message handled, then takes the quiescent state as its base once its recording passed its bound.
 fn call_handlers[S: Encode, Env: Any, P: sys::Protocol](mut stepper: sys::Stepper[S, Env, P], kept: mem::List[u64], telling: Telling) -> bool fails task::Cancelled uses wait {
-    try await mark(telling.marks, marked: Mark.Began)
-    let started = now(telling.clock)
+    try await mark(telling.marks, marked: Mark.Busy)
     let own = os::Header.current().account
     let counts = telling.steps.contents()
     var handled = false
@@ -885,9 +944,9 @@ fn call_handlers[S: Encode, Env: Any, P: sys::Protocol](mut stepper: sys::Steppe
             Some(recorder) => try await recorded_step(mut stepper, recorder, deadline: counts.deadline.load(), telling)
             None => try await paced_step(mut stepper, deadline: counts.deadline.load(), clock: telling.clock)
         }
-        telling.end_step(stepping, stepped)
+        let ran_ns = try await telling.end_step(stepping, taken: counts.taken_by(stepped))
         match charged_elsewhere(stepped, own) {
-            Some(account) => try await mark(telling.marks, marked: Mark.Charged(account: account, ns: now(telling.clock).saturating_sub(stepping)))
+            Some(account) => try await mark(telling.marks, marked: Mark.Charged(account: account, ns: ran_ns))
             None => {
             }
         }
@@ -898,7 +957,7 @@ fn call_handlers[S: Encode, Env: Any, P: sys::Protocol](mut stepper: sys::Steppe
         handled = true
         start_unkept(mut stepper, kept, alloc: telling.alloc)
     }
-    try await mark(telling.marks, marked: Mark.Took(ns: now(telling.clock).saturating_sub(started)))
+    try await mark(telling.marks, marked: Mark.Idle)
     match telling.armed() {
         Some(recorder) => {
             if try await recorder.rebase_due() {
@@ -1034,12 +1093,3 @@ fn now(clock: sys::Clock) -> u64 {
         Err(_) => 0
     }
 } now
-
-/// The names of `operations`, in their order.
-fn operation_names(operations: mem::List[sys::OperationSchema], alloc: mem::Alloc) -> mem::List[text::String] {
-    var names = mem::List[text::String].empty(alloc)
-    for operation in operations {
-        mut names.push(text::String.of(operation.name.as_str(), alloc))
-    }
-    return names
-} operation_names
