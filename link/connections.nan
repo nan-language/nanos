@@ -6,7 +6,10 @@ const SERIAL_CONNECTION: u64 = 1
 /// The most connections open at once, each keeping the slot its writer's key names.
 const MOST_CONNECTIONS: u64 = 64
 
-/// A connection: its number, its transport, the slot in the runner's table of the instance that opened it, 0 on serial, the slot its writer's key names, the request being gathered from the lines sent on it, the blocks waiting for it and whether one is being written, the challenge of its latest `hello`, and on vsock and TCP its end in `net`.
+/// The bytes of blocks waiting for a connection or a detached session past which the reader of a network connection reads no further line and its watches deliver no further match until the blocks are written.
+const MOST_WAITING_BYTES: usize = 262_144
+
+/// A connection: its number, its transport, the slot in the runner's table of the instance that opened it, 0 on serial, the slot its writer's key names, the request being gathered from the lines sent on it, the blocks waiting for it, whether one is being written and whether its reader waits for them, the challenge of its latest `hello`, and on vsock and TCP its end in `net`.
 pub closed struct Connection derives Encode {
     pub number: u64
     pub transport: Transport
@@ -15,6 +18,7 @@ pub closed struct Connection derives Encode {
     pub gathered: Gathered
     pub output: mem::List[mem::Bytes]
     pub writing: bool
+    pub paused: bool
     pub challenge: Option[Challenge]
     pub network: Option[NetworkEnd]
 } Connection
@@ -32,7 +36,7 @@ pub fn Connection.of(
     slot: u64,
     alloc: mem::Alloc,
     ) -> Connection {
-    return Connection(number: number, transport: transport, opener: opener, slot: slot, gathered: Gathered.empty(alloc), output: mem::List.empty(alloc), writing: false, challenge: None, network: None)
+    return Connection(number: number, transport: transport, opener: opener, slot: slot, gathered: Gathered.empty(alloc), output: mem::List.empty(alloc), writing: false, paused: false, challenge: None, network: None)
 } Connection.of
 
 /// Opens a port connection for the calling instance, the ready record its first block.
@@ -46,7 +50,7 @@ pub fn Linker.open(mut self, take client: os::PortHandle, mut env: Env, mut cx: 
         None => {
         }
     }
-    let Some(slot) = self.free_connection_slot() else {
+    let Some(slot) = mut self.slot_for_another(mut env, mut cx) else {
         fail Refusal.SessionLimit
     }
     let number = self.next_connection
@@ -152,8 +156,46 @@ fn Linker.written(
         mut self.lose(connection, mut env, mut cx)
         return
     }
+    if self.connections[at].paused {
+        mut self.read_next(connection, env)
+    }
     mut self.write(connection, mut env, mut cx)
+    mut self.wake_stalled(mut env, mut cx)
 } Linker.written
+
+/// Has the reader of the network connection numbered `connection` go on, unless more than `MOST_WAITING_BYTES` of blocks wait for the connection: then once they are written.
+fn Linker.read_next(mut self, connection: u64, env: Env) {
+    let Some(at) = self.connections.position(fn(each: Connection) => each.number == connection) else {
+        return
+    }
+    self.connections[at].paused = bytes_of(self.connections[at].output) > MOST_WAITING_BYTES
+    if not self.connections[at].paused {
+        env.read_on(connection)
+    }
+} Linker.read_next
+
+/// Whether more than `MOST_WAITING_BYTES` of blocks wait for the session numbered `session`, on its connection or for its next one.
+fn Linker.behind(self, session: u64) -> bool {
+    let Some(at) = self.sessions.position(fn(each: Session) => each.number == session) else {
+        return false
+    }
+    let waiting = match self.sessions[at].connection {
+        Some(number) => match self.connections.position(fn(each: Connection) => each.number == number) {
+            Some(held) => bytes_of(self.connections[held].output)
+            None => 0
+        }
+        None => bytes_of(self.sessions[at].queued)
+    }
+    return waiting > MOST_WAITING_BYTES
+} Linker.behind
+
+fn bytes_of(blocks: mem::List[mem::Bytes]) -> usize {
+    var total: usize = 0
+    for block in blocks {
+        total += block.len()
+    }
+    return total
+} bytes_of
 
 /// Has a keyed task write the next block waiting for the connection numbered `number`, once the ready record went out and no write is under way: to the console UART on serial, to its flow on vsock and TCP, as a `LinkClient.block` to its client on the port transport.
 fn Linker.write(mut self, number: u64, mut env: Env, mut cx: sys::Cx[LinkSession]) {
@@ -266,7 +308,7 @@ fn Linker.free_connection_slot(self) -> Option[u64] {
     return None
 } Linker.free_connection_slot
 
-/// Delivers `block` of the session numbered `session`, 0 for none, cut by `cut`: a `taint` record ends it when the untrusted content it shows grows its principal's taint, a sensitive node it shows is noted for its principal, its units count against its principal's output budget, and it goes to the connection numbered `connection` while that is open, else to the session's connection, waiting in the session while it is detached.
+/// Delivers `block` of the session numbered `session`, 0 for none, cut by `cut`: a `taint` record ends it when the untrusted content it shows grows its principal's taint, a sensitive node it shows is noted for its principal, its units count against its principal's output budget, and it goes to the connection numbered `connection` while that is open, else to the session's connection, waiting in the session while it is detached and until its next connection gets the answer to the `hello` resuming it.
 fn Linker.deliver(
     mut self,
     connection: u64,
@@ -287,13 +329,14 @@ fn Linker.deliver(
     mut self.note_sensitive(session, block: sent, cut, now_utc: now_utc_ns(env.wall, clock: env.clock), alloc)
     let bytes = sent.text(cut, alloc)
     mut self.spend(session, units: u64.widen((bytes.len() + 3) / 4), alloc)
+    let owner = self.sessions.position(fn(each: Session) => each.number == session)
     var target = connection
     if self.connections.position(fn(each: Connection) => each.number == connection).is_none() {
-        let Some(at) = self.sessions.position(fn(each: Session) => each.number == session) else {
+        let Some(waits) = owner else {
             return
         }
-        let Some(current) = self.sessions[at].connection else {
-            mut self.sessions[at].queued.push(take bytes)
+        let Some(current) = self.sessions[waits].connection_of_next() else {
+            mut self.sessions[waits].queued.push(take bytes)
             return
         }
         target = current
@@ -302,5 +345,23 @@ fn Linker.deliver(
         return
     }
     mut self.connections[at].output.push(take bytes)
+    match owner {
+        Some(from) => {
+            while self.sessions[from].connection == Some(target) and self.sessions[from].queued.len() > 0 {
+                let queued = mut self.sessions[from].queued.remove(0)
+                mut self.connections[at].output.push(take queued)
+            }
+        }
+        None => {
+        }
+    }
     mut self.write(target, mut env, mut cx)
 } Linker.deliver
+
+/// The connection the next block of the session goes to, `None` while earlier ones wait or the session is detached.
+fn Session.connection_of_next(self) -> Option[u64] {
+    if self.queued.len() > 0 {
+        return None
+    }
+    return self.connection
+} Session.connection_of_next

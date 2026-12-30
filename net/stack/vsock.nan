@@ -1,23 +1,21 @@
 //! virtio-vsock streams of Virtio 1.2 §5.10 on a vsock interface: connection requests to opened ports answered, data carried within each side's credit, credit updates as the reader drains, and the clean disconnect of §5.10.6.6: a shutdown of both ways once the holder closes, answered by a reset.
 
-/// The receive buffer a stream offers its peer as credit, and the most bytes it holds for its peer.
-const STREAM_BUFFER: u32 = 4_194_304
-
-/// The drained bytes after which a stream tells its peer its credit again.
-const CREDIT_STEP: u32 = 65_536
+/// The largest receive buffer a stream tells its peer.
+const STREAM_BUFFER: u32 = 262_144
 
 /// How long a closed stream waits for its peer to answer its shutdown before it resets it.
 const SHUTDOWN_MS: u64 = 8_000
 
 /// A vsock stream.
 ///
-/// What it receives: the bytes waiting for reads, the bytes its holder drained and the count last told, and whether the peer sends no more.
+/// What it receives: the bytes waiting for reads, the buffer last told, the bytes its holder drained and the count last told, and whether the peer sends no more.
 ///
 /// What it sends: the bytes waiting for the peer's credit, the bytes sent, the peer's buffer and the count it last stated of those it drained, and whether the peer takes no more.
 ///
 /// Its disconnect: whether its holder closed it, when it stops waiting for the answer to its shutdown, and whether the peer's end is gone.
 pub closed struct Stream derives Encode {
     pub readable: tcp::Inbox
+    pub buffer: u32
     pub forwarded: u32
     pub told: u32
     pub peer_done: bool
@@ -33,19 +31,11 @@ pub closed struct Stream derives Encode {
 
 /// A stream whose peer asked for it by the packet of `header`.
 fn Stream.asked(header: frames::VsockHeader, alloc: mem::Alloc) -> Stream {
-    return Stream(readable: tcp::Inbox.empty(alloc), forwarded: 0, told: 0, peer_done: false, sending: tcp::Queue.empty(alloc), sent: 0, peer_buffer: header.buffer, peer_forwarded: header.forwarded, peer_deaf: false, closed: false, close_by: None, gone: false)
+    return Stream(readable: tcp::Inbox.empty(alloc), buffer: 0, forwarded: 0, told: 0, peer_done: false, sending: tcp::Queue.empty(alloc), sent: 0, peer_buffer: header.buffer, peer_forwarded: header.forwarded, peer_deaf: false, closed: false, close_by: None, gone: false)
 } Stream.asked
 
 /// Whether the stream takes data for its peer.
 pub fn Stream.sends(self) -> bool = not self.closed and not self.peer_deaf and not self.gone
-
-/// The bytes a write may add.
-pub fn Stream.room(self) -> u32 {
-    if not self.sends() {
-        return 0
-    }
-    return STREAM_BUFFER - self.sending.length
-} Stream.room
 
 /// Whether a read gives something now: bytes wait, or no more comes.
 fn Stream.has_input(self) -> bool = self.readable.length > 0 or self.peer_done or self.closed
@@ -55,14 +45,17 @@ fn Stream.credit(self) -> u32 {
     return self.peer_buffer.saturating_sub(self.sent.wrapping_sub(self.peer_forwarded))
 } Stream.credit
 
-/// Takes the data of the packet of `header`: held for reads, or drained at once when the holder closed; false when the peer sent it past its credit.
+/// The bytes not drained that the peer may have sent by the credit last told.
+fn Stream.promised(self) -> u32 = self.buffer.saturating_sub(self.forwarded.wrapping_sub(self.told))
+
+/// Takes the data `payload`: held for reads, or drained at once when the holder closed; false when the peer sent it past its credit.
 fn Stream.take_data(mut self, payload: Untrusted[Slice[u8]], alloc: mem::Alloc) -> bool {
     let length = u32.truncate(payload.byte_len())
     if self.closed or self.peer_done {
         self.forwarded = self.forwarded.wrapping_add(length)
         return true
     }
-    if self.readable.length + length > STREAM_BUFFER {
+    if self.readable.length + length > self.promised() {
         return false
     }
     mut self.readable.push(payload, alloc)
@@ -169,7 +162,7 @@ fn Stack.vsock_reset_to(
     mut self.transmit(nic: self.interfaces[index].id, lane: Lane.own(0), frame: frames::vsock_packet(header, payload: b"", alloc), alloc)
 } Stack.vsock_reset_to
 
-/// Sends a packet of `operation` and `flags` carrying `payload` on the stream of the flow at `at`, telling the peer its credit, as `net`'s own when it carries no data.
+/// Sends a packet of `operation` and `flags` carrying `payload` on the stream of the flow at `at`, as `net`'s own when it carries no data, telling the peer its credit: the share of a flow, never less than the peer may already count on.
 fn Stack.stream_send(
     mut self,
     at: usize,
@@ -184,8 +177,11 @@ fn Stack.stream_send(
         return
     }
     var stream = held
+    let promised = stream.promised()
+    stream.buffer = self.share().min(STREAM_BUFFER).max(promised)
     stream.told = stream.forwarded
-    let header = frames::VsockHeader(source_cid: local.cid, destination_cid: peer.cid, source_port: local.port, destination_port: peer.port, length: 0, kind: frames::STREAM, operation: operation, flags: flags, buffer: STREAM_BUFFER, forwarded: stream.forwarded)
+    self.held += u64.widen(stream.buffer.saturating_sub(promised))
+    let header = frames::VsockHeader(source_cid: local.cid, destination_cid: peer.cid, source_port: local.port, destination_port: peer.port, length: 0, kind: frames::STREAM, operation: operation, flags: flags, buffer: stream.buffer, forwarded: stream.forwarded)
     self.flows[at].stream = Some(take stream)
     let lane = match payload.len() > 0 {
         true => self.flows[at].lane
@@ -290,7 +286,7 @@ fn Stack.stream_finish(mut self, at: usize, now: u64, alloc: mem::Alloc) {
     }
 } Stack.stream_finish
 
-/// Drops the first `count` bytes the stream received, once read, the peer told its credit again once `CREDIT_STEP` bytes drained.
+/// Drops the first `count` bytes the stream received, once read, the peer told its credit again once half the buffer it knows of drained.
 fn Stack.stream_drop(
     mut self,
     at: usize,
@@ -304,7 +300,7 @@ fn Stack.stream_drop(
     var stream = held
     mut stream.readable.drop_front(count)
     stream.forwarded = stream.forwarded.wrapping_add(count)
-    let tells = not stream.gone and not stream.peer_done and stream.forwarded.wrapping_sub(stream.told) >= CREDIT_STEP
+    let tells = not stream.gone and not stream.peer_done and stream.forwarded.wrapping_sub(stream.told) >= stream.buffer / 2
     self.flows[at].stream = Some(take stream)
     if tells {
         mut self.stream_send(at, operation: frames::VSOCK_CREDIT_UPDATE, flags: 0, payload: b"", alloc)
@@ -324,7 +320,10 @@ fn Stack.stream_write(
         return 0
     }
     var stream = held
-    let taken = u32.truncate(data.len()).min(stream.room())
+    var taken: u32 = 0
+    if stream.sends() {
+        taken = u32.truncate(data.len()).min(self.share().saturating_sub(stream.sending.length))
+    }
     match data.prefix(usize.widen(taken)) {
         Some(accepted) => mut stream.sending.push(accepted, alloc)
         None => {

@@ -6,6 +6,9 @@ const NETWORK_READ_BYTES: u32 = 16_384
 /// The longest a TCP connection may take to bring its message 1.
 const HANDSHAKE_WAIT_MS: u64 = 10_000
 
+/// The bytes of a handshake's message 1, whose payload is empty.
+const FIRST_MESSAGE_BYTES: usize = 96
+
 /// The most handshakes the machine runs in a second, and those of one peer address.
 const HANDSHAKES_PER_SECOND: usize = 100
 
@@ -52,7 +55,7 @@ pub open struct Sealing derives Send {
     cipher: crypto::Cipher
 } Sealing
 
-/// The reader of a vsock or TCP connection, which goes on after the data of an upload once `room` tells it to.
+/// The reader of a vsock or TCP connection, which goes on after each request and data line once `room` tells it to.
 pub open struct Reader derives Send {
     connection: u64
     room: task::Sender[Unit]
@@ -76,7 +79,7 @@ pub fn accept_network(listen: net::Listen, clock: sys::Clock, out: sys::Outbox[L
     }
 } accept_network
 
-/// Reads the connection `conn` for good, posting what its lines give for the connection numbered `connection`; on TCP first answering its handshake through `keys`, then opening each transport message. Goes on after the data of an upload once `room` tells it to. Posts `ended` once the peer closes, the flow fails or a message does not open.
+/// Reads the connection `conn` for good, posting what its lines give for the connection numbered `connection`; on TCP first answering its handshake through `keys`, then opening each transport message. Goes on after each request and data line once `room` tells it to. Posts `ended` once the peer closes, the flow fails or a message does not open.
 pub fn read_network(
     conn: net::Conn,
     keys: os::Port[keys::Keys],
@@ -108,6 +111,10 @@ pub fn read_network(
             continue
         }
         let messages = mut framing.feed(data.view(), alloc)
+        if unsealing.len() == 0 and messages.len() == 0 and framing.awaited() > FIRST_MESSAGE_BYTES {
+            discard attempt await out.ended(connection, failure: Some(HandshakeReason.Decrypt))
+            return
+        }
         for message in take messages {
             if unsealing.len() == 0 {
                 match first try await handshake_of(conn, keys, take message, alloc) {
@@ -131,17 +138,11 @@ pub fn read_network(
     }
 } read_network
 
-/// Posts what `lines` gave for the connection numbered `connection`, going on after a data line of an upload once `room` tells it to.
+/// Posts what `lines` gave for the connection numbered `connection`, going on after each once `room` tells it to.
 fn carry(take lines: mem::List[Received], connection: u64, mut room: task::Receiver[Unit], out: sys::Outbox[LinkSession]) fails task::Cancelled uses wait {
     for each in take lines {
-        let data = match each {
-            Received.Data(_) => true
-            else => false
-        }
         discard attempt await out.carried(connection, received: take each)
-        if data {
-            discard try await mut room.receive()
-        }
+        discard try await mut room.receive()
     }
 } carry
 
@@ -157,15 +158,15 @@ fn handshake_of(conn: net::Conn, keys: os::Port[keys::Keys], take message: mem::
     }
     var framed = mem::Bytes.empty(alloc)
     frame(handshake.message.view(), out: mut framed)
-    if not try await write_flow(conn, data: take framed, alloc) {
+    if not try await write_flow(conn, data: framed.view(), alloc) {
         return Err(None)
     }
     return Ok(take handshake)
 } handshake_of
 
 /// Writes all of `data` to `conn`, false once the connection fails.
-fn write_flow(conn: net::Conn, take data: mem::Bytes, alloc: mem::Alloc) -> bool fails task::Cancelled uses wait {
-    return match first attempt await conn.write_all(take data, alloc) {
+fn write_flow(conn: net::Conn, data: Slice[u8], alloc: mem::Alloc) -> bool fails task::Cancelled uses wait {
+    return match first attempt await conn.write_all(data, alloc) {
         Ok(_) => true
         Err(net::NetError.Cancelled(cancelled)) => fail cancelled
         Err(_) => false
@@ -191,11 +192,8 @@ pub validator fn Framing.feed(mut self, data: Untrusted[Slice[u8]], alloc: mem::
         mut self.held.push(byte)
     }
     var messages = mem::List[mem::Bytes].empty(alloc)
-    loop {
-        if self.held.len() < 2 {
-            break
-        }
-        let length = (usize.widen(self.held[0]) << 8) | usize.widen(self.held[1])
+    while self.held.len() >= 2 {
+        let length = self.awaited()
         if self.held.len() < 2 + length {
             break
         }
@@ -214,6 +212,14 @@ pub validator fn Framing.feed(mut self, data: Untrusted[Slice[u8]], alloc: mem::
     }
     return messages
 } Framing.feed
+
+/// The bytes of the message whose length has come, 0 while none has.
+fn Framing.awaited(self) -> usize {
+    if self.held.len() < 2 {
+        return 0
+    }
+    return (usize.widen(self.held[0]) << 8) | usize.widen(self.held[1])
+} Framing.awaited
 
 /// Appends `message` to `out` after its length.
 fn frame(message: Slice[u8], mut out: mem::Bytes) {
@@ -244,7 +250,7 @@ fn Env.sealed(mut self, connection: u64, data: Slice[u8], alloc: mem::Alloc) -> 
     return Some(take out)
 } Env.sealed
 
-/// Takes a connection `net` accepted: a vsock connection gets its ready record at once, a TCP one runs its handshake within `HANDSHAKE_WAIT_MS` unless the machine runs its most handshakes; either is reset when the link holds its most connections.
+/// Takes a connection `net` accepted: a vsock connection gets its ready record at once, a TCP one runs its handshake within `HANDSHAKE_WAIT_MS` unless the machine runs its most handshakes; either is reset when it finds no slot.
 fn Linker.accepted(mut self, take accepted: net::Accepted, mut env: Env, mut cx: sys::Cx[LinkSession]) {
     let alloc = env.alloc
     let Some(listen) = env.listen else {
@@ -261,7 +267,7 @@ fn Linker.accepted(mut self, take accepted: net::Accepted, mut env: Env, mut cx:
         })
         return
     }
-    let Some(slot) = self.free_connection_slot() else {
+    let Some(slot) = mut self.slot_for_another(mut env, mut cx) else {
         mut cx.spawn(key: FLOW_CLOSING + flow, run: fn(out: sys::Outbox[LinkSession]) fails task::Cancelled uses wait limits stack 16_384 {
             try await end_flow(conn, reset: true, alloc)
         })
@@ -282,7 +288,7 @@ fn Linker.accepted(mut self, take accepted: net::Accepted, mut env: Env, mut cx:
     let keys = env.keys
     let task::Channel(sender: room, receiver: roomy) = task::Channel[Unit].bounded(1, alloc)
     mut env.readers.push(Reader(connection: number, room: take room))
-    mut cx.spawn(key: NETWORK_READING + slot, run: fn[take roomy](out: sys::Outbox[LinkSession]) fails task::Cancelled uses wait limits stack 65_536 {
+    mut cx.spawn(key: NETWORK_READING + slot, run: fn[take roomy](out: sys::Outbox[LinkSession]) fails task::Cancelled uses wait limits stack 32_768 {
         try await read_network(conn, keys, connection: number, tcp, room: take roomy, out, alloc)
     })
     if tcp {
@@ -290,6 +296,20 @@ fn Linker.accepted(mut self, take accepted: net::Accepted, mut env: Env, mut cx:
     }
     mut self.write(number, mut env, mut cx)
 } Linker.accepted
+
+/// The writer slot of one more connection: a free one, else that of the TCP connection longest in its handshake, which ends so that connections without a key keep nobody out; `None` when every connection ended its own.
+fn Linker.slot_for_another(mut self, mut env: Env, mut cx: sys::Cx[LinkSession]) -> Option[u64] {
+    let free = self.free_connection_slot()
+    if free.is_some() {
+        return free
+    }
+    let Some(at) = self.connections.position(fn(each: Connection) => each.awaits_handshake()) else {
+        return None
+    }
+    let slot = self.connections[at].slot
+    mut self.ended(self.connections[at].number, failure: Some(HandshakeReason.Limit), mut env, mut cx)
+    return Some(slot)
+} Linker.slot_for_another
 
 /// Whether a handshake from `peer` may start at `now_ms`, counting it among those of the latest second when it may.
 fn Linker.may_handshake(mut self, peer: Str, now_ms: u64, alloc: mem::Alloc) -> bool {
@@ -338,7 +358,7 @@ fn Linker.handshaken(
     mut self.write(connection, mut env, mut cx)
 } Linker.handshaken
 
-/// What a line on the network connection numbered `connection` gives.
+/// What a line on the network connection numbered `connection` gives; its reader goes on after a data line once the upload has room, after another once the connection does.
 fn Linker.carried(
     mut self,
     take connection: u64,
@@ -346,7 +366,14 @@ fn Linker.carried(
     mut env: Env,
     mut cx: sys::Cx[LinkSession],
     ) {
+    let data = match received {
+        Received.Data(_) => true
+        else => false
+    }
     mut self.take_line(connection, take received, mut env, mut cx)
+    if not data {
+        mut self.read_next(connection, env)
+    }
 } Linker.carried
 
 /// The TCP connection numbered `connection` has waited `HANDSHAKE_WAIT_MS`: it ends unless its handshake ended.
@@ -411,7 +438,7 @@ fn Linker.write_network(mut self, at: usize, mut env: Env, mut cx: sys::Cx[LinkS
     self.connections[at].writing = true
     let conn = listen.conn(flow)
     mut cx.spawn(key: WRITING + self.connections[at].slot, run: fn[take wire](out: sys::Outbox[LinkSession]) fails task::Cancelled uses wait limits stack 16_384 {
-        let written = try await write_flow(conn, data: take wire, alloc)
+        let written = try await write_flow(conn, data: wire.view(), alloc)
         discard attempt await out.written(connection: number, lost: not written)
     })
 } Linker.write_network
@@ -456,8 +483,9 @@ test frames_split_and_join_across_reads for Framing.feed {
         return
     }
     let first_read = mut framing.feed(Untrusted.of(take parts.head), alloc)
+    let awaited = framing.awaited()
     let second_read = mut framing.feed(Untrusted.of(take parts.tail), alloc)
-    expect first_read.len() == 0 and second_read.len() == 3
+    expect first_read.len() == 0 and awaited == 5 and second_read.len() == 3
     expect second_read[0].view() == b"hello" and second_read[1].len() == 0 and second_read[2].view() == b"world!"
     expect framing.held.len() == 0
 } frames_split_and_join_across_reads

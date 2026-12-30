@@ -1,7 +1,10 @@
-//! TCP connections of RFC 9293 as state machines: their opens, the segments they take and send, their buffers of at most 4 MiB each way, their timers, SACK of RFC 2018, window scaling and timestamps of RFC 7323, CUBIC of RFC 9438 from an initial window of 10 segments of RFC 6928, and SYN cookies of RFC 4987.
+//! TCP connections of RFC 9293 as state machines: their opens, the segments they take and send, their buffers each way within the limit their holder gives them, their timers, SACK of RFC 2018, window scaling and timestamps of RFC 7323, CUBIC of RFC 9438 from an initial window of 10 segments of RFC 6928, and SYN cookies of RFC 4987.
 
 /// The most bytes a connection holds each way.
 pub const BUFFER_BYTES: u32 = 4_194_304
+
+/// What a piece of data held apart counts besides its bytes.
+pub const PIECE_BYTES: u32 = 256
 
 /// The window scale `net` offers: 2^7 times 64 KiB covers its buffer.
 const OWN_SCALE: u8 = 7
@@ -91,7 +94,7 @@ pub closed struct Timing derives Copy, Eq, Encode {
     pub sent_ms: u64
 } Timing
 
-/// A connection: its state and how it ended.
+/// A connection: its state and how it ended, and the most bytes it may hold each way now, which its holder sets.
 ///
 /// What it sends: its first unacknowledged byte `una`, the next it sends `next` and the highest it sent `sent_max`, the peer's window, the largest it stated and the segment that stated it, the bytes from `una` it holds, and whether its SYN and FIN went out and where its FIN lies.
 ///
@@ -103,6 +106,7 @@ pub closed struct Timing derives Copy, Eq, Encode {
 pub closed struct Connection derives Encode {
     pub state: State
     pub ending: Option[Ending]
+    pub limit: u32
     pub initial_send: u32
     pub una: u32
     pub next: u32
@@ -198,7 +202,7 @@ fn Connection.fresh(
     now: u64,
     alloc: mem::Alloc,
     ) -> Connection {
-    return Connection(state: state, ending: None, initial_send: initial, una: initial, next: initial, sent_max: initial, peer_window: 0, largest_window: 0, window_seq: 0, window_ack: 0, sending: Queue.empty(alloc), syn_out: false, fin_queued: false, fin_sent: false, fin_at: None, initial_receive: 0, received: 0, last_ack: 0, told_end: 0, readable: Inbox.empty(alloc), reading: true, ahead: mem::List.empty(alloc), latest_ahead: 0, fin_received: false, fin_ahead: None, ack_now: false, challenge_from: 0, mss: mss, send_scale: 0, receive_scale: 0, sack: false, stamps: false, recent_stamp: 0, stamped_ms: now, congestion: Cubic.fresh(mss), dup_acks: 0, recovery: None, hole_from: initial, settled: initial, sacked: mem::List.empty(alloc), timing: None, srtt_ms: 0, rttvar_ms: 0, rto_ms: INITIAL_RTO_MS, last_sent_ms: now, retransmit_at: None, retransmitting_since: None, ack_due: None, unacked_segments: 0, persist_at: None, probes: 0, linger_until: None, connect_by: None)
+    return Connection(state: state, ending: None, limit: BUFFER_BYTES, initial_send: initial, una: initial, next: initial, sent_max: initial, peer_window: 0, largest_window: 0, window_seq: 0, window_ack: 0, sending: Queue.empty(alloc), syn_out: false, fin_queued: false, fin_sent: false, fin_at: None, initial_receive: 0, received: 0, last_ack: 0, told_end: 0, readable: Inbox.empty(alloc), reading: true, ahead: mem::List.empty(alloc), latest_ahead: 0, fin_received: false, fin_ahead: None, ack_now: false, challenge_from: 0, mss: mss, send_scale: 0, receive_scale: 0, sack: false, stamps: false, recent_stamp: 0, stamped_ms: now, congestion: Cubic.fresh(mss), dup_acks: 0, recovery: None, hole_from: initial, settled: initial, sacked: mem::List.empty(alloc), timing: None, srtt_ms: 0, rttvar_ms: 0, rto_ms: INITIAL_RTO_MS, last_sent_ms: now, retransmit_at: None, retransmitting_since: None, ack_due: None, unacked_segments: 0, persist_at: None, probes: 0, linger_until: None, connect_by: None)
 } Connection.fresh
 
 /// An active open with initial sequence `initial` by a sender whose path allows segments of `mss` bytes, at the monotonic time `now`: `SYN-SENT`, its SYN offering the MSS, window scaling, SACK and timestamps, established by `deadline` at the latest.
@@ -312,8 +316,17 @@ pub fn Connection.room(self) -> u32 {
     if self.fin_queued or not self.sends() {
         return 0
     }
-    return BUFFER_BYTES - self.sending.length
+    return self.limit.saturating_sub(self.sending.length)
 } Connection.room
+
+/// The bytes the connection holds each way, a piece held ahead counting `PIECE_BYTES` more.
+pub fn Connection.held(self) -> u64 {
+    var held = u64.widen(self.sending.length) + u64.widen(self.readable.length)
+    for piece in self.ahead {
+        held += u64.widen(piece.data.byte_len()) + u64.widen(PIECE_BYTES)
+    }
+    return held
+} Connection.held
 
 /// Closes the connection for its holder: a FIN follows the data held, what waits to be read is dropped, and data the peer still sends resets it.
 pub fn Connection.close(mut self, alloc: mem::Alloc) {
@@ -348,7 +361,7 @@ pub fn Connection.ended(self) -> bool = self.state == State.Closed
 
 /// The bytes the connection may still receive past the next byte expected: its buffer's room, which the pieces held ahead lie in.
 fn Connection.receive_room(self) -> u32 {
-    return BUFFER_BYTES.saturating_sub(self.readable.length)
+    return self.limit.saturating_sub(self.readable.length)
 } Connection.receive_room
 
 /// The bytes of the window last told that the peer has not filled.
@@ -359,12 +372,12 @@ fn Connection.told_window(self) -> u32 {
     return self.told_end.wrapping_sub(self.received)
 } Connection.told_window
 
-/// The window field of the connection's next segment, scaled as the handshake agreed: its room once the window's end moves by a segment, else the window last told, as RFC 9293 §3.8.6.2.2 avoids silly windows.
+/// The window field of the connection's next segment, scaled as the handshake agreed: its room once the window's end moves by a segment, or back as its limit fell, else the window last told, as RFC 9293 §3.8.6.2.2 avoids silly windows.
 fn Connection.window_field(self) -> u16 {
     let unit = 1u32 << u32.widen(self.receive_scale)
     let room = self.receive_room()
     let told = self.told_window()
-    if room >= told + self.mss {
+    if room >= told + self.mss or room < told {
         return u16.saturate(room / unit)
     }
     let kept = (told + unit - 1) / unit

@@ -110,7 +110,7 @@ HOST_PATTERN = DNS_NAME | "*." DNS_NAME | ( IPV4 | IPV6 ) "/" NUMBER ;
 
 `DNS_NAME`, `IPV4` and `IPV6` are those of [origin labels](02-identifiers.md#origin-labels), and `NUMBER` that of [identifiers](02-identifiers.md#identifiers). `*.example.org` matches every name ending in `.example.org`, and `192.0.2.7/32` the one address.
 
-When a flow opens, the gate checks the call against the capability: a host given as a name matches only name patterns and is then resolved ([DNS](#dns)); a host given as an address matches only address patterns; the port must lie in the range. A failed check fails the call with `net.denied` and emits `net.egress-denied`.
+When a flow opens, the gate checks the call against the capability: a host given as a name matches only name patterns and is then resolved ([DNS](#dns)); a host given as an address matches only address patterns; the port must lie in the range. A failed check emits `net.egress-denied` and, once the [journal](17-observability.md) holds it, fails the call with `net.denied`.
 
 | Operation | Arguments | Result | Failures | Reversibility |
 | --- | --- | --- | --- | --- |
@@ -126,7 +126,8 @@ When a flow opens, the gate checks the call against the capability: a host given
 
 - A TCP connect not established within 15 s of its first SYN, or by the caller's deadline, fails with `net.timeout`. Keepalives are off.
 - An operation whose caller is cancelled before its reply ([calls](07-communication.md#calls)) did not happen: the bytes, datagram or connection it waited for go to the next one, a write sent nothing, and a connection being opened is abandoned.
-- An account holds at most 1,024 open flows; another open fails with `net.flow-limit`. A flow's buffers grow to at most 4 MiB each way.
+- An account holds at most 1,024 open flows, one that ended counting until the journal holds its `net.flow-closed`; another open fails with `net.flow-limit`. At most 1,024 connections linger in `TIME-WAIT`.
+- The buffers of the flows and of the ports' datagrams share 32 MiB. Each grows, each way, to at most 4 MiB and at most half of what they all leave, and always to 4 KiB. A datagram counts 256 bytes more than its data, and a vsock stream the credit it gave its peer, at most 256 KiB. A write waits for room, and takes at least one byte of its data.
 - Each flow carries the account and session of the message that opened it ([accounting](08-scheduling.md#accounting)), and its bytes are charged to that account. Bytes sent count against the grant's daily budget ([caveats](09-authority.md#caveats)), whose exhaustion fails the operation with `auth.budget-spent`, and against the `egress_bytes` budget of the session, whose exhaustion fails it with `budget.exhausted` ([budgets](18-link.md#budgets)).
 - While open, a flow is a `LiveFlow` record at `/live/net/flows/<id>`: `id: u64`; `account: text::String`, the moniker or session id naming its account; `session: Option[SessionId]`; `principal: Principal`; `transport: FlowTransport`, one of `Tcp`, `Udp` and `Vsock`; `local: text::String` and `peer: text::String`, each `<address>:<port>`, an IPv6 address in brackets (RFC 3986 §3.2.2) and a vsock address as `<cid>:<port>`; `name: Option[text::String]`, the name it was opened with; `origin: OriginLabel` ([origin labels](#origin-labels)); `sent_bytes: u64`; `received_bytes: u64`; `opened: WallTime`; `as_of: u64`. Its end emits `net.flow-closed` with the record's fields and `duration_ns: u64`.
 - Revoking the capability a flow was opened through resets the flow at once, and its pending operations fail with `net.revoked` ([revocation](09-authority.md#revocation)). `freeze egress`, which revokes every `Egress` capability, resets every outbound flow ([emergency controls](19-oversight.md#emergency-controls)).
@@ -151,7 +152,7 @@ A `SocketAddr` is `{ address: text::String, port: u16 }`, the address in its RFC
 - At most 128 connections wait for `accept` per port; beyond that, SYN cookies answer.
 - A TCP segment to a closed port gets a reset; a datagram to a closed UDP port gets an ICMP port unreachable. ICMP errors and echo replies are limited to 100 per second per interface.
 - An inbound flow is charged to the account of the instance that accepted it, and its replies need no `Egress`. Each accepted connection opens a [cause](17-observability.md#causes).
-- `Listen.reply` answers a peer whose datagram `Listen.receive` gave, one of the last 1,024 such peers, from the address the peer wrote to. A reply to another peer fails with `net.denied` and emits `net.egress-denied`.
+- `Listen.reply` answers a peer whose datagram `Listen.receive` gave, one of the last 1,024 such peers, from the address the peer wrote to. A reply to another peer fails as a check of the egress gate does.
 
 ## Origin labels
 
@@ -180,7 +181,7 @@ The [link](18-link.md#transports) holds a `Listen` grant for port 7710, written 
 - **Messages:** message 1 (`e, es, s, ss`) has an empty payload. Message 2 (`e, ee, se`) carries as payload the 64-byte `handshake` [signature](09-authority.md#signatures) by the identity key; its object, of kind `handshake` ([hashes](02-identifiers.md#hashes)), is the 32-byte handshake hash before that payload. The client closes the connection when the signature does not verify. Transport messages then carry the link's byte stream both ways ([framing](18-link.md#framing)).
 - **Keys:** `link` passes message 1 to `keys` through its `KeyUse` capability of purpose `handshake`, and `keys` returns message 2, the initiator's static public key, the handshake hash and the two transport keys; no private key leaves `keys`.
 - **Binding:** the connection's binding derives from the final handshake hash ([connections and sessions](18-link.md#connections-and-sessions)); the principal whose key the initiator used is authenticated by the handshake alone.
-- **Limits:** message 1 must arrive within 10 s of the connection opening. The machine runs at most 100 handshakes per second, 10 per peer address; a connection beyond them closes before its message 1 is processed. A transport message that fails to decrypt closes the connection. Each failure emits `net.handshake-failed`.
+- **Limits:** message 1 must arrive within 10 s of the connection opening. The machine runs at most 100 handshakes per second, 10 per peer address; a connection beyond them closes before its message 1 is processed. The link holds at most 64 connections, the serial one included: past them, a new one takes the place of the TCP connection longest without its message 1 answered, which closes, or closes itself when there is none. A transport message that fails to decrypt closes the connection. Each failure emits `net.handshake-failed`.
 
 ## Events
 

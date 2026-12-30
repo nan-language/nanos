@@ -23,7 +23,7 @@ The port transport serves resident agents, instances granted a `Port[LinkSession
 
 ## Framing
 
-- A connection carries UTF-8 lines ending in LF, holding no other control character. A request holds at most 1 MiB (`request.too-large`).
+- A connection carries UTF-8 lines ending in LF, holding no other control character. A request holds at most 1 MiB (`request.too-large`). While more than 256 KiB of blocks wait for a connection, its watches push nothing and, over vsock and TCP, the link reads none of its lines.
 - Bytes before a connection's ready record, such as firmware output on serial, are no link output.
 - When a connection opens, and on serial when the link starts listening, the link writes the **ready record**:
 
