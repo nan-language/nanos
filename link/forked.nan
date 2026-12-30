@@ -43,6 +43,9 @@ fn message_run(
     alloc: mem::Alloc,
     ) -> Result[Ran, Failure] fails task::Cancelled uses wait {
     let Some(call) = command.fork_call(alloc) else {
+        if command.lending.is_some() {
+            mut forking.runs.declared.push(command.step)
+        }
         return Ok(Ran(before: head, writes: mem::List.empty(alloc), origins: mem::List.empty(alloc), after: head))
     }
     let moniker = ident::Moniker(text: command.moniker.text)
@@ -117,10 +120,14 @@ fn ran_on(view: store::service::View, branch: Str, before: ident::CommitId, allo
     }
     var writes = mem::List[store::Write].empty(alloc)
     var origins = mem::List[ident::OriginLabel].empty(alloc)
+    var deleted = text::String.empty(alloc)
     for edit in edits {
         let path = edit.path.text.as_str()
         if edit.change == store::Change.Removed {
-            mut writes.push(store::Write.Delete(path: ident::Path(text: text::String.of(path, alloc))))
+            if deleted.byte_len() == 0 or not path_below(path, prefix: deleted.as_str()) {
+                mut writes.push(store::Write.Delete(path: ident::Path(text: text::String.of(path, alloc))))
+                deleted = text::String.of(path, alloc)
+            }
             continue
         }
         let node = match try await node_as_of(view, path, at: Some(after), alloc) {
@@ -128,54 +135,99 @@ fn ran_on(view: store::service::View, branch: Str, before: ident::CommitId, allo
             Ok(None) => continue
             Err(failure) => return Err(take failure)
         }
-        add_labels(mut origins, labels: node.origins)
-        match try await node_write(view, take node, before, alloc) {
-            Ok(Some(write)) => mut writes.push(take write)
-            Ok(None) => {
-            }
+        var earlier = match try await node_as_of(view, path, at: Some(before), alloc) {
+            Ok(found) => found
             Err(failure) => return Err(take failure)
+        }
+        if replaces(earlier, kind: node.kind) {
+            mut writes.push(store::Write.Delete(path: ident::Path(text: text::String.of(path, alloc))))
+            deleted = text::String.of(path, alloc)
+            earlier = None
+        }
+        add_labels(mut origins, labels: node.origins)
+        match try await node_writes(view, take node, earlier, mut writes, alloc) {
+            Some(failure) => return Err(take failure)
+            None => {
+            }
         }
     }
     return Ok(Ran(before: before, writes: take writes, origins: take origins, after: after))
 } ran_on
 
-/// The write making a node hold what `node` holds, through `view`: a put of a record or blob, an append of the entries a stream gained since the commit `before`, and none for a dir, which the writes below it make.
-fn node_write(view: store::service::View, take node: store::Node, before: ident::CommitId, alloc: mem::Alloc) -> Result[Option[store::Write], Failure] fails task::Cancelled uses wait {
+/// Whether a node of kind `kind` takes the place of `earlier`, one of another kind.
+fn replaces(earlier: Option[store::Node], kind: store::NodeKind) -> bool {
+    return match earlier {
+        Some(node) => node.kind != kind
+        None => false
+    }
+} replaces
+
+/// Adds to `writes` those making a node hold what `node` holds, through `view`, where `earlier` was: a put of a record or blob, the declaration of a dir or stream made or declared anew, and an append of the entries a stream gained; gives the failure to read them.
+fn node_writes(
+    view: store::service::View,
+    take node: store::Node,
+    earlier: Option[store::Node],
+    mut writes: mem::List[store::Write],
+    alloc: mem::Alloc,
+    ) -> Option[Failure] fails task::Cancelled uses wait {
     let path = ident::Path(text: text::String.of(node.path.text.as_str(), alloc))
     match node.kind {
-        store::NodeKind.Blob => return match node.hash {
-            Some(hash) => Ok(Some(store::Write.Put(path: take path, value: store::Value.Blob(hash))))
-            None => Ok(None)
+        store::NodeKind.Blob => {
+            match node.hash {
+                Some(hash) => mut writes.push(store::Write.Put(path: take path, value: store::Value.Blob(hash)))
+                None => {
+                }
+            }
         }
         store::NodeKind.Record => {
             let Some(declared) = node.declared else {
-                return Ok(None)
+                return None
             }
             let Some(raw) = node.value else {
-                return Ok(None)
+                return None
             }
-            return Ok(Some(store::Write.Put(path: take path, value: store::Value.Record(type: store::TypeRef(name: text::String.of(declared.name.as_str(), alloc), schema: declared.schema), bytes: copied_untrusted(raw.view(), alloc), secret: node.secret))))
+            mut writes.push(store::Write.Put(path: take path, value: store::Value.Record(type: store::TypeRef(name: text::String.of(declared.name.as_str(), alloc), schema: declared.schema), bytes: copied_untrusted(raw.view(), alloc), secret: node.secret)))
         }
+        store::NodeKind.Dir => mut add_declaration(mut writes, node, earlier, alloc)
         store::NodeKind.Stream => {
-            let from = match try await node_as_of(view, path: node.path.text.as_str(), at: Some(before), alloc) {
-                Ok(Some(earlier)) => earlier.next
-                Ok(None) => 0
-                Err(failure) => return Err(take failure)
+            mut add_declaration(mut writes, node, earlier, alloc)
+            let from = match earlier {
+                Some(held) => held.next
+                None => 0
             }
-            let read = match first attempt await view.read_stream(ident::Path(text: text::String.of(node.path.text.as_str(), alloc)), from, limit: u32.saturate(node.next.saturating_sub(from)), alloc) {
+            let read = match first attempt await view.read_stream(ident::Path(text: text::String.of(path.text.as_str(), alloc)), from, limit: u32.saturate(node.next.saturating_sub(from)), alloc) {
                 Ok(found) => found
                 Err(store::service::ViewError.Cancelled(cancelled)) => fail cancelled
-                Err(failed) => return Err(Failure.of(failed.code().as_str(), subject: node.path.text.as_str(), alloc))
+                Err(failed) => return Some(Failure.of(failed.code().as_str(), subject: path.text.as_str(), alloc))
+            }
+            if read.entries.len() == 0 {
+                return None
             }
             var entries = mem::List[mem::Bytes].empty(alloc)
             for entry in read.entries {
                 mut entries.push(copied_bytes(entry.value, alloc))
             }
-            return Ok(Some(store::Write.Append(path: take path, entries: take entries)))
+            mut writes.push(store::Write.Append(path: take path, entries: take entries))
         }
-        store::NodeKind.Dir => return Ok(None)
     }
-} node_write
+    return None
+} node_writes
+
+/// Adds to `writes` the declaration of `node`, unless `earlier` had it.
+fn add_declaration(mut writes: mem::List[store::Write], node: store::Node, earlier: Option[store::Node], alloc: mem::Alloc) {
+    let unchanged = match earlier {
+        Some(held) => held.declaration == node.declaration
+        None => false
+    }
+    if unchanged {
+        return
+    }
+    match duplicate(node.declaration, alloc) {
+        Some(Some(declaration)) => mut writes.push(store::Write.Make(path: ident::Path(text: text::String.of(node.path.text.as_str(), alloc)), declaration: take declaration))
+        else => {
+        }
+    }
+} add_declaration
 
 /// A copy of the bytes `raw` holds, which the store checks again as it writes them.
 validator fn copied_untrusted(raw: Untrusted[Slice[u8]], alloc: mem::Alloc) -> mem::Bytes {

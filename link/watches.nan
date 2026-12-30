@@ -6,7 +6,10 @@ const MOST_WATCHES: u64 = 64
 /// The credit of the port the store tells the link's subscriptions through.
 pub const WATCH_CREDIT: u16 = 64
 
-/// A watch: its request id and number, the slot its keyed tasks' keys name, its session, its selector, the store subscription telling it, the cursor of the last match it read, whether a delivery is under way, due, or due once the blocks waiting for its session are written, whether it is a wake rule, the blocks of matches it holds until a wake rule wakes its session, with how many matches they hold, and the commits it missed while stalled.
+/// The most commits kept of those told before the link knows their watch's subscription.
+const MOST_EARLY: usize = 256
+
+/// A watch: its request id and number, the slot its keyed tasks' keys name, its session, its selector, the store subscription telling it, the cursor of the last match it read, the commits a watch of commits is still to tell of and how many more after them it lost, whether a delivery is under way, due, or due once the blocks waiting for its session's connection are fewer, whether it is a wake rule, the blocks it holds while its session sleeps, and how many matches they hold.
 pub closed struct Watch derives Encode {
     pub id: text::Fixed[32]
     pub number: u64
@@ -15,14 +18,36 @@ pub closed struct Watch derives Encode {
     pub selector: text::String
     pub subscription: Option[u64]
     pub cursor: u64
+    pub untold: mem::List[Untold]
+    pub lost: u64
     pub delivering: bool
     pub due: bool
     pub stalled: bool
     pub wake: bool
     pub held: mem::List[Block]
     pub matches: u64
-    pub missed: u64
 } Watch
+
+/// A commit a watch is still to tell of, and how many just before it were lost.
+pub closed struct Untold derives Copy, Eq, Encode {
+    pub commit: u64
+    pub lost: u64
+} Untold
+
+/// Adds the commit `commit` to those the watch is to tell of, the oldest given up while they are more than `backlog`.
+fn Watch.owe(mut self, commit: u64, backlog: u32) {
+    mut self.untold.push(Untold(commit: commit, lost: self.lost))
+    self.lost = 0
+    while u64.widen(self.untold.len()) > u64.widen(backlog) {
+        let given_up = mut self.untold.remove(0)
+        let gone = given_up.lost.saturating_add(1)
+        if self.untold.len() == 0 {
+            self.lost = gone
+        } else {
+            self.untold[0].lost = self.untold[0].lost.saturating_add(gone)
+        }
+    }
+} Watch.owe
 
 /// What a watch's matches are: events of `/journal/events` or of an instance's subtree, records of another stream, or the commits writing under a path.
 pub closed enum Watched derives Copy, Eq, Encode {
@@ -58,56 +83,108 @@ pub fn subscribed_path(selector: Selector, watched: Watched, alloc: mem::Alloc) 
     }
 } subscribed_path
 
-/// Sets a watch up: the cursor it starts after, `--since` or the current end, and the store subscription telling it of new matches; gives the cursor and the subscription. The root holds no node to read.
+/// Sets a watch up: the cursor it starts after, `since` or the current end, the store subscription telling it of new matches, and, of a watch of commits after `since`, those already made, at most `backlog`. The root holds no node to read.
 pub fn set_up(
     tree: store::service::View,
     own: os::PortHandle,
     take path: text::String,
     since: Option[u64],
     watched: Watched,
+    backlog: u32,
     alloc: mem::Alloc,
     ) -> WatchStart fails task::Cancelled uses wait {
-    var cursor: u64 = 0
+    var next: u64 = 1
     if path.as_str() != "/" {
         match first attempt await tree.get(ident::Path(text: text::String.of(path.as_str(), alloc)), at: None, alloc) {
             Ok(found) => {
-                cursor = found.next.saturating_sub(1)
+                next = found.next
             }
             Err(store::service::ViewError.Cancelled(cancelled)) => fail cancelled
-            Err(failed) => return WatchStart(cursor: 0, subscription: None, since: false, failure: Some(text::Fixed[32].of(failed.code().as_str())))
+            Err(failed) => return WatchStart(cursor: 0, subscription: None, untold: mem::List.empty(alloc), failure: Some(text::Fixed[32].of(failed.code().as_str())))
         }
     }
     let head = match try await Records[store::service::LiveStore].at(tree, path: "/live/store", alloc) {
         Some(live) => live.head
         None => 0
     }
-    if watched == Watched.Commits {
-        cursor = head
-    }
-    match since {
-        Some(after) => {
-            cursor = after
-        }
-        None => {
+    let cursor = match since {
+        Some(after) => after
+        None => match watched {
+            Watched.Commits => head
+            else => next.saturating_sub(1)
         }
     }
-    let subscription = match first attempt await tree.subscribe(ident::Path(text: take path), since: ident::CommitId(number: head), port: own, alloc) {
+    let subscription = match first attempt await tree.subscribe(ident::Path(text: text::String.of(path.as_str(), alloc)), since: ident::CommitId(number: head), port: own, alloc) {
         Ok(number) => Some(number)
         Err(store::service::ViewError.Cancelled(cancelled)) => fail cancelled
         Err(_) => None
     }
-    return WatchStart(cursor: cursor, subscription: subscription, since: since.is_some(), failure: None)
+    var untold = mem::List[Untold].empty(alloc)
+    if watched == Watched.Commits and cursor < head {
+        untold = try await commits_between(tree, path: path.as_str(), after: cursor, last: head, most: usize.widen(backlog), alloc)
+    }
+    return WatchStart(cursor: cursor, subscription: subscription, untold: take untold, failure: None)
 } set_up
 
-/// How a watch started: the cursor it starts after, its subscription, whether `--since` gave the cursor, or the code of the failure that stopped it.
+/// The commits of the history writing at or below `path` after the commit `after`, up to `last`, oldest first: the `most` latest, with how many were before them.
+fn commits_between(
+    tree: store::service::View,
+    path: Str,
+    after: u64,
+    last: u64,
+    most: usize,
+    alloc: mem::Alloc,
+    ) -> mem::List[Untold] fails task::Cancelled uses wait {
+    var latest = mem::List[u64].empty(alloc)
+    var gone: u64 = 0
+    var before = last.saturating_add(1)
+    var going = true
+    while going {
+        let page = match first attempt await tree.history(ident::Path(text: text::String.of(path, alloc)), before: Some(ident::CommitId(number: before)), limit: HISTORY_COMMITS, alloc) {
+            Ok(found) => found
+            Err(store::service::ViewError.Cancelled(cancelled)) => fail cancelled
+            Err(_) => mem::List.empty(alloc)
+        }
+        going = page.len() >= usize.widen(HISTORY_COMMITS)
+        for meta in page {
+            if meta.number.number <= after {
+                going = false
+                break
+            }
+            before = meta.number.number
+            if latest.len() < most {
+                mut latest.push(before)
+            } else {
+                gone += 1
+            }
+        }
+    }
+    var untold = mem::List[Untold].empty(alloc)
+    while latest.len() > 0 {
+        let Some(commit) = mut latest.pop() else {
+            break
+        }
+        mut untold.push(Untold(commit: commit, lost: gone))
+        gone = 0
+    }
+    return untold
+} commits_between
+
+/// How a watch started: the cursor it starts after, its subscription, the commits after it already made, or the code of the failure that stopped it.
 pub closed struct WatchStart derives Encode {
     pub cursor: u64
     pub subscription: Option[u64]
-    pub since: bool
+    pub untold: mem::List[Untold]
     pub failure: Option[text::Fixed[32]]
 } WatchStart
 
-/// The block of the matches of `selector` after `cursor` in the stream at `path`, at most `backlog` with a `lost` record for the older ones dropped, repeats of one kind from one source coalesced into one record with their count, the cursor of the last record read, and whether the read stopped at the backlog.
+/// A commit the store told of under a subscription no watch held yet.
+pub closed struct Early derives Copy, Encode {
+    pub subscription: u64
+    pub commit: u64
+} Early
+
+/// The block of the matches of `selector` after `cursor` in the stream at `path`, at most `backlog` with a `lost` record for the older ones dropped, those `reader` does not trust in envelopes, repeats of one kind from one source coalesced into one record with their count, the cursor of the last record it read, and whether more follow.
 pub fn deliver(
     tree: store::service::View,
     id: Str,
@@ -116,10 +193,13 @@ pub fn deliver(
     cursor: u64,
     backlog: u32,
     events: bool,
+    reader: ident::Principal,
     alloc: mem::Alloc,
     ) -> Delivered fails task::Cancelled uses wait {
     var block = Block.of(Verdict.Ok, id, verb: "watch", operand: "", alloc)
-    let stream = text::String.of(path.as_str(), alloc)
+    let Ok(Some(stream)) = try await node_at(tree, path: path.as_str(), alloc) else {
+        return Delivered(block: take block, cursor: cursor, full: false)
+    }
     let read = match first attempt await tree.read_stream(ident::Path(text: take path), from: cursor + 1, limit: backlog, alloc) {
         Ok(found) => found
         Err(store::service::ViewError.Cancelled(cancelled)) => fail cancelled
@@ -128,17 +208,14 @@ pub fn deliver(
     let full = read.entries.len() >= usize.widen(backlog)
     var last = cursor
     if read.lost > 0 {
-        var lost = Record.of("lost", alloc)
-        mut lost.field("count", value: Dyn[Render].view(read.lost))
-        mut lost.field("since", value: Dyn[Render].view(ident::Cursor(seq: cursor)))
-        mut block.records.push(take lost)
+        mut block.records.push(lost_record(read.lost, since: Dyn[Render].view(ident::Cursor(seq: cursor)), alloc))
     }
     var repeats = mem::List[Repeat].empty(alloc)
-    var sources = Sources(labels: mem::Map.empty(alloc))
+    var sources = Sources.of(reader, alloc)
     for entry in take read.entries {
         last = entry.seq
-        var row = try await mut sources.row(tree, path: stream.as_str(), take entry, declared: None, alloc)
-        row.record.shows = Some(ShownNode(path: ident::Path(text: text::String.of(stream.as_str(), alloc)), secret: false))
+        var row = try await mut sources.row(tree, path: stream.path.text.as_str(), take entry, declared: stream.declared, origins: stream.origins, alloc)
+        row.record.shows = Some(ShownNode.of(stream, alloc))
         if not matches(row, selector) {
             continue
         }
@@ -150,7 +227,7 @@ pub fn deliver(
             }
             None => {
                 mut repeats.push(Repeat(source: take source, kind: take kind, record: block.records.len(), count: 1))
-                mut block.records.push(take row.record)
+                mut block.records.push(row_record(take row, select: mem::List.empty(alloc), alloc))
             }
         }
     }
@@ -270,13 +347,111 @@ fn severity_rank(severity: Str) -> u32 {
     }
 } severity_rank
 
-/// The `commit` record of a commit a watch of commits selects: its number and the paths it wrote, with the count of those left out.
-pub fn commit_change(commit: ident::CommitId, paths: mem::List[ident::Path], more: u64, alloc: mem::Alloc) -> Record {
+/// The block telling a watch of `selector` of the commits `untold`, then of `lost` more, the paths they wrote being those at or below `path`, and the number of the last.
+pub fn tell_commits(
+    tree: store::service::View,
+    id: Str,
+    selector: Selector,
+    path: Str,
+    untold: mem::List[Untold],
+    lost: u64,
+    cursor: u64,
+    reader: ident::Principal,
+    alloc: mem::Alloc,
+    ) -> Delivered fails task::Cancelled uses wait {
+    var block = Block.of(Verdict.Ok, id, verb: "watch", operand: "", alloc)
+    var last = cursor
+    for each in untold {
+        if each.lost > 0 {
+            mut block.records.push(lost_record(each.lost, since: Dyn[Render].view(ident::CommitId(number: last)), alloc))
+        }
+        last = each.commit
+        match try await told_commit(tree, commit: ident::CommitId(number: last), selector, path, reader, alloc) {
+            Some(record) => mut block.records.push(take record)
+            None => {
+            }
+        }
+    }
+    if lost > 0 {
+        mut block.records.push(lost_record(lost, since: Dyn[Render].view(ident::CommitId(number: last)), alloc))
+    }
+    return Delivered(block: take block, cursor: last, full: false)
+} tell_commits
+
+/// The `lost` record of `count` matches after `since`.
+fn lost_record(count: u64, since: Dyn[Render], alloc: mem::Alloc) -> Record {
+    var record = Record.of("lost", alloc)
+    mut record.field("count", value: Dyn[Render].view(count))
+    mut record.field("since", value: since)
+    return record
+} lost_record
+
+/// The `commit` record of `commit` to a watch of `selector`: the paths it wrote at or below `path`, `path` alone when the commit before it is no longer kept; `None` for a commit that is not of the history or does not meet the selector's condition.
+fn told_commit(
+    tree: store::service::View,
+    commit: ident::CommitId,
+    selector: Selector,
+    path: Str,
+    reader: ident::Principal,
+    alloc: mem::Alloc,
+    ) -> Option[Record] fails task::Cancelled uses wait {
+    let Some(meta) = try await commit_meta(tree, commit, alloc) else {
+        return None
+    }
+    if not meta.recorded or not meets(meta, condition: selector.condition, alloc) {
+        return None
+    }
+    var paths = mem::List[ident::Path].empty(alloc)
+    if meta.parents.len() > 0 {
+        for edit in try await edits_of(tree, from: meta.parents[0], to: commit, path, alloc) {
+            mut paths.push(ident::Path(text: text::String.of(edit.path.text.as_str(), alloc)))
+        }
+    }
+    if paths.len() == 0 {
+        mut paths.push(ident::Path(text: text::String.of(path, alloc)))
+    }
+    return Some(commit_change(commit, take paths, labels: marking(meta.origins, reader, alloc), alloc))
+} told_commit
+
+/// Whether the metadata `meta` of a commit meets `condition`.
+fn meets(meta: store::CommitMeta, condition: Option[Condition], alloc: mem::Alloc) -> bool {
+    var value = text::String.empty(alloc)
+    mut value.write(Dyn[Render].view(meta), budget: VALUE_BYTES)
+    var commit = text::String.empty(alloc)
+    mut commit.write(Dyn[Render].view(meta.number), budget: 24)
+    var name = text::String.empty(alloc)
+    mut name.write(Dyn[Render].view(meta.number.number), budget: 24)
+    var path = text::String.of("/history/commits/", alloc)
+    mut path.append(name.as_str())
+    let row = Row(record: Record.of("commit", alloc), value: take value, payload: None, labels: mem::List.empty(alloc), name: take name, path: take path, commit: take commit, seq: text::String.empty(alloc))
+    return kept(row, condition)
+} meets
+
+/// The most paths a `commit` record of a watch names.
+const NAMED_PATHS: usize = 64
+
+/// The `commit` record of `commit`: its number and the paths it wrote, at most 64 with the count of the others, in an envelope when `labels` marks them.
+fn commit_change(commit: ident::CommitId, take paths: mem::List[ident::Path], labels: mem::List[ident::OriginLabel], alloc: mem::Alloc) -> Record {
+    var named = paths
+    let more = named.len().saturating_sub(NAMED_PATHS)
+    mut named.truncate(NAMED_PATHS)
     var record = Record.of("commit", alloc)
     mut record.subject(Dyn[Render].view(commit))
-    mut record.field("paths", value: Dyn[Render].view(paths))
+    if labels.len() == 0 {
+        mut record.field("paths", value: Dyn[Render].view(named))
+    }
     if more > 0 {
         mut record.field("more", value: Dyn[Render].view(more))
+    }
+    if labels.len() > 0 {
+        var lines = text::String.empty(alloc)
+        for at in 0..<named.len() {
+            if at > 0 {
+                mut lines.push('\n')
+            }
+            mut lines.write(Dyn[Render].view(named[at]), budget: VALUE_BYTES)
+        }
+        mut record.envelope("paths", labels, content: lines.as_str(), alloc)
     }
     return record
 } commit_change
@@ -304,25 +479,24 @@ pub fn Linker.changed(
         return
     }
     let Some(at) = self.watches.position(fn(each: Watch) => each.subscription == Some(subscription)) else {
-        return
-    }
-    let Some(selector) = Selector.parse(self.watches[at].selector.as_str(), alloc) else {
-        return
-    }
-    if watched_of(selector, alloc) == Some(Watched.Commits) {
-        if self.behind(self.watches[at].session) {
-            self.watches[at].stalled = true
-            self.watches[at].missed += 1
-            return
+        if self.early.len() < MOST_EARLY and self.watches.position(fn(each: Watch) => each.subscription.is_none()).is_some() {
+            mut self.early.push(Early(subscription: subscription, commit: commit.number))
         }
-        var block = Block.of(Verdict.Ok, id: self.watches[at].id.as_str(), verb: "watch", operand: "", alloc)
-        mut block.records.push(commit_change(commit, paths, more, alloc))
-        self.watches[at].cursor = commit.number
-        mut self.push_watch(at, take block, full: false, mut env, mut cx)
         return
+    }
+    if self.watches_commits(at, alloc) {
+        mut self.watches[at].owe(commit.number, backlog: self.config.backlog)
     }
     mut self.fall_due(at, mut env, mut cx)
 } Linker.changed
+
+/// Whether the watch at `at` selects commits.
+fn Linker.watches_commits(self, at: usize, alloc: mem::Alloc) -> bool {
+    return match Selector.parse(self.watches[at].selector.as_str(), alloc) {
+        Some(selector) => watched_of(selector, alloc) == Some(Watched.Commits)
+        None => false
+    }
+} Linker.watches_commits
 
 pub fn Linker.appended(
     mut self,
@@ -338,7 +512,7 @@ pub fn Linker.appended(
     mut self.fall_due(at, mut env, mut cx)
 } Linker.appended
 
-/// Pushes a `lost` record to the watch the subscription tells, or reads again the grants for those of the link's authority, the approvals awaited or the policy's `sensitive`.
+/// Has the watch the subscription tells deliver what it was not told of, a watch of commits their count, or reads again the grants for those of the link's authority, the approvals awaited or the policy's `sensitive`.
 pub fn Linker.lost(
     mut self,
     take subscription: u64,
@@ -361,25 +535,11 @@ pub fn Linker.lost(
     let Some(at) = self.watches.position(fn(each: Watch) => each.subscription == Some(subscription)) else {
         return
     }
-    mut self.push_lost(at, commits, mut env, mut cx)
+    if self.watches_commits(at, alloc: env.alloc) {
+        self.watches[at].lost = self.watches[at].lost.saturating_add(commits)
+    }
+    mut self.fall_due(at, mut env, mut cx)
 } Linker.lost
-
-/// Pushes a `lost` record of `commits` commits after its cursor to the watch at `at`.
-fn Linker.push_lost(
-    mut self,
-    at: usize,
-    commits: u64,
-    mut env: Env,
-    mut cx: sys::Cx[LinkSession],
-    ) {
-    let alloc = env.alloc
-    var block = Block.of(Verdict.Ok, id: self.watches[at].id.as_str(), verb: "watch", operand: "", alloc)
-    var record = Record.of("lost", alloc)
-    mut record.field("count", value: Dyn[Render].view(commits))
-    mut record.field("since", value: Dyn[Render].view(ident::CommitId(number: self.watches[at].cursor)))
-    mut block.records.push(take record)
-    mut self.push_watch(at, take block, full: false, mut env, mut cx)
-} Linker.push_lost
 
 /// Follows a change to `/sys/grants` or `/sys/principals`: what the sessions' principals hold, the reservations of `Session` grants, and the children and grants left to expire.
 fn Linker.reauthorize(mut self, mut env: Env, mut cx: sys::Cx[LinkSession]) {
@@ -443,26 +603,34 @@ fn Linker.push_due(mut self, take number: u64, mut env: Env, mut cx: sys::Cx[Lin
     let path = subscribed_path(selector, watched, alloc)
     let events = watched == Watched.Events
     let slot = self.watches[at].slot
-    mut cx.spawn(key: DELIVERING + slot, run: fn[take selector, take path](out: sys::Outbox[LinkSession]) fails task::Cancelled uses wait limits stack 65_536 {
-        let Delivered(block: block, cursor: reached, full: full) = try await deliver(tree, id: id.as_str(), selector, take path, cursor, backlog, events, alloc)
+    let reader = self.principal_of_session(self.watches[at].session)
+    if watched == Watched.Commits {
+        var untold = mem::List[Untold].empty(alloc)
+        for each in self.watches[at].untold {
+            mut untold.push(each)
+        }
+        let lost = self.watches[at].lost
+        self.watches[at].untold = mem::List.empty(alloc)
+        self.watches[at].lost = 0
+        mut cx.spawn(key: DELIVERING + slot, run: fn[take selector, take path, take untold, take reader](out: sys::Outbox[LinkSession]) fails task::Cancelled uses wait limits stack 65_536 {
+            let Delivered(block: block, cursor: reached, full: full) = try await tell_commits(tree, id: id.as_str(), selector, path: path.as_str(), untold, lost, cursor, reader, alloc)
+            discard attempt await out.delivered(number, take block, cursor: reached, full)
+        })
+        return
+    }
+    mut cx.spawn(key: DELIVERING + slot, run: fn[take selector, take path, take reader](out: sys::Outbox[LinkSession]) fails task::Cancelled uses wait limits stack 65_536 {
+        let Delivered(block: block, cursor: reached, full: full) = try await deliver(tree, id: id.as_str(), selector, take path, cursor, backlog, events, reader, alloc)
         discard attempt await out.delivered(number, take block, cursor: reached, full)
     })
 } Linker.push_due
 
-/// Has each stalled watch whose session is no longer behind deliver, or tell of the commits it missed.
-fn Linker.wake_stalled(mut self, mut env: Env, mut cx: sys::Cx[LinkSession]) {
+/// Has each stalled watch whose session is no longer behind deliver.
+fn Linker.wake_stalled(mut self, mut cx: sys::Cx[LinkSession]) {
     for at in 0..<self.watches.len() {
-        if not self.watches[at].stalled or self.behind(self.watches[at].session) {
-            continue
-        }
-        self.watches[at].stalled = false
-        let missed = self.watches[at].missed
-        if missed == 0 {
+        if self.watches[at].stalled and not self.behind(self.watches[at].session) {
+            self.watches[at].stalled = false
             mut cx.send(LinkSession.push_due(number: self.watches[at].number))
-            continue
         }
-        self.watches[at].missed = 0
-        mut self.push_lost(at, commits: missed, mut env, mut cx)
     }
 } Linker.wake_stalled
 
@@ -552,25 +720,34 @@ fn Linker.watching(
     }
     self.watches[at].subscription = start.subscription
     self.watches[at].cursor = start.cursor
+    for each in start.untold {
+        mut self.watches[at].untold.push(each)
+    }
+    for each in self.early {
+        if Some(each.subscription) == start.subscription {
+            mut self.watches[at].owe(each.commit, backlog: self.config.backlog)
+        }
+    }
+    if self.watches.position(fn(each: Watch) => each.subscription.is_none()).is_none() {
+        self.early = mem::List.empty(alloc)
+    }
+    let commits = self.watches_commits(at, alloc)
     var block = self.running[running].block(Verdict.Ok, alloc)
     var record = Record.of("watch", alloc)
-    match Selector.parse(self.watches[at].selector.as_str(), alloc) {
-        Some(selector) => {
-            if watched_of(selector, alloc) == Some(Watched.Commits) {
-                mut record.subject(Dyn[Render].view(ident::CommitId(number: start.cursor)))
-            } else {
-                mut record.subject(Dyn[Render].view(ident::Cursor(seq: start.cursor)))
-            }
-        }
-        None => {
-        }
+    if commits {
+        mut record.subject(Dyn[Render].view(ident::CommitId(number: start.cursor)))
+    } else {
+        mut record.subject(Dyn[Render].view(ident::Cursor(seq: start.cursor)))
     }
     mut block.records.push(take record)
     mut self.respond(running, take block, mut env, mut cx)
     let session = self.watches[at].session
     mut self.tell_session(session, kind: "", mut env, mut cx)
-    if start.since {
-        mut self.fall_due(at, mut env, mut cx)
+    let Some(started) = self.watches.position(fn(each: Watch) => each.number == number) else {
+        return
+    }
+    if not commits or self.watches[started].untold.len() > 0 {
+        mut self.fall_due(started, mut env, mut cx)
     }
 } Linker.watching
 
@@ -587,6 +764,11 @@ fn Linker.watch(
     let text = request.operand_text(alloc)
     let Some(selector) = Selector.parse(text.as_str(), alloc) else {
         let block = self.running[at].failed(Failure.of("request.malformed", subject: text.as_str(), alloc).expecting("<path> [kind <kinds>] [severity >= <severity>] [where <condition>]", found: text.as_str(), alloc), alloc)
+        mut self.respond(at, take block, mut env, mut cx)
+        return
+    }
+    if not selector.scalar() {
+        let block = self.running[at].failed(Failure.of("request.malformed", subject: text.as_str(), alloc).expecting("a condition comparing scalars, with no text, `prefix` or `contains`", found: text.as_str(), alloc), alloc)
         mut self.respond(at, take block, mut env, mut cx)
         return
     }
@@ -615,12 +797,13 @@ fn Linker.watch(
         mut self.respond(at, take block, mut env, mut cx)
         return
     }
-    mut self.watches.push(Watch(id: request.id, number: number, slot: slot, session: self.running[at].session, selector: take text, subscription: None, cursor: 0, delivering: false, due: false, stalled: false, wake: request.has("wake"), held: mem::List.empty(alloc), matches: 0, missed: 0))
+    mut self.watches.push(Watch(id: request.id, number: number, slot: slot, session: self.running[at].session, selector: take text, subscription: None, cursor: 0, untold: mem::List.empty(alloc), lost: 0, delivering: false, due: false, stalled: false, wake: request.has("wake"), held: mem::List.empty(alloc), matches: 0))
     let tree = env.tree
     let own = env.own
     let path = subscribed_path(selector, watched, alloc)
+    let backlog = self.config.backlog
     mut cx.spawn(key: WATCHING + slot, run: fn[take path](out: sys::Outbox[LinkSession]) fails task::Cancelled uses wait limits stack 32_768 {
-        let start = try await set_up(tree, own, take path, since, watched, alloc)
+        let start = try await set_up(tree, own, take path, since, watched, backlog, alloc)
         discard attempt await out.watching(number, take start)
     })
 } Linker.watch
@@ -758,6 +941,32 @@ fn since_of(text: Str) -> Option[u64] {
     }
 } since_of
 
+test the_oldest_commits_a_watch_is_to_tell_of_give_way_and_are_counted for Watch.owe {
+    let alloc = testing::world().alloc
+    var watch = Watch(id: text::Fixed[32].of("5"), number: 1, slot: 0, session: 1, selector: text::String.of("/data", alloc), subscription: Some(3), cursor: 4, untold: mem::List.empty(alloc), lost: 0, delivering: false, due: false, stalled: false, wake: false, held: mem::List.empty(alloc), matches: 0)
+    for commit in 5..<8u64 {
+        mut watch.owe(commit, backlog: 2)
+    }
+    watch.lost = 4
+    mut watch.owe(12, backlog: 2)
+    expect watch.untold.len() == 2 and watch.untold[0] == Untold(commit: 7, lost: 2) and watch.untold[1] == Untold(commit: 12, lost: 4) and watch.lost == 0
+} the_oldest_commits_a_watch_is_to_tell_of_give_way_and_are_counted
+
+test a_commit_told_names_its_first_paths_and_envelopes_those_of_others for commit_change {
+    let alloc = testing::world().alloc
+    var paths = mem::List[ident::Path].empty(alloc)
+    for _ in 0..<66u32 {
+        mut paths.push(ident::Path(text: text::String.of("/data/x", alloc)))
+    }
+    let own = commit_change(ident::CommitId(number: 9), take paths, labels: mem::List.empty(alloc), alloc)
+    var few = mem::List[ident::Path].empty(alloc)
+    mut few.push(ident::Path(text: text::String.of("/data/x", alloc)))
+    mut few.push(ident::Path(text: text::String.of("/data/y", alloc)))
+    let others = commit_change(ident::CommitId(number: 10), paths: take few, labels: labels_written("principal.owner", alloc), alloc)
+    expect own.header.as_str().starts_with(" #9, paths: [/data/x, /data/x, ") and own.header.as_str().ends_with("], more: 2") and own.lines.len() == 0
+    expect others.header.as_str() == " #10" and others.lines.len() == 3 and others.lines[0].as_str() == "paths: envelope principal.owner 2" and others.lines[2].as_str() == "| /data/y"
+} a_commit_told_names_its_first_paths_and_envelopes_those_of_others
+
 /// Answers the first of `calls`, a read, with `store.not-found`, and those after it, subscriptions, with the number 7.
 fn subscribing(take calls: task::Receiver[os::Call], alloc: mem::Alloc) fails task::Cancelled uses wait {
     var receiver = calls
@@ -779,9 +988,9 @@ test a_watch_of_every_commit_starts_though_the_root_holds_no_node for set_up {
     let task::Channel(sender: intake, receiver: calls) = task::Channel[os::Call].bounded(1, alloc)
     let gate = os::Gate.of(alloc)
     gate.set(open: true)
-    let port = os::MintedPort.of(intake, gate, protocols: os::Protocols(own: sys::Wire[store::service::Store].hash(), serves: None), operations: None, credit: os::Credit(messages: 1, calls: 1), clock: world.clock, attribution: None, alloc)
+    let port = os::MintedPort.of(intake, gate, protocols: os::Protocols(own: sys::Wire[store::service::Store].hash(), serves: None), mask: os::Mask.Every, credit: os::Credit(messages: 1, calls: 1), clock: world.clock, attribution: None, alloc)
     defer take port.close()
-    let root = store::service::MintedView.of(store: port.handle(), prefix: ident::Path(text: text::String.of("/", alloc)), branch: "main", redirect: None, principal: ident::Principal(text: text::Fixed[64].of("owner")), instance: None, ingress: None, alloc)
+    let root = store::service::MintedView.of(store: port.handle(), prefix: ident::Path(text: text::String.of("/", alloc)), branch: "main", redirect: None, principal: ident::Principal(text: text::Fixed[64].of("owner")), instance: None, paying: None, ingress: None, alloc)
     defer take root.close()
     let tree = root.mint(store::service::Rights.reading())
     let own = port.handle()
@@ -794,7 +1003,7 @@ test a_watch_of_every_commit_starts_though_the_root_holds_no_node for set_up {
         discard s.spawn(fn[take incoming]() fails task::Cancelled uses wait {
             try await subscribing(take incoming, alloc)
         })
-        let start = try await set_up(tree, own, path: text::String.of("/", alloc), since: None, watched: Watched.Commits, alloc)
+        let start = try await set_up(tree, own, path: text::String.of("/", alloc), since: None, watched: Watched.Commits, backlog: 16, alloc)
         subscription = start.subscription
         s.cancel()
     })

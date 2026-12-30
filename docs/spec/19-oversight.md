@@ -158,7 +158,7 @@ A **subject** is what the policy decides: a step of a plan or of a `call`, or a 
 - objects: the paths its preview writes, `<host>:<port>` of each outbox entry it adds, the moniker a `start`, `stop`, `update`, `restore-checkpoint`, `redeliver`, `call` or `run` step names, the child of a `delegate`, the input of an `extract` and, for an extraction through a model, the model's server moniker;
 - a provenance: the bundle's class for `install` and `update`; for `generation`, `vendor` or `reviewed` as a `vendor.*` key or the owner signs the manifest.
 
-A `put` is decided as a `write` of its path. `Ask` on a `delegate` or `extract` request counts as `Deny`.
+A `put` is decided as a `write` of its path. `Ask` on a `put`, `delegate` or `extract` request counts as `Deny`.
 
 ### Evaluation
 
@@ -171,7 +171,7 @@ A `put` is decided as a `write` of its path. `Ask` on a `delegate` or `extract` 
    - `destinations`: `Allowlisted` when the subject adds outbox entries, each leaving through the egress gate to a destination matching `allowlist`; `Other` when one does not;
    - `rule_of_two`: the plan meets the [rule of two](#rule-of-two); `budget_above`: it exceeds a listed [agent budget](#agent-budgets); `provenance`: the subject has a listed class;
    - `window`: the wall time lies in it, and while the clock's uncertainty exceeds 1 min it holds for `Ask` and `Deny` rules only;
-   - `first_use`: the principal's family has had no subject with the same operation names and objects allowed under this rule.
+   - `first_use`: the principal's family has had no subject with the same operation names and objects let through under this rule, by its decision or by an approval, among the last 4,096 such uses.
 4. A subject's decision is the strongest of its matching and fixed rules', `Deny` over `Ask` over `Notify` over `Allow`, and `Deny` without one.
 5. A plan's decision is the strongest of its subjects'. `Deny` refuses it (`policy.denied`), naming the rule or `no rule`; `Ask` requires one [approval](#approvals) meeting every asking rule; `Notify` proceeds and emits `policy.notified`. An apply decided more strongly than its preview asks or is refused accordingly.
 
@@ -307,22 +307,27 @@ The **taint** of a session is a set of [origin labels](02-identifiers.md#origin-
 
 The **origin set** of a commit, kept in its metadata ([commits](11-store.md#commits)), is the union of:
 
+- `principal.<principal>`, its **author**, when it is not `system`'s;
 - the taint of the session whose request caused it ([causes](17-observability.md#causes));
 - the ingress labels of the instance that wrote it;
 - `upload.<session>` for the blob of a `put`;
 - the origin sets of the nodes a step copies from: the record a field write rewrites, the commits a revert restores, the sides of a merge.
 
-An instance's **ingress labels** are those of the data its capabilities brought in since its spec was created: `net.<host>` of each flow of its `Egress` and `Listen` capabilities ([origin labels](16-network.md#origin-labels)), `device.<moniker>` of each `Console` or `Nic` driver that delivered it data, `model.<name>` of each model whose output `infer` returned it, and the labels that the sessions it opens through `LinkSession` ([transports](18-link.md#transports)) gain. An instance holds at most 64, the first it gained. They persist at `/state/<moniker>/labels` ([/state](13-tree.md#state)); `link` and `console` have none. An object's origin set is its last writing commit's; an event's is its cause's session taint with its source's ingress labels.
+An origin set holds at most 64 labels of 2 KiB together, the first in that order.
+
+An instance's **ingress labels** are those of the data its capabilities brought in since its spec was created: `net.<host>` of each flow of its `Egress` and `Listen` capabilities ([origin labels](16-network.md#origin-labels)), `device.<moniker>` of each `Console` or `Nic` driver that delivered it data, `model.<name>` of each model whose output `infer` returned it, and the labels that the sessions it opens through `LinkSession` ([transports](18-link.md#transports)) gain. An instance holds at most 64, the first it gained. They persist at `/state/<moniker>/labels` ([/state](13-tree.md#state)); `link` and `console` have none. A record, blob or dir has the origin set of its last writing commit, a stream the union of those of the commits that wrote and appended to it, and a `/live` node an empty one. An event's holds the labels its principal's sessions received in the last 24 h, its source's ingress labels and, for a kind outside the reserved families ([events](17-observability.md#events)), `principal.inst.<moniker>` of its source; a log record's and a fault's hold their instance's ingress labels, and a log record's its `origin`.
 
 ### Untrusted content
+
+A principal is **kin** to itself, to its ancestors and to its descendants; `owner`, `system`, `inst.*`, `builder.*` and `vendor.*` principals have neither ancestors nor descendants. The labels that **mark** content to a reader are those of its origin set, without the authors that are kin to the reader's principal.
 
 The link renders as **untrusted content**, in an envelope ([responses](18-link.md#responses)):
 
 1. every `Untrusted` field;
-2. every text, byte or blob value and node name whose author is neither `system`, nor a base instance without ingress labels, nor the reader's principal, an ancestor or a descendant of it;
-3. every value and name of a node or event whose origin set is not empty.
+2. every value of a node, an event or a log record, every intent and every reply of an instance that a label marks; one holding no text, bytes, name or path, but numbers, times, booleans and variants alone, only when a label other than an author marks it;
+3. every name of a node that a label marks.
 
-A value's **author** is the principal of the commit, or the source of the event, recording it. Untrusted content is labelled with its origin set, and in case 2 with `principal.<author>`.
+Untrusted content is labelled with the labels marking it.
 
 ### Growth and sharing
 
@@ -332,7 +337,9 @@ A session's taint grows only:
 2. when a session of its principal or of an ancestor gains a label, by that label;
 3. for a session of `inst.<moniker>`, when its instance gains an ingress label, by that label.
 
-A session opens with the labels its principal's and its ancestors' sessions gained in the last 24 h and, for a session of `inst.<moniker>`, its instance's ingress labels, and its taint never shrinks while it is open. A quarantined session's labels reach no other session ([extraction](#extraction)). Growth emits `taint.grew`.
+A session opens with the labels its principal's and its ancestors' sessions received in the last 24 h and, for a session of `inst.<moniker>`, its instance's ingress labels, and its taint never shrinks while it is open. A label received again at least 1 min after the time kept with it takes the new time. A taint holds at most 64 labels, the first it gained. A quarantined session's labels reach no other session ([extraction](#extraction)). Growth emits `taint.grew`.
+
+`link` keeps the labels each principal's sessions received in the last 24 h at `/state/link/principals/<principal>` ([/state](13-tree.md#state)), written at most 100 ms after they change, with what else bounds the principal: its output units, tokens and money, the points of no return it applied and the bits it extracted in the last hour, the last time a sensitive node was shown to it, and its consumption of the day.
 
 ## Rule of two
 
@@ -344,7 +351,10 @@ A plan whose session's principal is of an agent's [family](#enrollment) **meets 
 
 A **sensitive node** is a `secret` record ([secret records](11-store.md#secret-records)) or a node whose path matches a glob of `Policy.sensitive`.
 
-The presets' rule `rule-of-two` asks for each plan meeting it. The record of that ask ([errors and fixes](18-link.md#errors-and-fixes)) has the code `taint.rule-of-two`, names each leg with its labels, nodes and steps, and offers an approval (`fix 1 approval`) and, when an ancestor of the session's principal is untainted, a **clean child session**: the `delegate` request that ancestor sends for a child holding the plan's grants, in whose untainted session the plan is previewed again.
+The presets' rule `rule-of-two` asks for each plan meeting it. The record of that ask ([errors and fixes](18-link.md#errors-and-fixes)), `error taint.rule-of-two <approval>`, has a `because` line per leg, naming its labels, nodes or steps, and these fixes:
+
+1. `fix 1 approval <approvers>`, with the `ApprovalDecision` they sign to allow the plan;
+2. when an ancestor of the session's principal is untainted and holds a `Session` grant, and each grant the plan uses descends from one of its grants, a **clean child session**: `fix 2 delegate <delegation>`, the request that ancestor sends for a child holding those grants, in whose untainted session the plan is previewed again. `because untainted <ancestor>` names it.
 
 ## Extraction
 
@@ -418,7 +428,7 @@ Only pending approvals cost while idle, an expiry timer each. A decision costs o
 | `policy.owner-mismatch` | both keys' fingerprints | [Owner](#owner) |
 | `policy.claimed`, `policy.recovered` | key fingerprint, transport | [Claim](#claim) |
 | `policy.changed`, `policy.invalid` | version, commit; code | [Validity](#validity) |
-| `policy.notified` | plan, step, rule | [Evaluation](#evaluation) |
+| `policy.notified` | plan and step, absent for a `put`, a `delegate` or an `extract`; rule | [Evaluation](#evaluation) |
 | `policy.asked`, `policy.approval-ended` | approval, plan, requester; approval, state | [Approval states](#approval-states) |
 | `policy.decided` | approval, principal, allow, channel | [Decisions](#decisions) |
 | `policy.pin-failed` | principal, failures in a row | [Console PINs](#console-pins) |

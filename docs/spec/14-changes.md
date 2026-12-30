@@ -238,8 +238,8 @@ pub closed enum FaultKind derives Copy, Eq, Encode {
 } FaultKind
 
 pub closed struct ApprovalNeed derives Encode {
-    /// The index of the deciding rule in `/sys/policy`.
-    pub rule: u32
+    /// The index of the deciding rule in `/sys/policy`, `None` for a fixed rule.
+    pub rule: Option[u32]
     pub decision: text::String
     pub reason: text::String
     pub approvers: mem::List[text::String]
@@ -260,7 +260,7 @@ pub closed struct Costs derives Encode {
 ```
 
 - `steps`: each step's span, class and basis: `Observed` when a forked run or a tree step produced the class, `Declared` when it comes from a declaration; `reply` renders as a value of the operation's reply type.
-- `delta`: every record and blob the plan writes or removes, in path order; a change prints `before` and `after` as `-` and `+` lines of the fields that differ, or of the blob ids.
+- `delta`: every record and blob the plan writes or removes, and every dir or stream it makes or removes with no other change below it, in path order; a change prints `before` and `after` as `-` and `+` lines of the fields that differ, or of the blob ids.
 - `activations`: each [instance](06-execution.md#instances) a step activates, its kind being the reconciliation effect of the change ([instance specifications](06-execution.md#instance-specifications)), `Rebuild` for an Env rebuild, `Restart` for a `restore-checkpoint` step and `Reboot` for a `generation` step, with the migration class of an update ([admission](10-code.md#admission)), the expected pause, and the CPU the [reservation](08-scheduling.md#shares-and-reservations) of an instance it starts or restarts gets.
 - `widenings`: authority a holder gains: a [grant](09-authority.md#grants) beyond what the holder held at the base, an admission whose authority summary exceeds the previous [bundle](10-code.md#artefacts-and-bundles)'s, or a revert restoring a revoked grant, with the CPU the [reservation](08-scheduling.md#shares-and-reservations) of a `Session` grant gets.
 - `deliveries`: held outputs and held spawns of class above `none`, and requests to instances holding resources. Those of irreversible class are the plan's outbox entries.

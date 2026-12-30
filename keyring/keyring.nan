@@ -17,7 +17,7 @@ const SERVING: u64 = 0x1_0000_0000
 /// The type of the part of `/live/security` `keys` publishes.
 const KEYS_SECURITY_TYPE: Str = "os::KeysSecurity"
 
-/// The Env of `keys`: its Views of `/sys/principals`, `/data` and `/sys/grants`, the kernel's entropy, the monotonic clock, its source of events, its part of `/live/security`, its port to the TPM of the `tpm` role on a machine with one, the owner key the loader keeps, whether its checkpoints are kept, which they are not when it starts before `store`, whether it runs in its isolated space, the machine's keys once it holds them in plaintext, and its cell.
+/// The Env of `keys`: its Views of `/sys/principals`, `/data` and `/sys/grants`, the kernel's entropy, the monotonic clock, its source of events, its part of `/live/security`, its port to the TPM of the `tpm` role on a machine with one, the owner key the loader keeps, whether its checkpoints are kept, which they are not when it starts before `store`, whether it runs in its isolated space, the machine's keys once it holds them in plaintext, whether the TPM last refused to unseal them, and its cell.
 pub closed struct Env {
     pub principals: store::service::View
     pub data: store::service::View
@@ -31,6 +31,7 @@ pub closed struct Env {
     pub kept: bool
     pub isolated: bool
     pub held: Option[keys::Held]
+    pub locked: bool
     pub alloc: mem::Alloc
 } Env
 
@@ -51,7 +52,7 @@ pub fn Env.build(take world: nanos::World) -> Env fails nanos::CapError {
     let Some(told) = start.told(world.alloc) else {
         fail nanos::CapError.Missing
     }
-    return Env(principals: principals, data: data, grants: grants, random: world.random, clock: world.clock, events: events, live: live, tpm: tpm, owner: told.owner, kept: told.kept, isolated: told.isolated, held: None, alloc: world.alloc)
+    return Env(principals: principals, data: data, grants: grants, random: world.random, clock: world.clock, events: events, live: live, tpm: tpm, owner: told.owner, kept: told.kept, isolated: told.isolated, held: None, locked: false, alloc: world.alloc)
 } Env.build
 
 /// The state of `keys`, its checkpoint: the machine's keys as it keeps them, once generated, and the principals' console PINs.
@@ -103,9 +104,10 @@ fn Keyring.hold(mut self, mut env: Env, mut cx: sys::Cx[keys::Keys]) {
         }
         keys::Kept.Sealed(blob: _, nonce: _, keys: _) => {
             let tpm = env.tpm
+            let clock = env.clock
             let alloc = env.alloc
             mut cx.spawn(key: UNSEALING, run: fn[take copy](out: sys::Outbox[keys::Keys]) fails task::Cancelled uses wait limits stack 32_768 {
-                try await keys::unseal(out, kept: take copy, tpm, alloc)
+                try await keys::unseal(out, kept: take copy, tpm, clock, alloc)
             })
         }
     }
@@ -134,11 +136,23 @@ fn Keyring.stored(mut self, take kept: keys::Kept, mut env: Env, mut cx: sys::Cx
     mut self.show(mut env, mut cx)
 } Keyring.stored
 
-/// Holds the machine's keys the TPM unsealed, and publishes its part of `/live/security`; without them `keys` serves nothing that needs them.
-fn Keyring.unsealed(mut self, take held: Option[keys::Held], mut env: Env, mut cx: sys::Cx[keys::Keys]) {
-    env.held = held
+/// Holds the machine's keys the TPM unsealed, and publishes its part of `/live/security`.
+fn Keyring.unsealed(mut self, take held: keys::Held, mut env: Env, mut cx: sys::Cx[keys::Keys]) {
+    env.held = Some(held)
+    env.locked = false
     mut self.show(mut env, mut cx)
 } Keyring.unsealed
+
+/// Tells that the TPM does not unseal the machine's keys, in `auth.keys-locked` and `/live/security`; until it does, `keys` serves nothing that needs them.
+fn Keyring.sealed_off(mut self, take locked: keys::KeysLocked, mut env: Env, mut cx: sys::Cx[keys::Keys]) {
+    env.locked = true
+    mut self.show(mut env, mut cx)
+    let events = env.events
+    let alloc = env.alloc
+    mut cx.spawn(key: SERVING, run: fn[take locked](out: sys::Outbox[keys::Keys]) fails task::Cancelled uses wait limits stack 32_768 {
+        try await events.emit("auth.keys-locked", severity: journal::Severity.Critical, payload: locked, alloc)
+    })
+} Keyring.sealed_off
 
 pub fn Keyring.verify(
     mut self,
@@ -495,10 +509,20 @@ pub fn Keyring.claim(mut self, take key: Array[u8, 32], mut env: Env, mut cx: sy
     let Some(request) = mut cx.postpone() else {
         fail keys::KeysFailure.Unavailable
     }
-    mut cx.spawn(key: SERVING + request, run: fn(out: sys::Outbox[keys::Keys]) fails task::Cancelled uses wait limits stack 32_768 {
-        let outcome = try await keys::claim(principals, data, grants, key, alloc)
-        if outcome.is_ok() {
-            discard try await events.audit(key_entry(ident::Principal(text: text::Fixed[64].of("owner")), key, alloc), alloc)
+    mut cx.spawn(key: SERVING + request, run: fn(out: sys::Outbox[keys::Keys]) fails task::Cancelled uses wait limits stack 49_152 {
+        var outcome: Result[Unit, keys::KeysFailure] = Ok(Unit)
+        match try await keys::claim(principals, data, grants, key, alloc) {
+            Ok(granted) => {
+                discard try await events.audit(key_entry(ident::Principal(text: text::Fixed[64].of("owner")), key, alloc), alloc)
+                match granted {
+                    Some(given) => try await events.emit("auth.granted", severity: journal::Severity.Notice, payload: given, alloc)
+                    None => {
+                    }
+                }
+            }
+            Err(failure) => {
+                outcome = Err(take failure)
+            }
         }
         discard attempt await keys::answer(out, request, reply: keys::reply_of(outcome, alloc))
     })
@@ -571,28 +595,38 @@ fn Keyring.rotated(mut self, take rotated: keys::KeyRotated, mut env: Env, mut c
     })
 } Keyring.rotated
 
-/// Publishes the part of `/live/security` `keys` tells once it holds and keeps the machine's keys: whether it runs in its isolated space, whether the TPM seals its keys, and the public halves of the link key.
+/// Publishes the part of `/live/security` `keys` tells once it holds and keeps the machine's keys, or cannot have them unsealed: whether it runs in its isolated space, where it keeps its keys, and the public halves of the link key, empty without the key.
 fn Keyring.show(mut self, mut env: Env, mut cx: sys::Cx[keys::Keys]) {
     let alloc = env.alloc
-    let Some(held) = env.held else {
+    let Some(kept) = self.kept else {
         return
     }
-    let identity = core::crypto::SecretKey.of_seed(held.link_identity).public_key().bytes
-    let storage = match self.kept {
-        Some(kept) => kept.storage()
-        None => return
+    if env.held.is_none() and not env.locked {
+        return
     }
-    var ed25519 = mem::Bytes.empty(alloc)
-    mut ed25519.append(identity.view())
-    var x25519 = mem::Bytes.empty(alloc)
-    mut x25519.append(crypto::x25519_public(crypto::Key.of(held.link_static)).view())
+    let storage = match env.held.is_some() {
+        true => kept.storage()
+        false => os::KeyStorage.Locked
+    }
     let space = match env.isolated {
         true => os::KeysSpace.Isolated
         false => os::KeysSpace.Unconfined
     }
-    let part = os::KeysSecurity(keys: space, key_storage: storage, link_keys: os::LinkKeys(x25519: take x25519, ed25519: take ed25519))
+    let part = os::KeysSecurity(keys: space, key_storage: storage, link_keys: public_halves(env.held, alloc))
     let live = env.live
     mut cx.spawn(key: SHOWING, run: fn[take part](out: sys::Outbox[keys::Keys]) fails task::Cancelled uses wait limits stack 32_768 {
         try await live.publish(type: KEYS_SECURITY_TYPE, value: part, alloc)
     })
 } Keyring.show
+
+/// The public halves of the link key of `held`, empty without it.
+fn public_halves(held: Option[keys::Held], alloc: mem::Alloc) -> os::LinkKeys {
+    var x25519 = mem::Bytes.empty(alloc)
+    var ed25519 = mem::Bytes.empty(alloc)
+    let Some(machine) = held else {
+        return os::LinkKeys(x25519: take x25519, ed25519: take ed25519)
+    }
+    mut x25519.append(crypto::x25519_public(crypto::Key.of(machine.link_static)).view())
+    mut ed25519.append(core::crypto::SecretKey.of_seed(machine.link_identity).public_key().bytes.view())
+    return os::LinkKeys(x25519: take x25519, ed25519: take ed25519)
+} public_halves

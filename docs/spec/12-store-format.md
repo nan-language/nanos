@@ -210,7 +210,7 @@ An **index flush** writes the index nodes changed since the previous one and a f
 5. Write the catalog's and the item table's dirty nodes, then perform a log flush.
 6. Write the flush record to ring slot (flush − 1) mod 64 and flush the device cache.
 
-A device failure at any step fails the index flush with `store.io` and leaves the store read-only. A commit other than a flush commit is read through the tree of the latest flush commit before it on its branch's ancestry and the commit records written since, one flush interval at most. The flush record:
+A device failure at any step fails the index flush with `store.io` and leaves the store read-only. A commit other than a flush commit is read through the tree of the latest flush commit before it of its [line](11-store.md#lines) and the commit records written since, one flush interval at most. The flush record:
 
 | Field | Offset | Size | Meaning |
 | --- | --- | --- | --- |

@@ -46,7 +46,7 @@ Private keys and the keyring master key exist on the machine only inside `keys` 
 | keyring master key | 256-bit | `node`: sealing values into the [secret records](11-store.md#secret-records) the holder's `View` covers, and opening them for a holder in an isolated space | `store`, and instances in isolated spaces |
 | volume key | 256-bit | `volume`: sealing a new volume key with the TPM, and unsealing the sealed key `store` passes from its superblock ([volumes](12-store-format.md#volumes)) | `store` |
 
-- `keys` generates the link, audit and keyring master keys at genesis from the kernel's entropy. On a machine with `tpm`, it keeps them encrypted under a 256-bit key it seals with the TPM, bound to no PCR ([Tpm](15-devices.md#tpm)); otherwise in plaintext in its checkpoint, and `/live/security` reports `key_storage: software`. Code booted on the machine in NaN OS's place unseals that 256-bit key as `keys` does and decrypts the link, audit and keyring master keys with it. `keys` keeps no state for the volume key, which exists only sealed in the store's superblock and, once the volume was opened, in `store` and in the core, which holds it for the restarts of `store`.
+- `keys` generates the link, audit and keyring master keys at genesis from the kernel's entropy. On a machine with `tpm`, it keeps them encrypted under a 256-bit key it seals with the TPM, bound to no PCR ([Tpm](15-devices.md#tpm)); otherwise in plaintext in its checkpoint, and `/live/security` reports `key_storage: software`. Code booted on the machine in NaN OS's place unseals that 256-bit key as `keys` does and decrypts the link, audit and keyring master keys with it. While the TPM does not unseal it, as one other than the TPM that sealed it does not, `keys` fails every operation that needs these keys, `/live/security` reports `key_storage: locked`, and `keys` asks the TPM again every minute; it emits `auth.keys-locked` at the first refusal since its start. `keys` keeps no state for the volume key, which exists only sealed in the store's superblock and, once the volume was opened, in `store` and in the core, which holds it for the restarts of `store`.
 - A **`KeyUse`** capability performs one purpose's operation with one key. Each operation takes that purpose's record type, so no `KeyUse` signs or decrypts arbitrary bytes, and none but `volume` returns key bytes. Its cryptography runs in constant time (requires [N25](22-nan.md#n25)).
 
 ### Signatures
@@ -116,6 +116,8 @@ pub closed struct Caveats derives Encode {
 } Caveats
 ```
 
+A step `grant` takes the number after the highest a grant ever had, which `store` keeps. A `write` creating a grant names that number (`request.invalid-operand`); only a `revert` writes an earlier one, of the grant it restores. A `write` or `delete` of a grant meets the rules of `grant` and `revoke`. A plan, a [delegation](#delegation) and the claim emit `auth.granted` for each grant they write.
+
 `g0` is the **root grant**: holder `system`, object `Machine`, every right, no parent, written by genesis. Claim writes the owner's grant: holder `owner`, parent `g0`, object `Machine`.
 
 ### Objects and rights
@@ -170,7 +172,7 @@ pub closed enum Right derives Copy, Eq, Ord, Encode {
 
 - A right is written `<object>.<right>` in lower case in policy rules and output: `tree.write`, `exec.parallel`, `clock.fine`.
 - `Tree`: `read` covers reads, queries, diffs, history and watches, on every path except `/state/keys`; `write` covers writes and deletes, and `admin` branches, merges and pins ([branches](11-store.md#branches)); neither covers `/sys`, `/state`, `/live`, `/journal` or `/history`, whose nodes their owning operations write. `secret-read` lets a `View` held in an isolated space read the plaintext of secret records ([secret records](11-store.md#secret-records)).
-- `Instance`: `spawn` creates and deletes specs, `lifecycle` starts, stops, hibernates and wakes, `update` changes bundles, `grants`, `wiring` and `/sys/config` records, and `read` reads specs, configuration, `/state` and `/live/instances`.
+- `Instance`: `spawn` creates and deletes specs, `lifecycle` starts, stops, hibernates and wakes, `update` changes bundles, `grants`, `wiring` and `/sys/config` records, and `read` reads specs, configuration, `/state` and `/live/instances`. A change of a spec needs `update` for `bundle`, `grants` and `wiring`, `lifecycle` for `stopped`, and `spawn` for every other field.
 - `destination` is a host name in lower case; `*.` and a domain, matching its subdomains; or an address with a prefix length (`10.0.0.0/8`, `fd00::/8`); any other text is refused (`schema.invalid`). A host pattern matches flows opened by name, an address pattern the peer address.
 
 ### Caveats
@@ -178,6 +180,9 @@ pub closed enum Right derives Copy, Eq, Ord, Encode {
 - `budget` bounds what the capabilities minted from the grant consume, in its object's unit; a daily budget restarts at 00:00 UTC. An operation exceeding it fails with `auth.budget-spent`.
 - `expires_utc_ns` is a scheduled revocation ([revocation](#revocation)).
 - `ask` makes each plan step using the grant need approval, whatever the [policy](19-oversight.md#policy) rules decide.
+- Of the grants of a principal that cover an action, the action **uses** one: without `ask` before with it, then without `budget` before with it, then the lowest-numbered. A step uses a grant per path it writes and per right it needs over an instance, the parent of each grant it writes, and each grant it adds to a spec.
+- `store` counts for each budgeted `Tree` grant the bytes of the record values, stream entries and blobs written through it on the UTC day, in the flush that makes their commit durable, and fails the commit that exceeds the budget. What a plan's preview writes must fit in what is left, uncounted.
+- The budget of an `Instance` grant bounds the memory limits, together, of the existing instances and jobs whose creation, or the last raise of whose limit, used it. The runner counts them. A plan exceeding the budget is refused at its preview, or at its apply when others took the room since; a job, when it starts. An instance that a `system` instance creates for another principal falls to the grant of that principal covering it.
 
 ### Validity
 
@@ -189,7 +194,7 @@ A grant's **writer** is the principal of the plan writing it, or the instance wr
 4. each right, and a budget caveat, is one its object takes (`auth.bad-right`);
 5. it lies **within** its parent: its object is covered by the parent's (a prefix under the parent's prefix, a subset of its operations, a destination and port range inside its own, the same device, purpose or port, anything under `Machine`), its rights are a subset of the parent's, the budgets of the parent's children sum to at most the parent's, its expiry is at or before the parent's, and it has `ask` when the parent has. A `Session` object lies within a parent `Session` when its share's class is at most the parent's (`Background` < `Normal` < `Latency`), each other field of its share and of its budget is at most the parent's, `None` counting as unlimited, and the consumable budget fields (`output_units`, `cpu_ms`, `memory_bytes`, `egress_bytes`, `energy_mj`, `infer_tokens`, `infer_micros`) of the parent's children sum to at most the parent's (`auth.not-within`).
 
-The holder of the grant or of one of its ancestors, and `owner`, may revoke a grant; any other `revoke` step is refused (`auth.not-revoker`).
+The holder of the grant or of one of its ancestors, and `owner`, may revoke a grant; any other `revoke` step is refused (`auth.not-revoker`). A `revert` of `owner` restores a grant whoever holds its parent.
 
 ## Delegation
 
@@ -243,13 +248,13 @@ The runner builds an instance's Env at every start, restore, revival and update 
 4. A field named `config` receives the configuration record, decoded as the component's **configuration type**: the field's type, or the type its `Option` holds, which the component's [admission record](10-code.md#admission-record) names.
 5. Each capability is minted through one `sys::Revoker` per instance and grant, deriving from the grant's root entry, and the Env is built through the bundle's component entry (requires [N1](22-nan.md#n1)).
 
-An `Option` field without a source receives `None`. Any other field without a source, a field whose source mints another kind, and a `config` field whose record does not decode as the configuration type fail as [starting](06-execution.md#starting) states. The preview of a plan writing a spec's `grants` or `wiring`, a configuration record, or a grant, runs these checks against the tree the plan yields; a plan writing a wire that no grant of its principal covers is refused (`auth.denied`), and any other failing plan as starting states.
+An `Option` field without a source receives `None`. Any other field without a source, a field whose source mints another kind, and a `config` field whose record does not decode as the configuration type fail as [starting](06-execution.md#starting) states. The preview of a plan writing a spec's `grants` or `wiring`, a configuration record, or a grant, runs these checks against the tree the plan yields; a plan writing a wire that no grant of its principal covers is refused (`auth.denied`), and any other failing plan as starting states. A wire to a role counts as one to `devices`.
 
 ## Sessions as authority
 
 A principal opens sessions ([connections and sessions](18-link.md#connections-and-sessions)) only while it holds a live `Session` grant, its **session grant**, or a `Machine` grant; it holds at most one `Session` grant (`auth.wrong-holder`). Its sessions take their [budget](18-link.md#budgets) and their accounts' share ([accounting](08-scheduling.md#accounting)) from that grant, or under `Machine` the budget of `LinkConfig` ([configuration](18-link.md#configuration)) and the default share; what they consume counts together against that budget. Each session ends when that grant expires or is revoked.
 
-A session acts with exactly its principal's grants. Its **root capability** is the set of capabilities minted from those grants, all deriving from one revoker the session owns; ending the session revokes them at once. A grant added to or removed from the principal takes effect in its open sessions at once. A request needing authority none of them confers fails with `auth.denied`, naming the right it needs.
+A session acts with exactly its principal's grants. Its **root capability** is the set of capabilities minted from those grants, all deriving from one revoker the session owns; ending the session revokes them at once. A grant added to or removed from the principal takes effect in its open sessions at once: the request changing it ends once it has. A request needing authority none of them confers fails with `auth.denied`, naming the right it needs.
 
 ## Provenance
 
@@ -318,6 +323,7 @@ An instance in the shared space pays none of these.
 | `auth.delegated` | child, delegator, expiry | [Delegation](#delegation) |
 | `auth.key-rotated` | principal, or `link` or `audit` | [Rotation and revocation](#rotation-and-revocation) |
 | `auth.key-revoked` | principal | [Rotation and revocation](#rotation-and-revocation) |
+| `auth.keys-locked` | the code of the TPM's failure to unseal the machine's keys, `store.corrupt` when what it unseals does not decrypt them | [Keys on the machine](#keys-on-the-machine) |
 | `place.moved` | moniker, old space, new space | [Provenance](#provenance) |
 
 ## Codes

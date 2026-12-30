@@ -1,8 +1,5 @@
 //! Extraction: `extract <path> as <type> [with <extractor>]` turns a node's content into a value of a type the link holds, through the link's decoder of the type, a model `infer` serves or a bundle run as a job, untainted while its family extracts at most `Policy.extraction_bits` an hour from each of the node's origins and the model.
 
-/// How long an extraction's bits count toward its family's ledger, and an untainted result toward the rule of two, in nanoseconds.
-const LEDGER_NS: i64 = 3_600_000_000_000
-
 /// How long an extractor runs at most, in seconds.
 const EXTRACTOR_S: u32 = 60
 
@@ -13,17 +10,26 @@ enum Extractor {
     Bundle(named: text::String)
 } Extractor
 
-/// What an extractor reaches beside the link's View: the port to `infer`, the core's control, the principal it runs for, and the monotonic clock.
+/// What an extraction reaches beside the link's View: the port to `infer`, the policy's, the journal's source, the core's control, the session it runs in with its principal and taint, and the monotonic clock.
 struct Extracting {
     inference: os::Port[infer::Infer]
+    oversight: os::Port[policy::Oversight]
+    events: journal::Source
     control: os::Control
+    session: ident::SessionId
     principal: ident::Principal
+    taint: mem::List[ident::OriginLabel]
     clock: sys::Clock
 } Extracting
 
-/// An entry of the ledger: the bits a family extracted from the origin label `label` and when, or with no label an untainted result it received.
+/// The instance serving the model an extraction runs through, and the class of its operation `extract`.
+struct Server {
+    moniker: ident::Moniker
+    class: Reversibility
+} Server
+
+/// What an extraction in the sessions of a principal gave and when: the bits drawn from the origin label `label`, or with no label an untainted result received.
 pub closed struct Extracted derives Render, Encode {
-    pub family: text::String
     pub label: Option[ident::OriginLabel]
     pub bits: u64
     pub utc_ns: i64
@@ -78,7 +84,10 @@ fn Linker.extract(
     let path = text::String.of(request.operands[0].as_str(), alloc)
     let type = text::String.of(request.operands[2].as_str(), alloc)
     let tree = env.tree
-    let reach = Extracting(inference: env.inference, control: env.control, principal: self.principal_of_session(self.running[at].session), clock: env.clock)
+    let session = self.running[at].session
+    let principal = self.principal_of_session(session)
+    let taint = self.taint_of(session, principal, now_utc: now_utc_ns(env.wall, clock: env.clock), alloc)
+    let reach = Extracting(inference: env.inference, oversight: env.oversight, events: env.events, control: env.control, session: ident::SessionId(boot: self.boot(), number: session), principal: take principal, taint: take taint, clock: env.clock)
     let failed = self.running[at].block(Verdict.Failed, alloc)
     mut cx.spawn(key: self.key_of(number), run: fn[take path, take type, take failed, take extractor, take reach](out: sys::Outbox[LinkSession]) fails task::Cancelled uses wait limits stack 65_536 {
         match try await extraction_of(tree, path: path.as_str(), type: type.as_str(), take extractor, take reach, alloc) {
@@ -93,7 +102,7 @@ fn Linker.extract(
     mut cx.after(ms: u64.widen(self.config.pending_ms), send: LinkSession.due(number: number))
 } Linker.extract
 
-/// What an extraction of the node at `path` as `type` by `extractor` reads through `tree`: `schema.unknown` for a type the link does not hold, `taint.extract-failed` for a node holding no value of `type` or an extractor failing, and the failures `modelled` and `bundled` give.
+/// What an extraction of the node at `path` as `type` by `extractor` reads through `tree`: `policy.denied` unless the policy lets it through, `schema.unknown` for a type the link does not hold, `taint.extract-failed` for a node holding no value of `type` or an extractor failing, and the failures `modelled` and `bundled` give.
 fn extraction_of(
     tree: store::service::View,
     path: Str,
@@ -102,6 +111,12 @@ fn extraction_of(
     take reach: Extracting,
     alloc: mem::Alloc,
     ) -> Result[Extraction, Failure] fails task::Cancelled uses wait {
+    let server = try await model_server(tree, control: reach.control, extractor, alloc)
+    match try await request_refusal(extract_subject(path, server, reach, alloc), oversight: reach.oversight, events: reach.events, alloc) {
+        Some(failure) => return Err(take failure)
+        None => {
+        }
+    }
     let node = match try await node_at(tree, path, alloc) {
         Ok(Some(found)) => found
         Ok(None) => return Err(Failure.of("store.not-found", subject: path, alloc))
@@ -110,10 +125,7 @@ fn extraction_of(
     let Some(capacity) = capacity_of(type, alloc) else {
         return Err(Failure.of("schema.unknown", subject: type, alloc).expecting("a type the link holds whose values are bounded", found: type, alloc))
     }
-    var labels = mem::List[ident::OriginLabel].empty(alloc)
-    for label in node.origins {
-        mut labels.push(ident::OriginLabel(text: label.text))
-    }
+    var labels = marking(node.origins, reader: reach.principal, alloc)
     let bound = match try await Records[policy::SignedPolicy].at(tree, path: "/sys/policy", alloc) {
         Some(signed) => signed.policy.extraction_bits
         None => 64
@@ -128,6 +140,11 @@ fn extraction_of(
             mut labels.push(take named)
             let Some(input) = try await content_of(tree, node, path, alloc) else {
                 return Err(extract_failed(path, type, found: "no content", alloc))
+            }
+            match try await recorded_call(reach, server, node, path, alloc) {
+                Some(failure) => return Err(take failure)
+                None => {
+                }
             }
             return match try await modelled(reach, model: model.as_str(), type, take input, path, alloc) {
                 Ok(bytes) => Ok(Extraction(path: text::String.of(path, alloc), type: text::String.of(type, alloc), bytes: take bytes, labels: take labels, capacity: capacity, bound: bound))
@@ -169,6 +186,75 @@ fn extraction_of(
     }
     return Ok(Extraction(path: text::String.of(path, alloc), type: text::String.of(type, alloc), bytes: take bytes, labels: take labels, capacity: capacity, bound: bound))
 } extraction_of
+
+/// The subject of the extraction of the node at `path`: `extract` of the path, and through a model of the instance `server` serving it, under the names of the class of that instance's `extract` when it is irreversible.
+fn extract_subject(path: Str, server: Option[Server], reach: Extracting, alloc: mem::Alloc) -> policy::Subject {
+    var operations = one_text("extract", alloc)
+    var objects = one_text(path, alloc)
+    match server {
+        Some(serving) => {
+            mut objects.push(text::String.of(serving.moniker.text.as_str(), alloc))
+            if serving.class.is_irreversible() {
+                operations = class_names(serving.class, alloc)
+            }
+        }
+        None => {
+        }
+    }
+    return request_subject(reach.principal, take operations, take objects, tainted: reach.taint.len() > 0, alloc)
+} extract_subject
+
+/// Adds the audit entry `extract` of the input `node`, once durable, before the call of an irreversible `extract` of `server`; the code of the chain that did not take it as the failure of the extraction of `path`.
+fn recorded_call(
+    reach: Extracting,
+    server: Option[Server],
+    node: store::Node,
+    path: Str,
+    alloc: mem::Alloc,
+    ) -> Option[Failure] fails task::Cancelled uses wait {
+    let irreversible = match server {
+        Some(serving) => serving.class.is_irreversible()
+        None => false
+    }
+    if not irreversible {
+        return None
+    }
+    let audited = journal::Audited(principal: ident::Principal(text: reach.principal.text), session: Some(reach.session), taint: labels_of(reach.taint, alloc), operation: text::String.of("extract", alloc), plan: None, rule: None, approval: None, effect: node.hash.value_or(ident::HashValue.zero()), result: journal::AuditResult.Ok)
+    return match try await audit(reach.events, take audited, alloc) {
+        Some(code) => Some(Failure.of(code.as_str(), subject: path, alloc))
+        None => None
+    }
+} recorded_call
+
+/// The instance serving the model `extractor` names, as `/sys/config/infer` tells, with the class of its `extract`; `None` for another extractor.
+fn model_server(tree: store::service::View, control: os::Control, extractor: Extractor, alloc: mem::Alloc) -> Option[Server] fails task::Cancelled uses wait {
+    let Extractor.Model(name: model) = extractor else {
+        return None
+    }
+    let Some(config) = try await Records[infer::InferConfig].at(tree, path: "/sys/config/infer", alloc) else {
+        return None
+    }
+    for each in config.models {
+        if each.name.as_str() == model.as_str() {
+            let class = try await extract_class(control, server: ident::Moniker(text: each.server.text), alloc)
+            return Some(Server(moniker: ident::Moniker(text: each.server.text), class: class))
+        }
+    }
+    return None
+} model_server
+
+/// The class of the operation `extract` of the instance `server`, `None` when it has none.
+fn extract_class(control: os::Control, take server: ident::Moniker, alloc: mem::Alloc) -> Reversibility fails task::Cancelled uses wait {
+    let os::Described(schema: schema, serves: _, bundle: _) = match first attempt await control.describe(take server, alloc) {
+        Ok(found) => found
+        Err(os::ControlError.Cancelled(cancelled)) => fail cancelled
+        Err(_) => return Reversibility.None
+    }
+    return match schema.operations.position(fn(each: sys::OperationSchema) => each.name.as_str() == "extract") {
+        Some(at) => declared_class(schema.operations[at].class)
+        None => Reversibility.None
+    }
+} extract_class
 
 /// `taint.extract-failed` for the node at `path`, expecting `type` and finding `found`.
 fn extract_failed(path: Str, type: Str, found: Str, alloc: mem::Alloc) -> Failure {
@@ -265,7 +351,7 @@ fn bundled(
     mem::wire::Codec[Untrusted[mem::Bytes]].encode(input, out: mut encoded)
     let spec = os::JobSpec.of(bundle, input: take encoded, deadline_s: Some(EXTRACTOR_S), alloc)
     let control = reach.control
-    let moniker = match first attempt await control.job(take spec, principal: ident::Principal(text: reach.principal.text), alloc) {
+    let moniker = match first attempt await control.job(take spec, principal: ident::Principal(text: reach.principal.text), paying: None, alloc) {
         Ok(started) => started
         Err(os::ControlError.Cancelled(cancelled)) => fail cancelled
         Err(failed) => return Err(extract_failed(path, type, found: failed.code().as_str(), alloc))
@@ -333,26 +419,21 @@ fn Linker.extracted(
     }
     let session = self.running[at].session
     let principal = self.principal_of_session(session)
-    let family = policy::family_of(principal.text.as_str(), alloc)
-    let now = now_utc_ns(env.wall, clock: env.clock)
-    mut self.ledger.retain(fn(each: Extracted) => each.utc_ns > now - LEDGER_NS)
+    let now_utc = now_utc_ns(env.wall, clock: env.clock)
     var untainted = true
     for label in extraction.labels {
-        var spent: u64 = 0
-        for each in self.ledger {
-            if each.family.as_str() == family.as_str() and each.label == Some(label) {
-                spent = spent.saturating_add(each.bits)
-            }
-        }
-        if spent.saturating_add(extraction.capacity) > u64.widen(extraction.bound) {
+        if self.bits_drawn(principal, label, now_utc, alloc).saturating_add(extraction.capacity) > u64.widen(extraction.bound) {
             untainted = false
         }
     }
     if untainted {
+        let tally = mut self.tally_of(principal, alloc)
+        mut self.tallies[tally].extracted.retain(fn(each: Extracted) => each.utc_ns > now_utc.saturating_sub(HOUR_NS))
         for label in extraction.labels {
-            mut self.ledger.push(Extracted(family: text::String.of(family.as_str(), alloc), label: Some(ident::OriginLabel(text: label.text)), bits: extraction.capacity, utc_ns: now))
+            mut self.tallies[tally].extracted.push(Extracted(label: Some(ident::OriginLabel(text: label.text)), bits: extraction.capacity, utc_ns: now_utc))
         }
-        mut self.ledger.push(Extracted(family: take family, label: None, bits: 0, utc_ns: now))
+        mut self.tallies[tally].extracted.push(Extracted(label: None, bits: 0, utc_ns: now_utc))
+        mut self.keep(tally, mut cx)
     }
     var block = self.running[at].block(Verdict.Ok, alloc)
     var record = Record.of("extracted", alloc)
@@ -373,10 +454,38 @@ fn Linker.extracted(
     mut self.respond(at, take block, mut env, mut cx)
 } Linker.extracted
 
-/// Whether the family of `principal` received an untainted extraction result in the last hour by the UTC time `now_utc`.
+/// The bits the family of `principal` drew from the origin label `label` in the hour before the UTC time `now_utc`.
+fn Linker.bits_drawn(
+    self,
+    principal: ident::Principal,
+    label: ident::OriginLabel,
+    now_utc: i64,
+    alloc: mem::Alloc,
+    ) -> u64 {
+    let family = policy::family_of(principal.text.as_str(), alloc)
+    var bits: u64 = 0
+    for tally in self.tallies {
+        if policy::family_of(tally.principal.text.as_str(), alloc).as_str() != family.as_str() {
+            continue
+        }
+        for each in tally.extracted {
+            if each.label == Some(label) and each.utc_ns > now_utc.saturating_sub(HOUR_NS) {
+                bits = bits.saturating_add(each.bits)
+            }
+        }
+    }
+    return bits
+} Linker.bits_drawn
+
+/// Whether the family of `principal` received an untainted extraction result in the hour before the UTC time `now_utc`.
 fn Linker.extracted_recently(self, principal: Str, now_utc: i64, alloc: mem::Alloc) -> bool {
     let family = policy::family_of(principal, alloc)
-    return self.ledger.position(fn(each: Extracted) => each.label.is_none() and each.family.as_str() == family.as_str() and each.utc_ns > now_utc - LEDGER_NS).is_some()
+    for tally in self.tallies {
+        if policy::family_of(tally.principal.text.as_str(), alloc).as_str() == family.as_str() and tally.extracted.position(fn(each: Extracted) => each.label.is_none() and each.utc_ns > now_utc.saturating_sub(HOUR_NS)).is_some() {
+            return true
+        }
+    }
+    return false
 } Linker.extracted_recently
 
 /// Re-encodes a value of the type a dispatch reaches from its encoding.

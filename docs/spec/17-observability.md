@@ -52,6 +52,7 @@ Every event kind of this specification, its severity, and the section that defin
 | `instance.trapped`, `instance.failed` | `error` | [06](06-execution.md#events) |
 | `port.undecodable` | `warn` | [07](07-communication.md#events) |
 | `auth.granted`, `auth.revoked`, `auth.delegated`, `auth.key-rotated`, `auth.key-revoked`, `place.moved` | `notice` | [09](09-authority.md#events) |
+| `auth.keys-locked` | `critical` | [09](09-authority.md#events) |
 | `code.admitted`, `update.started`, `update.passed` | `notice` | [10](10-code.md#events) |
 | `code.loaded`, `code.unloaded` | `info` | [10](10-code.md#events) |
 | `update.reverted` | `error` | [10](10-code.md#events) |

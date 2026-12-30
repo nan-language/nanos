@@ -98,22 +98,23 @@ A transaction that fails before step 9 has no effect and takes no number. A comm
 
 A **commit** is the result of one transaction on a branch. Its metadata is `CommitMeta { number: CommitId, branch: text::String, parents: mem::List[CommitId], kind: CommitKind, principal: Principal, session: Option[SessionId], instance: Option[Moniker], cause: Cause, plan: Option[HashValue], intent: Option[text::String], origins: mem::List[OriginLabel], key: Option[text::String], time: WallTime, recorded: bool, root: Option[HashValue] }`:
 
+- `branch` is the branch that owns the commit: the one it was made on, or the one that took it over ([Lines](#lines)).
 - `parents` holds the previous head; for a merge, the target's head then the source's; none for #1.
 - `kind` is `Write`, `Merge { source: text::String }`, `Revert { of: CommitId }` or `Genesis`.
 - `principal` is the principal on whose authority the commit is made: the session's, or the one the writing instance [acts for](09-authority.md#principals). `session` or `instance` names the writer, the runner's writes for an instance naming that instance. `cause` ([17-observability.md](17-observability.md#causes)) says why.
 - `origins` is its sorted origin set, `time` the wall time at numbering, `root` its root hash once computed.
 
-For its [origin set](19-oversight.md#origin-sets), `link` supplies a session's taint with its View and the runner an instance's ingress labels. Commits are never modified.
+For its [origin set](19-oversight.md#origin-sets), `link` supplies a session's taint with its View and the runner an instance's ingress labels. Nothing but the `branch` of a commit ever changes.
 
 ## History and retention
 
-A commit is **recorded** when it changes a versioned node: a node below `/sys` or `/data` outside every ephemeral dir. **History** is the retained recorded commits of every branch. A [View](09-authority.md#capability-kinds) reads its branch's versioned nodes as of any retained commit of the branch's ancestry; another commit fails with `store.thinned`. An unrecorded commit's metadata goes at the next index flush.
+A commit is **recorded** when it changes a versioned node: a node below `/sys` or `/data` outside every ephemeral dir. **History** is the retained recorded commits of every branch. A [View](09-authority.md#capability-kinds) reads its branch's versioned nodes as of any retained commit of the branch's [line](#lines); another commit fails with `store.thinned`. An unrecorded commit's metadata goes at the next index flush.
 
 ### Retention
 
 `Retention { tiers: mem::List[Tier], max_pct: u8, agent_pct: u8 }` is the `retention` field of `/sys/config/store` ([13-tree.md](13-tree.md#sys)). Each `Tier { every_s: u64, age_s: u64 }` keeps, among commits younger than `age_s`, one per `every_s` seconds, or all when `every_s` is 0. By default `tiers` keeps every commit younger than 1 h, one per 10 min younger than 24 h, one per hour younger than 7 days and one per day younger than 90 days; `max_pct` and `agent_pct`, the percentages of capacity that history and [agent bytes](#thinning) may hold, are 25 each, from 0 to 50.
 
-A recorded commit is retained when it is a branch head, when a pin holds it, or when the tier with the smallest `age_s` above its age keeps every commit or names an interval of `every_s` seconds whose latest flush commit ([12-store-format.md](12-store-format.md#index-flushes)) it is. A `Retention` write that thins a retained commit has the reversibility `irreversible{erase}` ([14-changes.md](14-changes.md#reversibility)).
+A recorded commit a branch owns is retained when it is a branch head, when a pin holds it, or when the tier with the smallest `age_s` above its age keeps every commit or names an interval of `every_s` seconds whose latest flush commit ([12-store-format.md](12-store-format.md#index-flushes)) it is. A `Retention` write that thins a retained commit has the reversibility `irreversible{erase}` ([14-changes.md](14-changes.md#reversibility)).
 
 ### Pins
 
@@ -136,6 +137,13 @@ BRANCH_SEGMENT = ( "a" .. "z" | "0" .. "9" ) ( "a" .. "z" | "0" .. "9" | "." | "
 
 A branch name is at most 64 bytes. `main` and the prefixes `trial/`, `job/` and `preview/` belong to the system; other names are session branches. A branch's record is `Branch { name, head: CommitId, fork: CommitId, parent: Option[text::String], created_by: Principal, expires: Option[WallTime] }`. A branch has its own unversioned nodes, shared with its parent's at creation. `branch` returns a View of the same subtree and rights on the new branch. A taken name fails with `store.branch-exists`; a reserved or malformed name, or deleting `main` or the running branch, with `store.branch-reserved`.
 
+### Lines
+
+A branch's **line** is the commits it holds: those it owns, made after its fork commit, and its parent's line up to that commit. A line stays whole when branches move and go:
+
+- A fast-forward gives the target the source's line. When that line runs through the target, the target comes to own the commits of the line made since, and each branch that owned some forks from the target at the last of them. Otherwise the target, which owned none since the base, forks from the source at its head.
+- Deleting a branch, or its expiry, erases the commits it owns, with their pins, except those up to the last fork of a branch created from it: the branch forked there comes to own them and takes the deleted one's fork and parent, and the other branches created from the deleted one have it as their parent.
+
 ### Trial branches
 
 1. When generation n boots in mode `trial` after a [generation switch](10-code.md#generation-switch), the store creates `trial/<n>` at the head of `main` unless one forked at or after generation n's install commit (`Generation.base` in [/sys/boot](13-tree.md#sysboot)) exists; creating it replaces one forked before that commit.
@@ -149,7 +157,7 @@ A [job](06-execution.md#jobs) writes to `job/<moniker>`. At its successful end, 
 
 ## Merges and conflicts
 
-`merge` brings a source branch's changes into a target branch, through a [View](09-authority.md#capability-kinds) on the target. Its base is the latest commit both share: the fork commit of the one created from the other, or the source head of their last merge. A node inside the View changed on one side since the base takes that side's value, and one changed on both sides to the same value keeps it; a record changed on both sides, with one type, merges field by field; any other pair of changes conflicts. A field merge compares the wire records key by key, recursing into records and maps and taking other values whole; a field changed on both sides to different values conflicts. The merged bytes are an encoded write, so a value its decoder rejects is a conflict. Dirs merge child by child; declarations, blobs and streams merge whole. Unversioned nodes are not merged: a fast-forward takes the source's with its head, a merge keeps the target's.
+`merge` brings a source branch's changes into a target branch, through a [View](09-authority.md#capability-kinds) on the target. Its base is the latest commit both share: the last their [lines](#lines) have in common, or the source head of their last merge, of either into the other. A node inside the View changed on one side since the base takes that side's value, and one changed on both sides to the same value keeps it; a record changed on both sides, with one type, merges field by field; any other pair of changes conflicts. A field merge compares the wire records key by key, recursing into records and maps and taking other values whole; a field changed on both sides to different values conflicts. The merged bytes are an encoded write, so a value its decoder rejects is a conflict. Dirs merge child by child; declarations, blobs and streams merge whole. Unversioned nodes are not merged: a fast-forward takes the source's with its head, a merge keeps the target's.
 
 A merge with conflicts fails with `conflict.merge`, commits nothing, and returns one `Conflict { path, field: Option[text::String], kind, base: Option[HashValue], source: Option[HashValue], target: Option[HashValue] }` per conflict, kind `Both`, `DeleteChange`, `KindChange`, `TypeChange` or `Invalid`, each with a [fix](18-link.md#errors-and-fixes) taking one side.
 
@@ -159,7 +167,7 @@ A merge with conflicts fails with `conflict.merge`, commits nothing, and returns
 
 `revert` writes a commit of kind `Revert` restoring each versioned node a commit changed, inside the [View](09-authority.md#capability-kinds), to its value in the commit's parent on its branch. When a commit after it on the branch changed the same node or field, compared as in a merge, it fails with `conflict.revert` and one `Conflict` per node, writing nothing. Reverting a commit no longer retained fails with `store.thinned`, naming the retained commit holding its changes.
 
-`diff` compares a subtree at two points, each a retained commit or a branch head, and returns `Edit { path, change, from: Option[HashValue], to: Option[HashValue], fields: mem::List[FieldEdit] }` in path order: `change` is `Added`, `Removed` or `Changed`, and each `FieldEdit { field: text::String, from: Option[mem::Bytes], to: Option[mem::Bytes] }` holds a differing record field's wire bytes. It skips every subtree both trees share, so its cost grows with the changes, not the tree.
+`diff` compares a subtree at two points, each a retained commit or a branch head, and returns `Edit { path, change, from: Option[HashValue], to: Option[HashValue], fields: mem::List[FieldEdit] }` in path order: `change` is `Added`, `Removed` or `Changed`, and each `FieldEdit { field: text::String, from: Option[mem::Bytes], to: Option[mem::Bytes] }` holds a differing record field's wire bytes. A dir added, removed or taking the place of a node of another kind gives its own edit, then those of the nodes it holds. It skips every subtree both trees share, so its cost grows with the changes, not the tree.
 
 ## Streams
 

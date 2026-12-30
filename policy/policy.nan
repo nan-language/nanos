@@ -12,6 +12,9 @@ const LISTING: u64 = 5
 /// The key of the keyed task reading whether the owner's record holds a key.
 const OWNING: u64 = 6
 
+/// The key of the keyed task checking the candidate policy of a request, plus the request's number.
+const JUDGING: u64 = 0x3_0000_0000
+
 /// The type of `policy`'s configuration record.
 const POLICY_CONFIG_TYPE: Str = "policy::PolicyConfig"
 
@@ -19,6 +22,8 @@ const POLICY_CONFIG_TYPE: Str = "policy::PolicyConfig"
 pub protocol Oversight {
     /// The decision of the subjects of a plan, at its preview or, when `at_apply`, at its apply.
     pub fn decide(subjects: mem::List[Subject], at_apply: bool) -> Verdict limits traceless
+    /// The code of the validity check `candidate` fails as the record of `/sys/policy` that `writer` writes, none when it is valid.
+    pub fn check(candidate: SignedPolicy, writer: ident::Principal) -> Option[text::Fixed[32]] limits traceless
     /// The rules matching `subject` and its decision.
     pub fn explain(subject: Subject) -> Explanation limits traceless
     /// The principals the policy trusts with code: its reviewers, sealers and builders, and whether it admits agent code to the shared space.
@@ -42,6 +47,8 @@ pub protocol Oversight {
     pub fn lost(subscription: u64, commits: u64) limits traceless
     /// The record of `/sys/policy` was checked for the machine `machine`: `policy` when it is valid, else the code of the check it failed.
     fn checked(outcome: Checked, read: u64, machine: Array[u8, 16]) limits traceless
+    /// The policy the request `request` had checked was judged, which `reply` answers.
+    fn judged(request: u64, reply: mem::Bytes) limits traceless
     /// `/sys/approvals` holds approvals numbered below `next`.
     fn listed(next: u64) limits traceless
     /// Whether the owner's record holds a key, the machine being claimed.
@@ -83,9 +90,10 @@ pub closed enum Checked derives Render, Encode {
     Invalid(code: text::String)
 } Checked
 
-/// The payload of `policy.changed`: the version accepted.
+/// The payload of `policy.changed`: the version accepted, and the commit that wrote it.
 pub closed struct PolicyChanged derives Render, Encode {
     pub version: u64
+    pub commit: ident::CommitId
 } PolicyChanged
 
 /// The payload of `policy.invalid`: the code of the check the record failed.
@@ -111,7 +119,7 @@ pub open struct Env derives Send {
     alloc: mem::Alloc
 } Env
 
-/// The state of `policy`: the policy it decides by, whether it accepted it or decides by `locked` for want of one, the commit that wrote the record the latest check read, and the machine id it checked it for; the approvals pending or allowed, the number of the next, whether it counted those of `/sys/approvals`, the asks of the last hour, and the proposals whose facts a keyed task weighs; the approval records waiting for their write with the replies and events held for it, whether a write is under way, and whether the owner's record holds a key.
+/// The state of `policy`: the policy it decides by, whether it accepted it or decides by `locked` for want of one, the commit that wrote the record the latest check read, and the machine id it checked it for; the approvals pending or allowed, the number of the next, whether it counted those of `/sys/approvals`, the asks of the last hour, and the proposals whose facts a keyed task weighs; the approval records waiting for their write with the replies and events held for it, whether a write is under way, whether the owner's record holds a key, and the first uses its rules allowed.
 pub closed struct Overseer derives Render, Encode {
     pub policy: Policy
     pub accepted: bool
@@ -127,6 +135,7 @@ pub closed struct Overseer derives Render, Encode {
     pub told: mem::List[Told]
     pub writing: bool
     pub claimed: bool
+    pub firsts: FirstUses
 } Overseer
 
 impl Overseer: sys::Component[Env, Oversight]
@@ -154,7 +163,7 @@ pub fn Env.of(
 
 pub fn Overseer.start(mut env: Env) -> Overseer {
     let alloc = env.alloc
-    return Overseer(policy: Preset.Locked.policy(version: 0, machine: Array[u8, 16].filled(0), alloc), accepted: false, read: 0, machine: Array[u8, 16].filled(0), approvals: mem::List.empty(alloc), next_approval: 1, counted: false, asks: mem::List.empty(alloc), proposing: mem::List.empty(alloc), outgoing: mem::List.empty(alloc), replies: mem::List.empty(alloc), told: mem::List.empty(alloc), writing: false, claimed: false)
+    return Overseer(policy: Preset.Locked.policy(version: 0, machine: Array[u8, 16].filled(0), alloc), accepted: false, read: 0, machine: Array[u8, 16].filled(0), approvals: mem::List.empty(alloc), next_approval: 1, counted: false, asks: mem::List.empty(alloc), proposing: mem::List.empty(alloc), outgoing: mem::List.empty(alloc), replies: mem::List.empty(alloc), told: mem::List.empty(alloc), writing: false, claimed: false, firsts: FirstUses.none(alloc))
 } Overseer.start
 
 /// Draws the machine id when its configuration holds none, then checks the record of `/sys/policy` and subscribes to its changes, from a keyed task; lists `/sys/approvals` from another, drops the replies and the proposals being weighed an earlier incarnation held, writes the records it left unwritten, expires the approvals whose time passed, and publishes its summary.
@@ -205,13 +214,54 @@ pub fn Overseer.decide(
     mut env: Env,
     mut cx: sys::Cx[Oversight],
     ) -> Verdict {
-    return self.policy.decide(subjects, now: env.wall.now(env.clock), alloc: env.alloc)
+    let now = env.wall.now(env.clock)
+    let verdict = self.policy.decide(subjects, firsts: self.firsts, now, alloc: env.alloc)
+    if at_apply and (verdict.decision == Decision.Allow or verdict.decision == Decision.Notify) {
+        mut self.firsts.note(subjects, policy: self.policy, now, alloc: env.alloc)
+    }
+    return verdict
 } Overseer.decide
+
+/// Checks `candidate` from a keyed task, as `validity` does a record of `/sys/policy` that `writer` writes.
+pub fn Overseer.check(
+    mut self,
+    take candidate: SignedPolicy,
+    take writer: ident::Principal,
+    mut env: Env,
+    mut cx: sys::Cx[Oversight],
+    ) -> Option[text::Fixed[32]] {
+    let refused = Some(text::Fixed[32].of("schema.invalid"))
+    let Some(request) = mut cx.postpone() else {
+        return refused
+    }
+    let reader = Checking.of(env, accepted: self.accepted_version())
+    let machine = self.machine
+    let alloc = env.alloc
+    mut cx.spawn(key: JUDGING + request, run: fn[take candidate, take writer](out: sys::Outbox[Oversight]) fails task::Cancelled uses wait limits stack 32_768 {
+        let outcome: Result[Option[text::Fixed[32]], Never] = Ok(try await reader.validity(candidate, machine, writer: Some(take writer)))
+        var bytes = mem::Bytes.empty(alloc)
+        mem::wire::Codec[Result[Option[text::Fixed[32]], Never]].encode(outcome, out: mut bytes)
+        discard attempt await out.judged(request, reply: take bytes)
+    })
+    return refused
+} Overseer.check
+
+/// Answers the request `request` with `reply`, the code the policy it had checked fails.
+fn Overseer.judged(
+    mut self,
+    take request: u64,
+    take reply: mem::Bytes,
+    mut env: Env,
+    mut cx: sys::Cx[Oversight],
+    ) {
+    mut cx.cancel(key: JUDGING + request)
+    discard attempt mut cx.reply(request, reply: sys::Encoded(bytes: take reply, handles: mem::List.empty(env.alloc)))
+} Overseer.judged
 
 pub fn Overseer.explain(mut self, take subject: Subject, mut env: Env, mut cx: sys::Cx[Oversight]) -> Explanation {
     let now = env.wall.now(env.clock)
-    let verdict = self.policy.decide_one(subject, now, alloc: env.alloc)
-    return Explanation(rules: self.policy.explain(subject, now, alloc: env.alloc), decision: verdict.decision)
+    let verdict = self.policy.decide_one(subject, firsts: self.firsts, now, alloc: env.alloc)
+    return Explanation(rules: self.policy.explain(subject, firsts: self.firsts, now, alloc: env.alloc), decision: verdict.decision)
 } Overseer.explain
 
 pub fn Overseer.trust(mut self, mut env: Env, mut cx: sys::Cx[Oversight]) -> Trust {
@@ -351,7 +401,7 @@ fn Overseer.checked(
     let alloc = env.alloc
     match outcome {
         Checked.Valid(policy: policy) => {
-            let changed = PolicyChanged(version: policy.version)
+            let changed = PolicyChanged(version: policy.version, commit: ident::CommitId(number: read))
             self.policy = policy
             self.accepted = true
             let accepted = self.policy.hash(alloc)
@@ -447,15 +497,15 @@ fn Checking.check(self, machine: Array[u8, 16], out: sys::Outbox[Oversight]) fai
         discard attempt await out.checked(outcome: Checked.Invalid(code: text::String.of("schema.invalid", alloc)), read: node.version.number, machine)
         return
     }
-    let outcome = match try await self.validity(signed, machine) {
+    let outcome = match try await self.validity(signed, machine, writer: None) {
         Some(code) => Checked.Invalid(code: text::String.of(code.as_str(), alloc))
         None => Checked.Valid(policy: take signed.policy)
     }
     discard attempt await out.checked(take outcome, read: node.version.number, machine)
 } Checking.check
 
-/// The code of the first validity check `signed` fails for the machine `machine`, `None` when it passes them all: its signature by the owner key, unless it is the genesis record's policy or the boot is in `dev` mode; a version above the one accepted and the machine id, the genesis policy excepted; patterns that parse; no approver, reviewer or sealer glob that can match an agent or an instance; and on a machine without `iommu`, no `autonomous` preset and no agent code in the shared space.
-fn Checking.validity(self, signed: SignedPolicy, machine: Array[u8, 16]) -> Option[text::Fixed[32]] fails task::Cancelled uses wait {
+/// The code of the first validity check `signed` fails for the machine `machine`, `None` when it passes them all: its signature by the owner key, unless it is the genesis record's policy or the boot is in `dev` mode and `writer`, when it names who writes it, is `owner`; a version above the one accepted and the machine id, the genesis policy excepted; and those of `refusal_of`.
+fn Checking.validity(self, signed: SignedPolicy, machine: Array[u8, 16], take writer: Option[ident::Principal]) -> Option[text::Fixed[32]] fails task::Cancelled uses wait {
     let alloc = self.alloc
     let policy = signed.policy
     let genesis = is_genesis(signed, alloc)
@@ -464,7 +514,11 @@ fn Checking.validity(self, signed: SignedPolicy, machine: Array[u8, 16]) -> Opti
         }
         Some(false) => return Some(text::Fixed[32].of("auth.bad-signature"))
         None => {
-            if not genesis and not self.dev {
+            let owned = match writer {
+                Some(principal) => principal.text.as_str() == "owner"
+                None => true
+            }
+            if not genesis and not (self.dev and owned) {
                 return Some(text::Fixed[32].of("auth.bad-signature"))
             }
         }

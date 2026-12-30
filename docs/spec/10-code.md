@@ -179,6 +179,7 @@ pub closed struct Program derives Encode {
     pub input: Option[HashValue] // schema hashes of a typed main
     pub output: Option[HashValue]
     pub class: sys::Reversibility // the class its digest declares
+    pub host: bool // whether it is a host-compatible entry
 } Program
 
 pub closed struct Escape derives Encode {

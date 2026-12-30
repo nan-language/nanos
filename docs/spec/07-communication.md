@@ -19,6 +19,7 @@ The **protocol hash** covers each operation's name, kind and head, the schema ha
 A **port** is a `nanos::Port[P]`: a Copy capability that sends messages of protocol `P` to one instance (requires [N27](22-nan.md#n27)). It holds its target instance, its protocol, an operation mask over `P`'s operations other than internal ones, and the credit of [Credits](#credits).
 
 - The runner mints a port for each wire when it builds an Env, and for each `Port` grant that `grants` names. A wire mints its port only when the instance or the principal it acts for holds a grant covering the wire's target; a plan writing a wire that no grant covers is refused (`auth.denied`) ([Env construction](09-authority.md#env-construction)). Such a port is a **minted port**. A port derived from it by attenuation, or copied from it, shares its minted port. A wire's minted port lasts as long as the wire: an Env rebuilt with the wire unchanged holds the same minted port.
+- The mask of a minted port to a base instance lacks the operations that [base instances](20-base.md#common-rules) gives to other holders than the port's instance.
 - A port names an instance, not a moniker. When the instance is removed, its ports never reach an instance created again under its moniker.
 - `Port.only(operations)` attenuates: it returns a port whose mask holds only the operations it is given that the port's mask holds ([NaN 14 §Attenuation](https://github.com/nan-language/nan/blob/main/docs/spec/14-authority.md#attenuation)). Ports attenuate only by mask; an expiry is a scheduled revocation ([revocation](09-authority.md#revocation)).
 - Changing or removing a wire, or revoking a grant, revokes its minted port, and with it every port derived or copied from that port, in every instance holding one.
@@ -41,7 +42,7 @@ The **compatibility check** of a wire holds when its client and server protocols
 2. The server's argument schema tree accepts the client's ([NaN 29 §Encode class](https://github.com/nan-language/nan/blob/main/docs/spec/29-identity-versioning.md#encode-class)), and the client's result and failure schema trees accept the server's.
 3. The server's reversibility bound is at most the client's.
 
-The check runs when a plan writes a wire, when the runner builds an Env, and when either end changes bundle or component; it never runs per message. A plan whose wire fails it, or whose mask names an operation the client protocol lacks or keeps internal, is refused (`port.incompatible`); a start fails the same way ([starting](06-execution.md#starting)). Admission applies the check to the wires of every instance of a bundle it admits ([admission](10-code.md#admission)).
+The check runs when a plan writes a wire, when the runner builds an Env, and when either end changes bundle or component; it never runs per message. A plan whose wire fails it, or whose mask names an operation the client protocol lacks, keeps internal or that the target gives to other holders, is refused (`port.incompatible`); a start fails the same way ([starting](06-execution.md#starting)). A wire to a role has the device protocol of the role as server protocol ([device protocols](15-devices.md#device-protocols)). Admission applies the check to the wires of every instance of a bundle it admits ([admission](10-code.md#admission)).
 
 ## Sends
 

@@ -6,6 +6,9 @@ const CHILD_SEGMENT: usize = 24
 /// A child's lifetime when its delegation and `/sys/config/auth` name none, in hours.
 const CHILD_EXPIRY_H: u32 = 24
 
+/// The commits a delegation tries while others give grants the numbers it chose.
+const DELEGATION_TRIES: u32 = 8
+
 /// What `delegate` takes: the last segment of the child's name, `c<n>` when absent, its grants, its session's budget, and its lifetime in seconds.
 pub closed struct Delegation derives Render, Encode {
     pub child: Option[text::String]
@@ -39,6 +42,13 @@ struct Delegated {
     expires: ident::WallTime
     seed: Array[u8, 32]
 } Delegated
+
+/// The payload of `auth.delegated`.
+pub closed struct ChildDelegated derives Render, Encode {
+    pub child: ident::Principal
+    pub delegator: ident::Principal
+    pub expires: ident::WallTime
+} ChildDelegated
 
 /// `delegate <delegation>`: a keyed task creates the child of the session's principal, a human, an agent or a child, and prints `principal <name>, expires` and `credential <name>, seed`.
 fn Linker.delegate(
@@ -78,15 +88,16 @@ fn Linker.delegate(
         return
     }
     let acting = ident::SessionId(boot: self.boot(), number: session)
-    let origins = self.taint_of(delegator, alloc)
     let now = env.wall.now(env.clock)
+    let origins = self.taint_of(session, principal: delegator, now_utc: now.utc_ns, alloc)
     let tree = env.tree
     let keys = env.keys
+    let oversight = env.oversight
     let events = env.events
     let failed = self.running[at].block(Verdict.Failed, alloc)
     let answered = self.running[at].block(Verdict.Ok, alloc)
     mut cx.spawn(key: self.key_of(number), run: fn[take delegation, take held, take origins, take failed, take answered](out: sys::Outbox[LinkSession]) fails task::Cancelled uses wait limits stack 65_536 {
-        match try await delegated(tree, keys, events, take delegation, holding: take held, session: acting, take origins, now, alloc) {
+        match try await delegated(tree, keys, oversight, events, take delegation, holding: take held, session: acting, take origins, now, alloc) {
             Ok(child) => {
                 discard attempt await out.responded(number, block: child_block(take answered, child, alloc))
             }
@@ -115,10 +126,11 @@ fn child_block(take block: Block, child: Delegated, alloc: mem::Alloc) -> Block 
 /// Whether `principal` may delegate: a `human.*` or `agent.*` principal or one of their children.
 fn delegates(principal: Str) -> bool = principal.starts_with("human.") or principal.starts_with("agent.")
 
-/// Creates in one commit, acting for the delegator `holding` holds in its session `session` with the origins `origins`, the child `delegation` describes at the wall time `now`: its principal record holding the public key `keys` issues, `/data/<delegator>/inbox/<child>`, and its grants, then adds the audit entry `delegate`.
+/// Creates in one commit, once the policy lets it through `oversight`, acting for the delegator `holding` holds in its session `session` with the origins `origins`, the child `delegation` describes at the wall time `now`: its principal record holding the public key `keys` issues, `/data/<delegator>/inbox/<child>`, and its grants, then adds the audit entry `delegate`.
 fn delegated(
     tree: store::service::View,
     keys: os::Port[keys::Keys],
+    oversight: os::Port[policy::Oversight],
     events: journal::Source,
     take delegation: Delegation,
     take holding: Holding,
@@ -131,6 +143,12 @@ fn delegated(
     let ChildName(child: child, segment: segment) = match try await child_name(tree, delegator, named: delegation.child, alloc) {
         Ok(found) => found
         Err(failure) => return Err(take failure)
+    }
+    let subject = request_subject(holding.principal, operations: one_text("delegate", alloc), objects: one_text(child.text.as_str(), alloc), tainted: origins.len() > 0, alloc)
+    match try await request_refusal(take subject, oversight, events, alloc) {
+        Some(failure) => return Err(take failure)
+        None => {
+        }
     }
     let expires_ns = try await child_expiry(tree, delegation, delegator, now, alloc)
     var call = sys::Encoded.empty(alloc)
@@ -145,24 +163,81 @@ fn delegated(
     mut inbox.append(delegator)
     mut inbox.append("/inbox/")
     mut inbox.append(segment.as_str())
-    let base = match try await node_at(tree, path: "/sys/grants", alloc) {
+    let acted_under = labels_of(origins, alloc)
+    let acting = match first attempt await acting_on(tree, branch: RUNNING_BRANCH, principal: ident::Principal(text: holding.principal.text), session, take origins, alloc) {
+        Ok(view) => view
+        Err(store::service::ViewError.Cancelled(cancelled)) => fail cancelled
+        Err(failed) => return Err(Failure.of(failed.code().as_str(), subject: "/sys/principals", alloc))
+    }
+    let record = os::PrincipalRecord(key: Some(issued.key), former: mem::List.empty(alloc), parent: Some(ident::Principal(text: holding.principal.text)), expires_utc_ns: Some(expires_ns))
+    var created: Option[Created] = None
+    var tries: u32 = 0
+    while created.is_none() {
+        if tries == DELEGATION_TRIES {
+            return Err(Failure.of("conflict.expect", subject: "/sys/grants", alloc))
+        }
+        tries += 1
+        created = match try await created_child(acting, delegation, holding, child, record, inbox: inbox.as_str(), now_utc: now.utc_ns, alloc) {
+            Ok(done) => done
+            Err(failure) => return Err(take failure)
+        }
+    }
+    let Some(made) = created else {
+        return Err(Failure.of("conflict.expect", subject: "/sys/grants", alloc))
+    }
+    let Created(effect: written, grants: granted) = made
+    discard try await events.audit(journal::Audited(principal: ident::Principal(text: holding.principal.text), session: Some(session), taint: take acted_under, operation: text::String.of("delegate", alloc), plan: None, rule: None, approval: None, effect: written, result: journal::AuditResult.Ok), alloc)
+    for each in take granted {
+        let Held(number: number, grant: grant) = each
+        try await events.emit("auth.granted", severity: journal::Severity.Notice, payload: take grant.given(number), alloc)
+    }
+    try await events.emit("auth.delegated", severity: journal::Severity.Notice, payload: ChildDelegated(child: ident::Principal(text: child.text), delegator: ident::Principal(text: holding.principal.text), expires: ident::WallTime(utc_ns: expires_ns, uncertainty_ns: now.uncertainty_ns)), alloc)
+    return Ok(Delegated(child: take child, expires: ident::WallTime(utc_ns: expires_ns, uncertainty_ns: now.uncertainty_ns), seed: issued.seed))
+} delegated
+
+/// The grants a delegation gave its child, and the hash of their encodings.
+struct Created {
+    effect: ident::HashValue
+    grants: mem::List[Held]
+} Created
+
+/// Commits through `acting` the record `record` of the child `child`, its inbox `inbox` and the grants `delegation` of the principal of `holding` gives it, numbered after the highest a grant ever had; the grants with their hash, `None` when another commit gave a grant one of their numbers meanwhile, or `auth.name-taken` when the child exists.
+fn created_child(
+    acting: store::service::View,
+    delegation: Delegation,
+    holding: Holding,
+    child: ident::Principal,
+    record: os::PrincipalRecord,
+    inbox: Str,
+    now_utc: i64,
+    alloc: mem::Alloc,
+    ) -> Result[Option[Created], Failure] fails task::Cancelled uses wait {
+    let base = match try await node_at(acting, path: "/sys/grants", alloc) {
         Ok(Some(node)) => node.subtree.value_or(node.version)
         Ok(None) => ident::CommitId(number: 0)
         Err(failure) => return Err(take failure)
     }
-    let held = match try await grants_of(tree, alloc) {
+    let Numbering(highest: highest, version: version) = match try await numbering(acting, alloc) {
         Ok(found) => found
         Err(failure) => return Err(take failure)
     }
-    let granted = match child_grants(take delegation, holding, take held, child, inbox: inbox.as_str(), expires_ns, granted_by: base, now_utc: now.utc_ns, alloc) {
+    let held = match try await grants_of(acting, alloc) {
         Ok(found) => found
         Err(failure) => return Err(take failure)
     }
+    let Some(asked) = duplicate(delegation, alloc) else {
+        return Err(Failure.of("request.invalid-operand", subject: child.text.as_str(), alloc))
+    }
+    let granted = match child_grants(take asked, holding, take held, highest, child, inbox, expires_ns: record.expires_utc_ns.value_or(now_utc), granted_by: base, now_utc, alloc) {
+        Ok(found) => found
+        Err(failure) => return Err(take failure)
+    }
+    let path = principal_path(child.text.as_str(), alloc)
     var writes = mem::List[store::Write].empty(alloc)
     var recorded = mem::Bytes.empty(alloc)
-    mem::wire::Codec[os::PrincipalRecord].encode(os::PrincipalRecord(key: Some(issued.key), former: mem::List.empty(alloc), parent: Some(ident::Principal(text: holding.principal.text)), expires_utc_ns: Some(expires_ns)), out: mut recorded)
-    mut writes.push(store::Write.Put(path: ident::Path(text: principal_path(child.text.as_str(), alloc)), value: store::Value.Record(type: store::TypeRef.of("os::PrincipalRecord", schema: mem::wire::Codec[os::PrincipalRecord].schema_hash(), alloc), bytes: take recorded, secret: false)))
-    mut writes.push(store::Write.Make(path: ident::Path(text: take inbox), declaration: store::Declaration.Dir(store::DirDecl(element: None, ephemeral: false, secret: false, numbered: false, keep: None))))
+    mem::wire::Codec[os::PrincipalRecord].encode(record, out: mut recorded)
+    mut writes.push(store::Write.Put(path: ident::Path(text: text::String.of(path.as_str(), alloc)), value: store::Value.Record(type: store::TypeRef.of("os::PrincipalRecord", schema: mem::wire::Codec[os::PrincipalRecord].schema_hash(), alloc), bytes: take recorded, secret: false)))
+    mut writes.push(store::Write.Make(path: ident::Path(text: text::String.of(inbox, alloc)), declaration: store::Declaration.Dir(store::DirDecl(element: None, ephemeral: false, secret: false, numbered: false, keep: None))))
     var effect = mem::Bytes.empty(alloc)
     for each in granted {
         var bytes = mem::Bytes.empty(alloc)
@@ -170,24 +245,23 @@ fn delegated(
         mut effect.append(bytes.view())
         mut writes.push(store::Write.Put(path: ident::Path(text: grant_path(each.number, alloc)), value: store::Value.Record(type: store::TypeRef.of("os::Grant", schema: mem::wire::Codec[os::Grant].schema_hash(), alloc), bytes: take bytes, secret: false)))
     }
-    var absent = mem::List[store::Expect].empty(alloc)
-    mut absent.push(store::Expect(path: ident::Path(text: principal_path(child.text.as_str(), alloc)), version: store::Version.Absent))
-    let acting = match first attempt await acting_on(tree, branch: RUNNING_BRANCH, principal: ident::Principal(text: holding.principal.text), session, take origins, alloc) {
-        Ok(view) => view
-        Err(store::service::ViewError.Cancelled(cancelled)) => fail cancelled
-        Err(failed) => return Err(Failure.of(failed.code().as_str(), subject: "/sys/principals", alloc))
-    }
-    let transaction = store::Transaction(base: None, reads: mem::List.empty(alloc), expects: take absent, writes: take writes, key: None, plan: None, intent: None)
+    var expects = mem::List[store::Expect].empty(alloc)
+    mut expects.push(store::Expect(path: ident::Path(text: text::String.of(path.as_str(), alloc)), version: store::Version.Absent))
+    mut expects.push(store::Expect(path: ident::Path(text: text::String.of(store::service::NUMBERED_PATH, alloc)), version: take version))
+    let transaction = store::Transaction(base: None, reads: mem::List.empty(alloc), expects: take expects, writes: take writes, key: None, plan: None, intent: None)
     match first attempt await acting.commit(take transaction, typed: true, alloc) {
-        Ok(_) => {
-        }
+        Ok(_) => return Ok(Some(Created(effect: ident::HashValue.of_content(effect.view()), grants: take granted)))
         Err(store::service::ViewError.Cancelled(cancelled)) => fail cancelled
-        Err(store::service::ViewError.Failed(store::service::Failure.ConflictExpect)) => return Err(Failure.of("auth.name-taken", subject: child.text.as_str(), alloc))
+        Err(store::service::ViewError.Failed(store::service::Failure.ConflictExpect)) => {
+        }
         Err(failed) => return Err(Failure.of(failed.code().as_str(), subject: child.text.as_str(), alloc))
     }
-    discard try await events.audit(journal::Audited(principal: ident::Principal(text: holding.principal.text), session: Some(session), taint: mem::List.empty(alloc), operation: text::String.of("delegate", alloc), plan: None, rule: None, approval: None, effect: ident::HashValue.of_content(effect.view()), result: journal::AuditResult.Ok), alloc)
-    return Ok(Delegated(child: take child, expires: ident::WallTime(utc_ns: expires_ns, uncertainty_ns: now.uncertainty_ns), seed: issued.seed))
-} delegated
+    return match try await node_at(acting, path: path.as_str(), alloc) {
+        Ok(None) => Ok(None)
+        Ok(Some(_)) => Err(Failure.of("auth.name-taken", subject: child.text.as_str(), alloc))
+        Err(failure) => Err(take failure)
+    }
+} created_child
 
 /// When the child `delegation` creates for `delegator` at the wall time `now` expires: after its lifetime, by default `/sys/config/auth`'s, and at or before its delegator's expiry.
 fn child_expiry(
@@ -218,11 +292,12 @@ fn child_expiry(
     }
 } child_expiry
 
-/// The grants of the child `child` that `delegation` describes, numbered after the grants `held`, granted at the commit `granted_by`, each expiring at `expires_ns` at the latest: its session grant, descending from the delegator's, the grant writing its inbox `inbox`, descending from a grant of the delegator covering it, and the delegation's grants; each must descend from a grant the delegator `holding` holds that is live at the UTC time `now_utc` and lie within it.
+/// The grants of the child `child` that `delegation` describes, numbered after `highest`, the highest number a grant ever had, and those of the grants `held`, granted at the commit `granted_by`, each expiring at `expires_ns` at the latest: its session grant, descending from the delegator's, the grant writing its inbox `inbox`, descending from a grant of the delegator covering it, and the delegation's grants; each must descend from a grant the delegator `holding` holds that is live at the UTC time `now_utc` and lie within it.
 fn child_grants(
     take delegation: Delegation,
     holding: Holding,
     take held: mem::List[Held],
+    highest: u64,
     child: ident::Principal,
     inbox: Str,
     expires_ns: i64,
@@ -240,7 +315,7 @@ fn child_grants(
     var inbox_rights = mem::Set[os::Right].empty(alloc)
     discard mut inbox_rights.insert(os::Right.Write)
     var inbox_grant = os::Grant(holder: ident::Principal(text: child.text), object: os::Object.Tree(prefix: ident::Path(text: text::String.of(inbox, alloc)), branch: text::String.of(RUNNING_BRANCH, alloc)), rights: take inbox_rights, caveats: expiring(expires_ns), parent: None, granted_by: granted_by)
-    let Some(covering) = holding.grants.position(fn(each: Held) => inbox_grant.within(parent: each.grant)) else {
+    let Some(covering) = holding.grants.position(fn(each: Held) => each.live(now_utc) and inbox_grant.within(parent: each.grant)) else {
         return Err(Failure.of("auth.not-within", subject: inbox, alloc).expecting("a grant of the delegator covering the inbox", found: "none", alloc))
     }
     inbox_grant.parent = Some(holding.grants[covering].number)
@@ -269,12 +344,18 @@ fn child_grants(
         if known[parent].grant.holder != holding.principal {
             return Err(Failure.of("auth.not-holder", subject: grant_path(known[parent].number, alloc).as_str(), alloc))
         }
+        match second_session(grant, held: known, alloc) {
+            Some(failure) => return Err(take failure)
+            None => {
+            }
+        }
         match within_parent(grant, held: known, parent, alloc) {
             Some(failure) => return Err(take failure)
             None => {
             }
         }
-        mut known.push(Held(number: next_number(known), grant: take grant))
+        let number = next_number(known, highest)
+        mut known.push(Held(number: number, grant: take grant))
     }
     var numbered = mem::List[Held].empty(alloc)
     while known.len() > before {

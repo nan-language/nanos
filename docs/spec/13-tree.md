@@ -35,6 +35,8 @@ Every write below `/sys` is a serializable commit recorded in history ([11-store
 | `/sys/schedule/<id>` | record: a [timed plan](14-changes.md#timed-plans) | `link` | `link` |
 | `/sys/boot` | record `BootState` | `boot` | `boot`, `link` |
 
+The steps `write` and `delete` change no node of `/sys/principals`, `/sys/code`, `/sys/approvals`, `/sys/plans`, `/sys/outbox`, `/sys/schedule` or `/sys/boot`, nor `/sys` or `/sys/grants` themselves (`auth.denied`), but for the deletion of a [principal](09-authority.md#principals)'s record; a `revert` brings back no approval, no plan's record and no outbox entry.
+
 ### /sys/config
 
 These configuration records have the types their owning chapters define:
@@ -79,7 +81,7 @@ The **system definition** is the content of `/sys` on the running branch. `/sys/
 
 ## /state
 
-`/state/<moniker>` holds what the runner writes for one instance, as the instance's principal. Its nodes are unversioned, and [06-execution.md](06-execution.md#checkpoints) sets how many of each the runner keeps:
+`/state/<moniker>` holds what the runner writes for one instance, as the instance's principal, and what some base instances keep for themselves. Its nodes are unversioned, and [06-execution.md](06-execution.md#checkpoints) sets how many of each the runner keeps:
 
 | Path | Kind |
 | --- | --- |
@@ -90,6 +92,9 @@ The **system definition** is the content of `/sys` on the running branch. `/sys/
 | `stdout`, `stderr` | streams of a job's output |
 | `labels` | record: the instance's ingress labels ([19-oversight.md](19-oversight.md#origin-sets)) |
 | `recording` | blob: the instance's last flight recording ([17-observability.md](17-observability.md#flight-recorders)) |
+| `principals/<principal>` | of `link`, a record per principal: what its sessions received, extracted and spent ([19-oversight.md](19-oversight.md#growth-and-sharing)) |
+| `spending` | of `store`, a record: the bytes written through each budgeted `Tree` grant on the current UTC day ([09-authority.md](09-authority.md#caveats)) |
+| `grants` | of `store`, a record: the highest number a grant had ([09-authority.md](09-authority.md#grants)) |
 
 `restore-checkpoint` and `redeliver` ([14-changes.md](14-changes.md#steps)) name a child of `checkpoint` or `dead` by its number. `/state/keys` holds the state of `keys`, which no grant reaches but that of `keys` itself ([09-authority.md](09-authority.md#grants)).
 
@@ -169,7 +174,7 @@ Jobs are instances and appear under `/live/instances`. An [account](08-schedulin
 
 `Account`: `cpu_ns: u64`; `wakeups: u64`; `io_bytes: u64`; `energy_mj: u64`; `throttled: bool`, its energy budget spent ([08-scheduling.md](08-scheduling.md#energy)); `class`, its CPU class; `charge`, `peak` and `limit`, each `u64`, its cell ([05-memory.md](05-memory.md#cells-and-limits)).
 
-`LiveSecurity`: `rollback`, `protected` or `unprotected` ([03-boot.md](03-boot.md#floor-and-owner-key-storage)); `loader`, `production` or `development` ([03-boot.md](03-boot.md#development-loader)); `secure_boot: bool`; `measured: bool`; `dma`, `confined` or `unconfined`; `isolated_spaces: bool`; `keys`, `isolated` or `unconfined`; `key_storage`, `tpm` or `software` ([09-authority.md](09-authority.md#keys-on-the-machine)); `link_keys: { x25519: mem::Bytes, ed25519: mem::Bytes }`, the public halves of the link key ([16-network.md](16-network.md#network-transports-of-the-link)); `audit`, `intact` or `broken`, and `audit_key: mem::Bytes`, the audit public key ([17-observability.md](17-observability.md#audit-chain)); `volume`, `encrypted` or `plain` ([12-store-format.md](12-store-format.md#volumes)). Each field's protected value is the one named before the other.
+`LiveSecurity`: `rollback`, `protected` or `unprotected` ([03-boot.md](03-boot.md#floor-and-owner-key-storage)); `loader`, `production` or `development` ([03-boot.md](03-boot.md#development-loader)); `secure_boot: bool`; `measured: bool`; `dma`, `confined` or `unconfined`; `isolated_spaces: bool`; `keys`, `isolated` or `unconfined`; `key_storage`, `tpm`, `software` or `locked` ([09-authority.md](09-authority.md#keys-on-the-machine)); `link_keys: { x25519: mem::Bytes, ed25519: mem::Bytes }`, the public halves of the link key ([16-network.md](16-network.md#network-transports-of-the-link)); `audit`, `intact` or `broken`, and `audit_key: mem::Bytes`, the audit public key ([17-observability.md](17-observability.md#audit-chain)); `volume`, `encrypted` or `plain` ([12-store-format.md](12-store-format.md#volumes)). Each field's protected value is the one named before the other.
 
 `LiveBoot` ([03-boot.md](03-boot.md#handoff-record)): `generation: u64`; `mode`; `slot: Option[text::String]`, the `name` of the booted slot, `a` or `b`, none when the machine booted the recovery generation or a development image; `boot_counter: u64`; `loader: u32`, the loader version; `floor: u64`; `loader_entry` and `kernel_entry: u64`, the time-stamp counter at the loader's entry, from the handoff record, and at the kernel's; `counter_hz: u64`, that counter's measured frequency; `support: HashValue`, the hash of the support-routine table the running kernel image exports ([bundle file](10-code.md#bundle-file); requires [N45](22-nan.md#n45)); `previous`, `healthy` or `unhealthy`; `failures: mem::List[text::String]`, the candidates the loader gave up, with their codes.
 

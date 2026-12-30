@@ -10,7 +10,7 @@ A **base instance** is an instance whose component is linked into the [kernel im
 - They run in the shared space, except `keys`, which runs alone in an isolated space ([placement](09-authority.md#placement)).
 - Their restart policy is `permanent` ([restarts](06-execution.md#restarts)).
 - They update like any instance ([live update](10-code.md#live-update)) and all run in recovery mode ([recovery](03-boot.md#recovery)).
-- A session reaches an operation as `call <moniker> <operation>(<args>)`, a one-step plan the policy decides ([evaluation](19-oversight.md#evaluation)); an operation the tables give a holder is masked off every other port ([ports](07-communication.md#ports)). A name naming nothing fails with `request.unknown-name` ([requests](18-link.md#requests)), which the tables omit.
+- A session reaches an operation as `call <moniker> <operation>(<args>)`, a one-step plan the policy decides ([evaluation](19-oversight.md#evaluation)); an operation the tables give a holder is masked off every other port ([ports](07-communication.md#ports)) and refused to sessions (`auth.denied`), but for `enroll` of `keys`, which `link` calls for them. An operation that one base instance alone calls of another, as `store` asks `devices` for its volume, is held by its caller and stays out of the tables. A name naming nothing fails with `request.unknown-name` ([requests](18-link.md#requests)), which the tables omit.
 
 | Moniker | Does | Durability | Start | Idle cost |
 | --- | --- | --- | --- | --- |
@@ -23,7 +23,7 @@ A **base instance** is an instance whose component is linked into the [kernel im
 | `policy` | decisions and approvals | `checkpointed` | step 6 | one timer per pending approval |
 | `boot` | generations and the boot record | `volatile` | step 7 | none |
 | `net` | the network stack and vsock, on a machine with `nic` or a vsock device | `checkpointed` | step 9 | the timers of [address configuration](16-network.md#address-configuration) |
-| `link` | the link | `checkpointed` | step 9 | one timer per detached session and per awaited expiry |
+| `link` | the link | `volatile` | step 9 | one timer per detached session and per awaited expiry |
 | `console` | the human's console | `volatile` | step 9 | none |
 | `admission` | admission and lowering | `volatile` | lazy | none |
 | `clock` | wall time | `volatile` | lazy | the polls of its network time sources |
@@ -76,6 +76,8 @@ Access to the boot volume, with the operations of [the fat component](15-devices
 
 The store ([The store](11-store.md)) on its volume ([Store format](12-store-format.md)), with the operations of [the Store protocol](11-store.md#the-store-protocol); the link's reading verbs read through it. Wiring: the `store-volume` role ([placement](12-store-format.md#placement)); the `KeyUse` purposes `volume`, which unseals an encrypted volume's key ([volumes](12-store-format.md#volumes)), and `node` ([keys on the machine](09-authority.md#keys-on-the-machine)); `sys::Random` for the seeds of secret records ([secret records](11-store.md#secret-records)); a port to `journal`.
 
+Sessions call `stats`, `branch`, `delete_branch`, `keep_branch`, `merge`, `pin`, `unpin`, `scrub`, `gc` and `erase` of it (`request.invalid-operand` for another): the link's verbs and plan steps do the rest. `link` gives a call the View it arrives through, over the subtree of the session's grant with `admin` on the running branch, or, for `erase`, of its grant with `write` on the path; the call writes its other arguments, a View among them as the name of its branch. A reply prints without the capabilities it holds.
+
 ## `keys`
 
 Keys and signatures ([keys and signatures](09-authority.md#keys-and-signatures)). Besides the `KeyUse` purposes `handshake`, `anchor`, `node` and `volume` of [keys on the machine](09-authority.md#keys-on-the-machine), it serves:
@@ -115,12 +117,12 @@ Decides subjects and keeps approvals ([Oversight](19-oversight.md)). Its configu
 | `propose` | `candidate: Policy` | the approval id | `policy.version`, `policy.pattern`, `policy.agent-approver`, `policy.preset-unavailable`, `policy.ask-limit` | `recorded` |
 
 - `link` and `console` hold `decide`, `ask`, `approve` and `withdraw`, and `admission` holds `trust`; `explain` answers any session about its own principal.
-- Its checkpoint holds the agent budgets' counters, the first uses and the ask counts.
+- Its checkpoint holds the first uses and the ask counts.
 - Wiring: Views of `/sys/policy`, `/sys/approvals`, `/sys/principals` and `/sys/config/policy`; ports to `keys`, `journal` and `console`.
 
 ## `link`
 
-Serves the link protocol on its transports, and `LinkSession` to resident agents ([transports](18-link.md#transports)). It keeps sessions, taints and the extraction ledger ([taint](19-oversight.md#taint)), request keys ([request keys](14-changes.md#request-keys)) and plans ([plans](14-changes.md#plans-and-steps)); its checkpoint holds the principals' taints and the ledger. Its configuration is `LinkConfig` ([configuration](18-link.md#configuration)). Wiring: the `console` role's `read` and `write` for the serial transport; a `Listen` grant for port 7710, through which `net` carries the vsock and TCP transports ([network transports of the link](16-network.md#network-transports-of-the-link)); the `KeyUse` purpose `handshake`; ports to every other base instance.
+Serves the link protocol on its transports, and `LinkSession` to resident agents ([transports](18-link.md#transports)). It keeps sessions, taints and the extraction ledger ([taint](19-oversight.md#taint)), request keys ([request keys](14-changes.md#request-keys)) and plans ([plans](14-changes.md#plans-and-steps)); what each principal's sessions received, extracted and spent outlives it at `/state/link/principals` ([growth and sharing](19-oversight.md#growth-and-sharing)). Its configuration is `LinkConfig` ([configuration](18-link.md#configuration)). Wiring: the `console` role's `read` and `write` for the serial transport; a `Listen` grant for port 7710, through which `net` carries the vsock and TCP transports ([network transports of the link](16-network.md#network-transports-of-the-link)); the `KeyUse` purpose `handshake`; ports to every other base instance.
 
 ## `console`
 

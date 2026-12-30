@@ -1,4 +1,4 @@
-//! Grants: the writes of the `grant` and `revoke` steps, and chapter 09's validity, which every grant a plan or a delegation writes meets.
+//! Grants: the writes of the `grant` and `revoke` steps, chapter 09's validity, which every grant a plan or a delegation writes meets, who may revoke or restore a grant, and the numbers of new ones.
 
 /// The most grants one scan of `/sys/grants` gives.
 const GRANTS_SCANNED: u32 = 256
@@ -46,18 +46,51 @@ fn grant_path(number: u64, alloc: mem::Alloc) -> text::String {
     return path
 } grant_path
 
-/// The number after those of the grants `held`.
-fn next_number(held: mem::List[Held]) -> u64 {
-    var next: u64 = 1
-    for each in held {
-        if each.number >= next {
-            next = each.number + 1
-        }
+/// The highest number a grant ever had on a branch, and the version of the record holding it.
+struct Numbering {
+    highest: u64
+    version: store::Version
+} Numbering
+
+/// The numbering of the grants of the branch of `view`.
+fn numbering(view: store::service::View, alloc: mem::Alloc) -> Result[Numbering, Failure] fails task::Cancelled uses wait {
+    let node = match try await node_at(view, path: store::service::NUMBERED_PATH, alloc) {
+        Ok(Some(found)) => found
+        Ok(None) => return Ok(Numbering(highest: 0, version: store::Version.Absent))
+        Err(failure) => return Err(take failure)
     }
-    return next
+    let highest = match node.value {
+        Some(value) => match attempt mem::wire::Codec[store::service::Numbered].decode(value.view(), alloc) {
+            Ok(held) => held.highest
+            Err(_) => 0
+        }
+        None => 0
+    }
+    return Ok(Numbering(highest: highest, version: store::Version.Commit(node.version)))
+} numbering
+
+/// The version of the record of the highest number a grant ever had on the branch of `view`, while no grant had one of `numbers`, those a commit gives new grants, which reads that record at that version; `None` once one had.
+fn unused(numbers: mem::List[u64], view: store::service::View, alloc: mem::Alloc) -> Result[Option[store::Version], Failure] fails task::Cancelled uses wait {
+    let known = match try await numbering(view, alloc) {
+        Ok(found) => found
+        Err(failure) => return Err(take failure)
+    }
+    if numbers.position(fn(number: u64) => number <= known.highest).is_some() {
+        return Ok(None)
+    }
+    return Ok(Some(take known.version))
+} unused
+
+/// The number after `highest`, the highest a grant ever had, and those of the grants `held`.
+fn next_number(held: mem::List[Held], highest: u64) -> u64 {
+    var last = highest
+    for each in held {
+        last = last.max(each.number)
+    }
+    return last.saturating_add(1)
 } next_number
 
-/// `grant <spec>`: the grant, its generated `granted_by` the commit `base`, written at the next number after the grants held, once chapter 09's validity holds for the plan's principal.
+/// `grant <spec>`: the grant, its generated `granted_by` the commit `base`, written at the next number, once chapter 09's validity holds for the plan's principal.
 fn made_grant(
     spec: Str,
     view: store::service::View,
@@ -75,16 +108,31 @@ fn made_grant(
         Ok(found) => found
         Err(failure) => return Err(take failure)
     }
-    match try await validity(grant, held, view, holding, now_utc, alloc) {
+    let known = match try await numbering(view, alloc) {
+        Ok(found) => found
+        Err(failure) => return Err(take failure)
+    }
+    match try await validity(grant, held, view, holding, now_utc, restoring: false, alloc) {
         Some(failure) => return Err(take failure)
         None => {
         }
     }
     var bytes = mem::Bytes.empty(alloc)
     mem::wire::Codec[os::Grant].encode(grant, out: mut bytes)
-    let path = grant_path(next_number(held), alloc)
+    let number = next_number(held, highest: known.highest)
     let value = store::Value.Record(type: store::TypeRef.of("os::Grant", schema: mem::wire::Codec[os::Grant].schema_hash(), alloc), bytes: take bytes, secret: false)
-    return Ok(made_put(ident::Path(text: take path), take value, version: ident::CommitId(number: 0), alloc))
+    var made = made_put(ident::Path(text: grant_path(number, alloc)), take value, version: ident::CommitId(number: 0), alloc)
+    mut made.takes.created.push(number)
+    match grant.parent {
+        Some(parent) => match holding.holds(parent, now_utc) {
+            Some(used) => note_used(mut made.grants, used)
+            None => {
+            }
+        }
+        None => {
+        }
+    }
+    return Ok(take made)
 } made_grant
 
 /// The grant `spec` writes, a construction literal or with `json` a JSON object of a grant whose `granted_by` it may leave out, which then names `base`.
@@ -119,25 +167,26 @@ fn granted_value(spec: Str, json: bool, base: ident::CommitId, alloc: mem::Alloc
     }
 } granted_value
 
-/// The failure of a grant chapter 09's validity refuses for the plan's principal at the UTC time `now_utc`: a holder without a record or to whom it may not grant, `enroll` conferred on a principal of an agent's family, a parent that is not live or not its own, or a grant `within_parent` refuses.
+/// The failure of a grant chapter 09's validity refuses for the plan's principal at the UTC time `now_utc`: a holder without a record, or to whom it may not grant, or that holds a session grant among the grants `held` already, `enroll` conferred on a principal of an agent's family, a parent that is not live, or not its own unless `owner` is `restoring` the grant, or a grant `within_parent` refuses.
 fn validity(
     grant: os::Grant,
     held: mem::List[Held],
     view: store::service::View,
     holding: Holding,
     now_utc: i64,
+    restoring: bool,
     alloc: mem::Alloc,
     ) -> Option[Failure] fails task::Cancelled uses wait {
     let holder = grant.holder.text.as_str()
-    var holder_path = text::String.empty(alloc)
-    if holder.starts_with("inst.") {
-        mut holder_path.append("/sys/instances/")
-        mut holder_path.append(part_of(holder, start: 5, end: holder.byte_len(), alloc).as_str())
-    } else {
-        mut holder_path.append("/sys/principals/")
-        mut holder_path.append(holder)
-    }
     if holder != "system" {
+        var holder_path = text::String.empty(alloc)
+        if holder.starts_with("inst.") {
+            mut holder_path.append("/sys/instances/")
+            mut holder_path.append(part_of(holder, start: 5, end: holder.byte_len(), alloc).as_str())
+        } else {
+            mut holder_path.append("/sys/principals/")
+            mut holder_path.append(holder)
+        }
         match try await node_at(view, path: holder_path.as_str(), alloc) {
             Ok(Some(_)) => {
             }
@@ -152,17 +201,39 @@ fn validity(
         Ok(at) => at
         Err(failure) => return Some(take failure)
     }
-    if not holding.governs(now_utc) {
-        let writer = holding.principal
-        if held[parent].grant.holder != writer and not try await acts_for(view, holder: held[parent].grant.holder, principal: writer, alloc) {
-            return Some(Failure.of("auth.not-holder", subject: grant_path(held[parent].number, alloc).as_str(), alloc))
-        }
-        if not holding.enrolls(Some(ident::Principal(text: grant.holder.text)), now_utc) and not try await is_child(view, principal: grant.holder, of: writer, alloc) and not try await acts_for(view, holder: grant.holder, principal: writer, alloc) {
-            return Some(Failure.of("auth.wrong-holder", subject: holder, alloc).expecting("a child of the plan's principal or an instance acting for it", found: holder, alloc))
+    let writer = holding.principal
+    let owning = writer.text.as_str() == "owner"
+    if held[parent].grant.holder != writer and not (owning and restoring) and not try await acts_for(view, holder: held[parent].grant.holder, principal: writer, alloc) {
+        return Some(Failure.of("auth.not-holder", subject: grant_path(held[parent].number, alloc).as_str(), alloc))
+    }
+    if not owning and writer.text.as_str() != "system" and holding.enrolls(Some(ident::Principal(text: grant.holder.text)), now_utc).is_none() and not try await is_child(view, principal: grant.holder, of: writer, alloc) and not try await acts_for(view, holder: grant.holder, principal: writer, alloc) {
+        return Some(Failure.of("auth.wrong-holder", subject: holder, alloc).expecting("a child of the plan's principal or an instance acting for it", found: holder, alloc))
+    }
+    match second_session(grant, held, alloc) {
+        Some(failure) => return Some(take failure)
+        None => {
         }
     }
     return within_parent(grant, held, parent, alloc)
 } validity
+
+/// `auth.wrong-holder` for a `Session` grant whose holder has another among the grants `held`.
+fn second_session(grant: os::Grant, held: mem::List[Held], alloc: mem::Alloc) -> Option[Failure] {
+    if not is_session(grant) {
+        return None
+    }
+    let Some(at) = held.position(fn(each: Held) => each.grant.holder == grant.holder and is_session(each.grant)) else {
+        return None
+    }
+    return Some(Failure.of("auth.wrong-holder", subject: grant.holder.text.as_str(), alloc).expecting("a holder without a Session grant", found: grant_path(held[at].number, alloc).as_str(), alloc))
+} second_session
+
+fn is_session(grant: os::Grant) -> bool {
+    return match grant.object {
+        os::Object.Session(share: _, budget: _) => true
+        else => false
+    }
+} is_session
 
 /// The position among the grants `held` of the parent `grant` names, `auth.unknown-parent` when none is live at the UTC time `now_utc`.
 fn parent_among(grant: os::Grant, held: mem::List[Held], now_utc: i64, alloc: mem::Alloc) -> Result[usize, Failure] {
@@ -227,53 +298,129 @@ fn affords(grant: os::Grant, children: Option[os::Budgets]) -> bool {
     }
 } affords
 
-/// The failure of a `write` step's write below `/sys/grants`: a grant `validity` refuses, or one its children would no longer lie within; `None` for any other write.
-fn grant_refusal(
-    write: store::Write,
+/// The number of the grant `/sys/grants/g<n>` that `path` names.
+fn grant_at(path: Str, alloc: mem::Alloc) -> Option[u64] {
+    if path == "/sys/grants" or not path_below(path, prefix: "/sys/grants") {
+        return None
+    }
+    return grant_number_of(part_of(path, start: 12, end: path.byte_len(), alloc).as_str())
+} grant_at
+
+/// The numbers of the grants the writes `writes` of a `write` step create, or of a `revert` one when `restoring`; or the failure chapter 09 gives one of the grants they write, against the grants all of them leave: `validity`'s, `auth.not-revoker` for one the plan's principal may not revoke and they replace or remove, `auth.not-within` for one its children would no longer lie within, and `request.invalid-operand` for a new one at another number than the next.
+fn grants_written(
+    writes: mem::List[store::Write],
     view: store::service::View,
     holding: Holding,
     now_utc: i64,
+    restoring: bool,
     alloc: mem::Alloc,
-    ) -> Option[Failure] fails task::Cancelled uses wait {
-    let store::Write.Put(path: written, value: store::Value.Record(type: _, bytes: bytes, secret: _)) = write else {
-        return None
+    ) -> Result[mem::List[u64], Failure] fails task::Cancelled uses wait {
+    var created = mem::List[u64].empty(alloc)
+    if writes.position(fn(write: store::Write) => path_below(written_path(write, alloc).as_str(), prefix: "/sys/grants")).is_none() {
+        return Ok(take created)
     }
-    let path = written.text.as_str()
-    if not path_below(path, prefix: "/sys/grants") {
-        return None
-    }
-    let Some(number) = grant_number_of(part_of(path, start: 12, end: path.byte_len(), alloc).as_str()) else {
-        return Some(Failure.of("request.invalid-operand", subject: path, alloc).expecting("/sys/grants/g<n>", found: path, alloc))
-    }
-    let Ok(grant) = attempt mem::wire::Codec[os::Grant].decode(Untrusted.of(bytes.view()), alloc) else {
-        return Some(Failure.of("schema.invalid", subject: path, alloc))
-    }
-    var others = match try await grants_of(view, alloc) {
+    let before = match try await grants_of(view, alloc) {
         Ok(found) => found
-        Err(failure) => return Some(take failure)
+        Err(failure) => return Err(take failure)
     }
-    match others.position(fn(each: Held) => each.number == number) {
-        Some(at) => {
-            discard mut others.remove(at)
-        }
-        None => {
-        }
+    var after = match try await grants_of(view, alloc) {
+        Ok(found) => found
+        Err(failure) => return Err(take failure)
     }
-    match try await validity(grant, held: others, view, holding, now_utc, alloc) {
-        Some(failure) => return Some(take failure)
-        None => {
+    var given = mem::List[u64].empty(alloc)
+    for write in writes {
+        let named = written_path(write, alloc)
+        let path = named.as_str()
+        if not path_below(path, prefix: "/sys/grants") {
+            continue
         }
+        let Some(number) = grant_at(path, alloc) else {
+            return Err(Failure.of("request.invalid-operand", subject: path, alloc).expecting("/sys/grants/g<n>", found: path, alloc))
+        }
+        match before.position(fn(each: Held) => each.number == number) {
+            Some(at) => {
+                if not may_revoke(holding.principal, at, held: before) {
+                    return Err(Failure.of("auth.not-revoker", subject: path, alloc))
+                }
+            }
+            None => {
+            }
+        }
+        mut after.retain(fn(each: Held) => each.number != number)
+        let store::Write.Put(path: _, value: store::Value.Record(type: _, bytes: bytes, secret: _)) = write else {
+            continue
+        }
+        let Ok(grant) = attempt mem::wire::Codec[os::Grant].decode(Untrusted.of(bytes.view()), alloc) else {
+            return Err(Failure.of("schema.invalid", subject: path, alloc))
+        }
+        mut after.push(Held(number: number, grant: take grant))
+        mut given.push(number)
     }
-    for each in others {
+    for number in given {
+        let Some(at) = after.position(fn(each: Held) => each.number == number) else {
+            continue
+        }
+        let Held(number: _, grant: grant) = mut after.remove(at)
+        match try await validity(grant, held: after, view, holding, now_utc, restoring, alloc) {
+            Some(failure) => return Err(take failure)
+            None => {
+            }
+        }
+        match keeps_children(number, grant, held: after, alloc) {
+            Some(failure) => return Err(take failure)
+            None => {
+            }
+        }
+        mut after.push(Held(number: number, grant: take grant))
+        if restoring or before.position(fn(each: Held) => each.number == number).is_some() {
+            continue
+        }
+        let known = match try await numbering(view, alloc) {
+            Ok(found) => found
+            Err(failure) => return Err(take failure)
+        }
+        let next = next_number(before, highest: known.highest)
+        if number != next {
+            return Err(Failure.of("request.invalid-operand", subject: grant_path(number, alloc).as_str(), alloc).expecting(grant_path(next, alloc).as_str(), found: grant_path(number, alloc).as_str(), alloc))
+        }
+        mut created.push(number)
+    }
+    return Ok(take created)
+} grants_written
+
+/// `auth.not-within` when a child of the grant `grant`, numbered `number`, among the grants `held` does not lie within it, or their budgets sum to more than its own.
+fn keeps_children(number: u64, grant: os::Grant, held: mem::List[Held], alloc: mem::Alloc) -> Option[Failure] {
+    for each in held {
         if each.grant.parent == Some(number) and not each.grant.within(parent: grant) {
             return Some(Failure.of("auth.not-within", subject: grant_path(each.number, alloc).as_str(), alloc))
         }
     }
-    if not affords(grant, children: children_budgets(others, parent: number, with: None)) {
-        return Some(Failure.of("auth.not-within", subject: path, alloc).expecting("children whose budgets sum to at most its own", found: "more", alloc))
+    if not affords(grant, children: children_budgets(held, parent: number, with: None)) {
+        return Some(Failure.of("auth.not-within", subject: grant_path(number, alloc).as_str(), alloc).expecting("children whose budgets sum to at most its own", found: "more", alloc))
     }
     return None
-} grant_refusal
+} keeps_children
+
+/// Whether `principal` may revoke the grant at `at` among the grants `held`: `owner`, or the holder of the grant or of one of its ancestors.
+fn may_revoke(principal: ident::Principal, at: usize, held: mem::List[Held]) -> bool {
+    if principal.text.as_str() == "owner" {
+        return true
+    }
+    var current = Some(at)
+    for _ in 0..<held.len() {
+        let Some(place) = current else {
+            return false
+        }
+        if held[place].grant.holder == principal {
+            return true
+        }
+        let Some(parent) = held[place].grant.parent else {
+            return false
+        }
+        current = held.position(fn(each: Held) => each.number == parent)
+    }
+    return false
+} may_revoke
 
 /// The principal the instance `holder` names acts for, as its specification read through `view` tells; `None` for no instance.
 fn acted_for(view: store::service::View, holder: Str, alloc: mem::Alloc) -> Option[ident::Principal] fails task::Cancelled uses wait {
@@ -335,55 +482,43 @@ fn add_descendants(mut numbers: mem::Set[u64], held: mem::List[Held]) {
     }
 } add_descendants
 
-/// `revoke g<n>`: the grant and every grant descending from it, when the plan's principal holds it or one of its ancestors, or governs the machine.
-fn made_revoke(
-    number: u64,
-    view: store::service::View,
-    holding: Holding,
-    now_utc: i64,
-    alloc: mem::Alloc,
-    ) -> Result[Made, Failure] fails task::Cancelled uses wait {
+/// `revoke g<n>`, or `delete /sys/grants/g<n>`: the grant and every grant descending from it, when the plan's principal may revoke it.
+fn made_revoke(number: u64, view: store::service::View, holding: Holding, alloc: mem::Alloc) -> Result[Made, Failure] fails task::Cancelled uses wait {
     let held = match try await grants_of(view, alloc) {
         Ok(found) => found
         Err(failure) => return Err(take failure)
     }
-    let Some(_) = held.position(fn(each: Held) => each.number == number) else {
+    let Some(at) = held.position(fn(each: Held) => each.number == number) else {
         return Err(Failure.of("request.unknown-name", subject: grant_path(number, alloc).as_str(), alloc))
     }
-    var revoker = holding.governs(now_utc)
-    var ancestor = Some(number)
-    var hops: usize = 0
-    while not revoker and hops <= held.len() {
-        let Some(current) = ancestor else {
-            break
-        }
-        let Some(at) = held.position(fn(each: Held) => each.number == current) else {
-            break
-        }
-        revoker = held[at].grant.holder == holding.principal
-        ancestor = held[at].grant.parent
-        hops += 1
-    }
-    if not revoker {
+    if not may_revoke(holding.principal, at, held) {
         return Err(Failure.of("auth.not-revoker", subject: grant_path(number, alloc).as_str(), alloc))
     }
     var revoked = mem::Set[u64].empty(alloc)
     discard mut revoked.insert(number)
     add_descendants(mut revoked, held)
+    var paths = mem::List[text::String].empty(alloc)
+    for gone in revoked {
+        mut paths.push(grant_path(gone, alloc))
+    }
+    return try await made_deletions(paths, view, alloc)
+} made_revoke
+
+/// The deletion of each node of `paths` that `view` reads.
+fn made_deletions(paths: mem::List[text::String], view: store::service::View, alloc: mem::Alloc) -> Result[Made, Failure] fails task::Cancelled uses wait {
     var writes = mem::List[store::Write].empty(alloc)
     var reads = mem::List[NodeRead].empty(alloc)
-    for gone in revoked {
-        let path = grant_path(gone, alloc)
+    for path in paths {
         let version = match try await node_at(view, path: path.as_str(), alloc) {
             Ok(Some(node)) => node.version
             Ok(None) => continue
             Err(failure) => return Err(take failure)
         }
         mut writes.push(store::Write.Delete(path: ident::Path(text: text::String.of(path.as_str(), alloc))))
-        mut reads.push(NodeRead(path: ident::Path(text: take path), commit: version))
+        mut reads.push(NodeRead(path: ident::Path(text: text::String.of(path.as_str(), alloc)), commit: version))
     }
-    return Ok(Made(writes: take writes, reads: take reads, origins: mem::List.empty(alloc), starts: mem::List.empty(alloc)))
-} made_revoke
+    return Ok(Made.of(take writes, take reads, alloc))
+} made_deletions
 
 test grants_beyond_what_their_object_takes_and_their_parent_gives_are_refused for within_parent {
     let alloc = testing::world().alloc
@@ -403,6 +538,53 @@ test grants_beyond_what_their_object_takes_and_their_parent_gives_are_refused fo
     let budgeted = code_refusing(listening, held, alloc)
     expect overentitled.as_str() == "auth.bad-right" and budgeted.as_str() == "auth.bad-right"
 } grants_beyond_what_their_object_takes_and_their_parent_gives_are_refused
+
+test a_holder_takes_one_session_grant for second_session {
+    let alloc = testing::world().alloc
+    var held = mem::List[Held].empty(alloc)
+    mut held.push(Held(number: 7, grant: grant_of_session("agent.ops", alloc)))
+    let another = second_session(grant_of_session("agent.ops", alloc), held, alloc)
+    let other_holder = second_session(grant_of_session("human.ann", alloc), held, alloc)
+    let other_object = second_session(egress("10.0.0.0/8", budget: None, parent: 1, alloc), held, alloc)
+    expect another.is_some() and other_holder.is_none() and other_object.is_none()
+} a_holder_takes_one_session_grant
+
+test grants_are_numbered_after_the_highest_ever_given for next_number {
+    let alloc = testing::world().alloc
+    var held = mem::List[Held].empty(alloc)
+    mut held.push(Held(number: 7, grant: grant_of_session("agent.ops", alloc)))
+    expect next_number(held, highest: 9) == 10 and next_number(held, highest: 0) == 8
+} grants_are_numbered_after_the_highest_ever_given
+
+test a_grant_is_revoked_by_its_holder_and_those_above_it for may_revoke {
+    let alloc = testing::world().alloc
+    var held = mem::List[Held].empty(alloc)
+    var above = grant_of_session("human.ann", alloc)
+    above.parent = Some(0)
+    var descending = grant_of_session("agent.ops", alloc)
+    descending.parent = Some(4)
+    mut held.push(Held(number: 4, grant: take above))
+    mut held.push(Held(number: 5, grant: take descending))
+    let parent_holder = ident::Principal(text: text::Fixed[64].of("human.ann"))
+    let holder = ident::Principal(text: text::Fixed[64].of("agent.ops"))
+    expect may_revoke(holder, at: 1, held) and may_revoke(parent_holder, at: 1, held) and not may_revoke(holder, at: 0, held)
+    expect may_revoke(ident::Principal(text: text::Fixed[64].of("owner")), at: 0, held) and not may_revoke(ident::Principal(text: text::Fixed[64].of("human.bob")), at: 1, held)
+} a_grant_is_revoked_by_its_holder_and_those_above_it
+
+test a_replaced_grant_still_holds_its_children for keeps_children {
+    let alloc = testing::world().alloc
+    var held = mem::List[Held].empty(alloc)
+    mut held.push(Held(number: 8, grant: egress("10.0.1.0/24", budget: Some(60), parent: 7, alloc)))
+    let kept_within = keeps_children(7, grant: egress("10.0.0.0/8", budget: Some(60), parent: 1, alloc), held, alloc)
+    let narrowed = keeps_children(7, grant: egress("10.0.2.0/24", budget: Some(60), parent: 1, alloc), held, alloc)
+    let cheaper = keeps_children(7, grant: egress("10.0.0.0/8", budget: Some(59), parent: 1, alloc), held, alloc)
+    expect kept_within.is_none() and narrowed.is_some() and cheaper.is_some()
+} a_replaced_grant_still_holds_its_children
+
+/// A session grant of `holder` under the grant 1.
+fn grant_of_session(holder: Str, alloc: mem::Alloc) -> os::Grant {
+    return os::Grant(holder: ident::Principal(text: text::Fixed[64].of(holder)), object: os::Object.Session(share: os::Share.default(), budget: LinkConfig.default_of().budget), rights: mem::Set.empty(alloc), caveats: os::Caveats.none(), parent: Some(1), granted_by: ident::CommitId(number: 3))
+} grant_of_session
 
 /// A grant to `inst.app` of flows to `destination` on every port, of `budget` bytes a day, under the grant `parent`.
 fn egress(destination: Str, budget: Option[u64], parent: u64, alloc: mem::Alloc) -> os::Grant {

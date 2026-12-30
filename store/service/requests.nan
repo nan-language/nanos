@@ -29,19 +29,39 @@ fn Scoped.stamp(self, typed: bool, alloc: mem::Alloc) -> store::Stamp {
     return store::Stamp(principal: ident::Principal(text: self.principal.text), session: self.session, instance: take instance, cause: self.cause, origins: self.labels(alloc), typed: typed)
 } Scoped.stamp
 
-/// The origin labels of the commits made through the View: its own, and those its instance gained.
+/// The origin labels of the commits made through the View: its principal's, its own, and those its instance gained.
 fn Scoped.labels(self, alloc: mem::Alloc) -> mem::List[ident::OriginLabel] {
-    var labels = labels_of(self.origins, alloc)
-    let Some(ingress) = self.ingress else {
-        return labels
-    }
-    for label in take ingress.labels(alloc) {
-        if labels.position(fn(each: ident::OriginLabel) => each == label).is_none() {
-            mut labels.push(take label)
+    var labels = mem::List[ident::OriginLabel].empty(alloc)
+    match self.principal.label() {
+        Some(label) => mut labels.push(take label)
+        None => {
         }
     }
-    return labels
+    for label in self.origins {
+        mut labels.push(ident::OriginLabel(text: label.text))
+    }
+    match self.ingress {
+        Some(ingress) => {
+            for label in take ingress.labels(alloc) {
+                mut labels.push(take label)
+            }
+        }
+        None => {
+        }
+    }
+    return store::held_origins(labels, alloc)
 } Scoped.labels
+
+/// What writing `bytes` through the View draws from the budget of its grant, nothing from one without budget.
+fn Scoped.draws(self, bytes: u64, alloc: mem::Alloc) -> mem::List[Draw] {
+    var draws = mem::List[Draw].empty(alloc)
+    match first self.paying {
+        Some(paying) if bytes > 0 => mut draws.push(Draw(paying: paying, bytes: bytes))
+        else => {
+        }
+    }
+    return draws
+} Scoped.draws
 
 /// Fails `store.denied` unless the View holds what `need` asks.
 fn Scoped.check(self, need: Need) fails Failure {
@@ -175,7 +195,7 @@ fn Sequencer.run(mut self, take scope: Scoped, take job: Job, world: Surrounding
         Job.Draft => encoded(mut self.draft(scope, world), alloc)
         Job.DraftAppend(draft: draft, bytes: bytes) => encoded(try await mut self.draft_append(scope, draft, bytes, world), alloc)
         Job.DraftClose(draft: draft, expected: expected) => encoded(try await mut self.draft_close(scope, draft, expected, world), alloc)
-        Job.Commit(transaction: _, typed: _) or Job.Map(path: _, at: _, offset: _, length: _) or Job.Branch(name: _, at: _) or Job.Preview or Job.Acting(principal: _, session: _, origins: _) or Job.OnBranch(name: _) or Job.DeleteBranch(name: _) => encoded(Err[Unit, Failure](Failure.Kind), alloc)
+        Job.Commit(transaction: _, typed: _, draws: _) or Job.Map(path: _, at: _, offset: _, length: _) or Job.Branch(name: _, at: _) or Job.Preview or Job.Acting(principal: _, session: _, origins: _) or Job.OnBranch(name: _) or Job.DeleteBranch(name: _) => encoded(Err[Unit, Failure](Failure.Kind), alloc)
         Job.Append(path: path, entries: entries) => encoded(try await mut self.append(scope, path, take entries, world), alloc)
         Job.ReadStream(path: path, from: from, limit: limit) => encoded(try await mut self.read_stream(scope, path, from, limit, world), alloc)
         Job.Subscribe(subscription: subscription, view: view, prefix: prefix, since: since, port: port) => encoded(try await mut self.subscribe(scope, view, subscription, prefix, since, port, world), alloc)
@@ -195,6 +215,7 @@ fn Sequencer.run(mut self, take scope: Scoped, take job: Job, world: Surrounding
         Job.Scrub => encoded(try await mut self.scrub(scope, world), alloc)
         Job.Gc => encoded(try await mut self.gc(scope, world), alloc)
         Job.Stats => encoded(try await mut self.stats(scope, world), alloc)
+        Job.Drawn => encoded(self.drawn(scope, alloc), alloc)
     }
 } Sequencer.run
 
@@ -382,7 +403,15 @@ fn Sequencer.draft_append(
     if (attempt scope.check(need: Need.Write)).is_err() {
         return Err(Failure.Denied)
     }
-    return try settled(attempt await mut self.engine.draft_append(self.volume, draft, bytes: bytes.view(), by: scope.principal, now: world.now(), alloc: world.alloc))
+    let draws = scope.draws(u64.widen(bytes.len()), alloc: world.alloc)
+    if not mut self.budgets.draw(scope.branch.as_str(), draws: draws.view(), now: world.now(), alloc: world.alloc) {
+        return Err(Failure.BudgetSpent)
+    }
+    let appended = try settled(attempt await mut self.engine.draft_append(self.volume, draft, bytes: bytes.view(), by: scope.principal, now: world.now(), alloc: world.alloc))
+    if appended.is_err() {
+        mut self.budgets.give_back(scope.branch.as_str(), draws: draws.view())
+    }
+    return appended
 } Sequencer.draft_append
 
 fn Sequencer.draft_close(
@@ -416,15 +445,20 @@ fn Sequencer.append(
         Err(failure) => return Err(take failure)
     }
     let stream = store::copied_path(resolved, alloc)
-    var writes = mem::List[store::Write].empty(alloc)
-    mut writes.push(store::Write.Append(path: take resolved, entries: take entries))
-    let transaction = store::Transaction(base: None, reads: mem::List.empty(alloc), expects: mem::List.empty(alloc), writes: take writes, key: None, plan: None, intent: None)
+    let draws = scope.draws(entry_bytes(entries.view()), alloc)
+    if not mut self.budgets.draw(scope.branch.as_str(), draws: draws.view(), now: world.now(), alloc) {
+        return Err(Failure.BudgetSpent)
+    }
+    let transaction = blind(store::Write.Append(path: take resolved, entries: take entries), alloc)
     match try settled(attempt await mut self.engine.commit(self.volume, branch: scope.branch.as_str(), take transaction, stamp: scope.stamp(typed: false, alloc), now: world.now(), alloc)) {
         Ok(done) => {
             try await mut self.tell(branch: scope.branch.as_str(), commit: done.number, paths: only(take stream, alloc), world)
             return Ok(earliest)
         }
-        Err(failure) => return Err(take failure)
+        Err(failure) => {
+            mut self.budgets.give_back(scope.branch.as_str(), draws: draws.view())
+            return Err(take failure)
+        }
     }
 } Sequencer.append
 
@@ -517,9 +551,18 @@ fn Sequencer.preview(mut self, scope: Scoped, mut roots: BranchRoots, world: Sur
         Ok(branch) => branch
         Err(failure) => return plain(encoded(Err[BranchedReply, Failure](take failure), alloc), alloc)
     }
+    mut self.budgets.previewed.retain(fn(each: PreviewDraw) => (attempt self.engine.branch_named(each.branch.as_str(), alloc)).is_ok())
     let view = mut roots.mint(scope, name: made.name.as_str(), alloc: world.transport)
     return branched_reply(take made, view, alloc)
 } Sequencer.preview
+
+/// What the writes on the View's preview branch drew from the budgets of grants, `store.denied` for a View that does not own the nodes their owning operations write.
+fn Sequencer.drawn(self, scope: Scoped, alloc: mem::Alloc) -> Result[mem::List[Draw], Failure] {
+    if not Rights.from_bits(scope.rights).own {
+        return Err(Failure.Denied)
+    }
+    return Ok(self.budgets.drawn_on(scope.branch.as_str(), alloc))
+} Sequencer.drawn
 
 /// A View acting for `principal` in `session` and stamping `origins`, with the subtree, branch and rights of a View that owns the nodes their owning operations write, `store.denied` for any other View.
 fn Sequencer.acting(
@@ -573,6 +616,7 @@ fn Sequencer.delete_branch(
     let deleted = try settled(attempt await mut self.engine.delete_branch(self.volume, name: name.as_str(), now: world.now(), alloc: world.alloc))
     if deleted.is_ok() {
         mut roots.revoke(name.as_str())
+        mut self.budgets.forget(name.as_str())
     }
     return deleted
 } Sequencer.delete_branch
@@ -606,7 +650,10 @@ fn Sequencer.merge(
         Err(failure) => return Err(take failure)
     }
     match try settled(attempt await mut self.engine.changed(self.volume, branch: scope.branch.as_str(), since: before, to: store::Point.Head(text::String.of(scope.branch.as_str(), alloc)), path: ident::Path(text: text::String.of("/", alloc)), alloc)) {
-        Ok(paths) => try await mut self.tell(branch: scope.branch.as_str(), commit: done.number, paths, world)
+        Ok(paths) => {
+            try await mut self.note_numbers(scope.branch.as_str(), paths, world)
+            try await mut self.tell(branch: scope.branch.as_str(), commit: done.number, paths, world)
+        }
         Err(_) => {
         }
     }
@@ -726,13 +773,20 @@ fn Sequencer.revert(
         Ok(store::Reverted.Writes(writes: found, origins: _)) => found
         else => return planned
     }
+    let draws = scope.draws(written_bytes(writes.view()), alloc)
+    if not mut self.budgets.draw(scope.branch.as_str(), draws: draws.view(), now: world.now(), alloc) {
+        return Err(Failure.BudgetSpent)
+    }
     let reverted = try settled(attempt await mut self.engine.revert(self.volume, branch: scope.branch.as_str(), commit, dry_run: false, stamp: scope.stamp(typed: true, alloc), now: world.now(), alloc))
     match reverted {
         Ok(store::Reverted.Committed(done)) => {
             try await mut self.tell(branch: scope.branch.as_str(), commit: done.number, paths: written_paths(writes, alloc), world)
             return Ok(store::Reverted.Committed(take done))
         }
-        else => return reverted
+        else => {
+            mut self.budgets.give_back(scope.branch.as_str(), draws: draws.view())
+            return reverted
+        }
     }
 } Sequencer.revert
 

@@ -14,6 +14,7 @@ fn history(
     subject: Str,
     tree: store::service::View,
     control: os::Control,
+    budget: os::SessionBudget,
     reader: ident::Principal,
     alloc: mem::Alloc,
     ) -> Block fails task::Cancelled uses wait {
@@ -26,9 +27,17 @@ fn history(
                 return failed_block(id, verb, operand: subject, failure: Failure.of("store.not-found", subject, alloc), alloc)
             }
             mut block.records.push(commit_record(meta, reader, alloc))
-            if commit.number > 1 {
-                for edit in try await edits_of(tree, from: ident::CommitId(number: commit.number - 1), to: commit, path: "/", alloc) {
-                    mut block.records.push(edit_record(edit, kind: "changed", alloc))
+            if meta.parents.len() > 0 {
+                let from = store::Point.Commit(branch: text::String.of(meta.branch.as_str(), alloc), commit: meta.parents[0])
+                let to = store::Point.Commit(branch: text::String.of(meta.branch.as_str(), alloc), commit: commit)
+                match try await edit_records(request, from, to, path: "/", commit: true, tree, budget, reader, alloc) {
+                    Ok(records) => {
+                        for record in take records {
+                            mut block.records.push(take record)
+                        }
+                    }
+                    Err(_) => {
+                    }
                 }
             }
             return block
@@ -193,32 +202,21 @@ fn commit_record(meta: store::CommitMeta, reader: ident::Principal, alloc: mem::
     }
     mut record.field("cause", value: Dyn[Render].view(meta.cause))
     match meta.intent {
-        Some(intent) => mut record.envelope("intent", labels: untrusted_labels(meta.origins, author: meta.principal, reader, alloc), content: intent.as_str(), alloc)
+        Some(intent) => mut record.envelope("intent", labels: marking(meta.origins, reader, alloc), content: intent.as_str(), alloc)
         None => {
         }
     }
     return record
 } commit_record
 
-/// The origin labels of a value of the origin set `origins` that `author` wrote, as `reader` reads it: the set, with `principal.<author>` unless the author is `system` or the reader.
-pub fn untrusted_labels(origins: mem::List[ident::OriginLabel], author: ident::Principal, reader: ident::Principal, alloc: mem::Alloc) -> mem::List[ident::OriginLabel] {
-    var labels = mem::List[ident::OriginLabel].empty(alloc)
-    for label in origins {
-        mut labels.push(ident::OriginLabel(text: label.text))
-    }
-    if author.text.as_str() == "system" or author == reader {
-        return labels
-    }
-    var text = text::Fixed[260].of("principal.")
-    mut text.append(author.text.as_str())
-    if ident::is_origin_label(text) {
-        mut labels.push(ident::OriginLabel(text: text))
-    }
-    return labels
-} untrusted_labels
-
 /// `diff <a> <b> [<path>]`: the nodes added, removed and changed from `a` to `b` under the path, in path order.
-fn diff(request: Request, tree: store::service::View, alloc: mem::Alloc) -> Block fails task::Cancelled uses wait {
+fn diff(
+    request: Request,
+    tree: store::service::View,
+    budget: os::SessionBudget,
+    reader: ident::Principal,
+    alloc: mem::Alloc,
+    ) -> Block fails task::Cancelled uses wait {
     let id = request.id.as_str()
     let verb = request.verb.as_str()
     let operand = first_operand(request, alloc)
@@ -235,30 +233,148 @@ fn diff(request: Request, tree: store::service::View, alloc: mem::Alloc) -> Bloc
     let Some(to) = point_of(request.operands[1].as_str(), alloc) else {
         return failed_block(id, verb, operand: operand.as_str(), failure: Failure.of("request.invalid-operand", subject: request.operands[1].as_str(), alloc), alloc)
     }
-    let Some(under) = path_of(path.as_str(), alloc) else {
-        return failed_block(id, verb, operand: operand.as_str(), failure: Failure.of("request.invalid-operand", subject: path.as_str(), alloc), alloc)
-    }
-    let edits = match first attempt await tree.diff(take from, take to, path: take under, alloc) {
-        Ok(found) => found
-        Err(store::service::ViewError.Cancelled(cancelled)) => fail cancelled
-        Err(failed) => return failed_block(id, verb, operand: operand.as_str(), failure: Failure.of(failed.code().as_str(), subject: path.as_str(), alloc), alloc)
-    }
     var block = Block.of(Verdict.Ok, id, verb, operand: operand.as_str(), alloc)
-    for edit in edits {
-        let kind = match edit.change {
-            store::Change.Added => "added"
-            store::Change.Removed => "removed"
-            store::Change.Changed => "changed"
+    match try await edit_records(request, from, to, path: path.as_str(), commit: false, tree, budget, reader, alloc) {
+        Ok(records) => {
+            block.records = records
         }
-        mut block.records.push(edit_record(edit, kind, alloc))
+        Err(failure) => return failed_block(id, verb, operand: operand.as_str(), take failure, alloc)
     }
     return block
 } diff
 
-/// The record of an edit: its path, the hashes it goes from and to, and a `-` and a `+` line naming each field it changes.
-fn edit_record(edit: store::Edit, kind: Str, alloc: mem::Alloc) -> Record {
+/// The records of the nodes that differ from `from` to `to` under `path`, in path order: `added`, `removed` and `changed`, all `changed` for a `commit`, those the block of `request` prints within `budget` with the lines of their content.
+fn edit_records(
+    request: Request,
+    from: store::Point,
+    to: store::Point,
+    path: Str,
+    commit: bool,
+    tree: store::service::View,
+    budget: os::SessionBudget,
+    reader: ident::Principal,
+    alloc: mem::Alloc,
+    ) -> Result[mem::List[Record], Failure] fails task::Cancelled uses wait {
+    var records = mem::List[Record].empty(alloc)
+    let Some(under) = path_of(path, alloc) else {
+        return Err(Failure.of("request.invalid-operand", subject: path, alloc))
+    }
+    let earlier = match try await Vantage.of(tree, point: from, alloc) {
+        Ok(reached) => reached
+        Err(failure) => return Err(take failure)
+    }
+    let later = match try await Vantage.of(tree, point: to, alloc) {
+        Ok(reached) => reached
+        Err(failure) => return Err(take failure)
+    }
+    let edits = match first attempt await tree.diff(copied_point(from, alloc), to: copied_point(to, alloc), path: take under, alloc) {
+        Ok(found) => found
+        Err(store::service::ViewError.Cancelled(cancelled)) => fail cancelled
+        Err(failed) => return Err(Failure.of(failed.code().as_str(), subject: path, alloc))
+    }
+    let cut = request_cut(request, budget, alloc)
+    for edit in edits {
+        let at = u64.widen(records.len())
+        let shown = match at >= cut.skip and at - cut.skip < u64.widen(cut.budget) {
+            true => try await shown_edit(edit, earlier, later, reader, alloc)
+            false => ShownChange(lines: mem::List.empty(alloc), labels: mem::List.empty(alloc), path: marking(edit.origins, reader, alloc))
+        }
+        let kind = match first edit.change {
+            _ if commit => "changed"
+            store::Change.Added => "added"
+            store::Change.Removed => "removed"
+            store::Change.Changed => "changed"
+        }
+        mut records.push(edit_record(edit, kind, shown, alloc))
+    }
+    return Ok(take records)
+} edit_records
+
+/// Where the nodes of a point are read: a View of its branch, and the commit it reads as of, `None` for the branch's head.
+struct Vantage {
+    view: store::service::View
+    at: Option[ident::CommitId]
+} Vantage
+
+/// Where `tree`, a View of `main`, reads the nodes of `point`.
+fn Vantage.of(tree: store::service::View, point: store::Point, alloc: mem::Alloc) -> Result[Vantage, Failure] fails task::Cancelled uses wait {
+    var name = text::String.empty(alloc)
+    var at: Option[ident::CommitId] = None
+    match point {
+        store::Point.Head(branch) => {
+            name = text::String.of(branch.as_str(), alloc)
+        }
+        store::Point.Commit(branch: branch, commit: commit) => {
+            name = text::String.of(branch.as_str(), alloc)
+            at = Some(commit)
+        }
+    }
+    if name.as_str() == "main" {
+        return Ok(Vantage(view: tree, at: at))
+    }
+    return match first attempt await tree.on_branch(text::String.of(name.as_str(), alloc), alloc) {
+        Ok(store::service::Branched(branch: _, view: reached)) => Ok(Vantage(view: reached, at: at))
+        Err(store::service::ViewError.Cancelled(cancelled)) => fail cancelled
+        Err(failed) => Err(Failure.of(failed.code().as_str(), subject: name.as_str(), alloc))
+    }
+} Vantage.of
+
+/// A copy of `point`.
+fn copied_point(point: store::Point, alloc: mem::Alloc) -> store::Point {
+    return match point {
+        store::Point.Head(branch) => store::Point.Head(text::String.of(branch.as_str(), alloc))
+        store::Point.Commit(branch: branch, commit: commit) => store::Point.Commit(branch: text::String.of(branch.as_str(), alloc), commit: commit)
+    }
+} copied_point
+
+/// How the edit `edit` shows to `reader`: the lines of what its node held at `earlier` and holds at `later`, marked by the origin sets of the nodes they are of.
+fn shown_edit(
+    edit: store::Edit,
+    earlier: Vantage,
+    later: Vantage,
+    reader: ident::Principal,
+    alloc: mem::Alloc,
+    ) -> ShownChange fails task::Cancelled uses wait {
+    var before: Option[store::Node] = None
+    if edit.from.is_some() {
+        match try await node_as_of(earlier.view, path: edit.path.text.as_str(), at: earlier.at, alloc) {
+            Ok(found) => {
+                before = found
+            }
+            Err(_) => {
+            }
+        }
+    }
+    var after: Option[store::Node] = None
+    if edit.to.is_some() {
+        match try await node_as_of(later.view, path: edit.path.text.as_str(), at: later.at, alloc) {
+            Ok(found) => {
+                after = found
+            }
+            Err(_) => {
+            }
+        }
+    }
+    let lines = change_lines(before, after, alloc)
+    var origins = mem::List[ident::OriginLabel].empty(alloc)
+    var content = text::String.empty(alloc)
+    for line in lines {
+        if line.as_str().starts_with("- ") {
+            add_labels(mut origins, labels: origins_held(before, alloc))
+        } else {
+            add_labels(mut origins, labels: origins_held(after, alloc))
+        }
+        mut content.append(line.as_str())
+        mut content.push('\n')
+    }
+    return ShownChange(lines: take lines, labels: marking_value(content.as_str(), origins, reader, alloc), path: marking(edit.origins, reader, alloc))
+} shown_edit
+
+/// The record `kind` of the edit `edit` showing as `shown`: its path, the hashes it goes from and to, and the lines of its content.
+fn edit_record(edit: store::Edit, kind: Str, shown: ShownChange, alloc: mem::Alloc) -> Record {
     var record = Record.of(kind, alloc)
-    mut record.subject(Dyn[Render].view(edit.path))
+    record.shows = Some(ShownNode(path: ident::Path(text: text::String.of(edit.path.text.as_str(), alloc)), secret: false))
+    mut record.path(edit.path, labels: shown.path, alloc)
     match edit.from {
         Some(hash) => mut record.hash("from", value: hash)
         None => {
@@ -269,18 +385,7 @@ fn edit_record(edit: store::Edit, kind: Str, alloc: mem::Alloc) -> Record {
         None => {
         }
     }
-    for field in edit.fields {
-        if field.from.is_some() {
-            var line = text::String.of("- ", alloc)
-            mut line.append(field.field.as_str())
-            mut record.line(line.as_str(), alloc)
-        }
-        if field.to.is_some() {
-            var line = text::String.of("+ ", alloc)
-            mut line.append(field.field.as_str())
-            mut record.line(line.as_str(), alloc)
-        }
-    }
+    mut record.changed(shown, alloc)
     return record
 } edit_record
 
