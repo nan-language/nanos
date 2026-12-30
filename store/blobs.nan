@@ -6,11 +6,13 @@ const MOST_BLOB_BYTES: u64 = 1_099_511_627_776
 /// The nanoseconds a draft lives after its last append.
 const DRAFT_LIFE_NS: i64 = 3_600_000_000_000
 
-/// A blob in the making: the bytes of its piece being filled, the keys of its pieces written, its opening piece's bytes, its size, the time of its last append, and its blob once closed.
+/// The most bytes the drafts hold that no piece holds yet.
+const FILLING_BYTES: usize = 16_777_216
+
+/// A blob in the making: the bytes of its last piece, the keys of the pieces before it, written, its size, the time of its last append, whether an agent or child principal added to it, and its blob once closed, which takes the place of its bytes and keys.
 pkg struct Draft {
     pkg filling: mem::Bytes
     pkg keys: mem::List[Array[u8, 32]]
-    pkg opening: mem::Bytes
     pkg size: u64
     pkg touched: i64
     pkg closed: Option[ident::HashValue]
@@ -27,12 +29,12 @@ pub closed struct Closed derives Copy, Eq, Render, Encode {
 pub fn Store.draft(mut self, now: ident::WallTime, alloc: mem::Alloc) -> u64 {
     let id = self.next_draft
     self.next_draft += 1
-    let draft = Draft(filling: mem::Bytes.empty(alloc), keys: mem::List.empty(alloc), opening: mem::Bytes.empty(alloc), size: 0, touched: now.utc_ns, closed: None, agent: false)
+    let draft = Draft(filling: mem::Bytes.empty(alloc), keys: mem::List.empty(alloc), size: 0, touched: now.utc_ns, closed: None, agent: false)
     discard mut self.drafts.insert(id, value: take draft)
     return id
 } Store.draft
 
-/// Appends `bytes` to draft `draft` on `by`'s authority, logging each piece as it fills, after making room for them as a commit would.
+/// Appends `bytes` to draft `draft` on `by`'s authority, logging each piece once bytes follow it, after making room for them as a commit would; a failure to log one drops the draft.
 pub fn Store.draft_append[D: disk::Device](
     mut self,
     device: D,
@@ -42,50 +44,65 @@ pub fn Store.draft_append[D: disk::Device](
     now: ident::WallTime,
     alloc: mem::Alloc,
     ) fails StoreError uses wait {
+    let size = try self.open_size(draft)
+    let adding = u64.widen(bytes.len())
+    if size + adding > MOST_BLOB_BYTES {
+        fail StoreError.TooLarge
+    }
+    try self.check_agent_share(adding, principal: by)
+    if self.free_bytes() < adding {
+        try await mut self.make_space(device, adding, principal: by, now, alloc)
+    }
     let Some(held) = mut self.drafts.remove(draft) else {
         fail StoreError.NotFound
     }
     var filling = held
-    if filling.closed.is_some() {
-        discard mut self.drafts.insert(draft, value: take filling)
-        fail StoreError.NotFound
-    }
-    if filling.size + u64.widen(bytes.len()) > MOST_BLOB_BYTES {
-        discard mut self.drafts.insert(draft, value: take filling)
-        fail StoreError.TooLarge
-    }
-    match attempt self.check_agent_share(adding: u64.widen(bytes.len()), principal: by) {
+    match attempt await mut self.fill(device, draft: mut filling, bytes, now, alloc) {
         Ok(_) => {
         }
         Err(failure) => {
-            discard mut self.drafts.insert(draft, value: take filling)
+            discard attempt await mut self.release_draft(device, draft: filling, alloc)
             fail failure
         }
     }
-    if self.free_bytes() < u64.widen(bytes.len()) {
-        match attempt await mut self.make_space(device, adding: u64.widen(bytes.len()), principal: by, now, alloc) {
-            Ok(_) => {
-            }
-            Err(failure) => {
-                discard mut self.drafts.insert(draft, value: take filling)
-                fail failure
-            }
-        }
-    }
-    mut filling.filling.append(bytes)
-    filling.size += u64.widen(bytes.len())
     filling.agent = filling.agent or adds_agent_bytes(by)
     filling.touched = now.utc_ns
-    while filling.filling.len() >= ident::PIECE_BYTES {
-        let piece = disk::copy_range(filling.filling.view(), at: 0, count: ident::PIECE_BYTES, alloc)
-        let rest = disk::copy_range(filling.filling.view(), at: ident::PIECE_BYTES, count: filling.filling.len() - ident::PIECE_BYTES, alloc)
-        filling.filling = rest
-        try await mut self.store_piece(device, draft: mut filling, piece: piece.view(), now, alloc)
-    }
     discard mut self.drafts.insert(draft, value: take filling)
 } Store.draft_append
 
-/// Closes draft `draft` into its blob, `store.hash-mismatch` when its id differs from `expected`; the draft holds the blob until a node references it or the draft is dropped.
+/// The size of the draft `draft`, `store.not-found` unless it is open.
+fn Store.open_size(self, draft: u64) -> u64 fails StoreError {
+    return match first self.drafts.get(draft) {
+        Some(held) if held.closed.is_none() => held.size
+        else => fail StoreError.NotFound
+    }
+} Store.open_size
+
+/// Adds `bytes` to `draft`, logging each piece that bytes follow.
+fn Store.fill[D: disk::Device](
+    mut self,
+    device: D,
+    mut draft: Draft,
+    bytes: Slice[u8],
+    now: ident::WallTime,
+    alloc: mem::Alloc,
+    ) fails StoreError uses wait {
+    draft.size += u64.widen(bytes.len())
+    mut draft.filling.append(bytes)
+    if draft.filling.len() <= ident::PIECE_BYTES {
+        return
+    }
+    let pending = copied_bytes(draft.filling.view(), alloc)
+    var at: usize = 0
+    while pending.len() - at > ident::PIECE_BYTES {
+        let piece = disk::copy_range(pending.view(), at, count: ident::PIECE_BYTES, alloc)
+        try await mut self.store_piece(device, mut draft, piece: piece.view(), now, alloc)
+        at += ident::PIECE_BYTES
+    }
+    draft.filling = disk::copy_range(pending.view(), at, count: pending.len() - at, alloc)
+} Store.fill
+
+/// Closes draft `draft` into its blob, `store.hash-mismatch` when its id differs from `expected`, which drops the draft as any other failure does; the draft holds the blob until a node references it or the draft is dropped.
 pub fn Store.draft_close[D: disk::Device](
     mut self,
     device: D,
@@ -94,49 +111,127 @@ pub fn Store.draft_close[D: disk::Device](
     now: ident::WallTime,
     alloc: mem::Alloc,
     ) -> Closed fails StoreError uses wait {
+    let size = try self.open_size(draft)
     let Some(held) = mut self.drafts.remove(draft) else {
         fail StoreError.NotFound
     }
     var closing = held
-    if closing.filling.len() > 0 or closing.keys.len() == 0 {
-        let piece = copied_bytes(closing.filling.view(), alloc)
-        closing.filling = mem::Bytes.empty(alloc)
-        if piece.len() > 0 {
-            try await mut self.store_piece(device, draft: mut closing, piece: piece.view(), now, alloc)
+    let id = match attempt await mut self.blob_of(device, draft: mut closing, expected, now, alloc) {
+        Ok(found) => found
+        Err(failure) => {
+            discard attempt await mut self.release_draft(device, draft: closing, alloc)
+            fail failure
         }
     }
-    let id = blob_id(closing, alloc)
-    match expected {
-        Some(wanted) => {
-            if wanted != id {
-                fail StoreError.HashMismatch
-            }
-        }
-        None => {
-        }
-    }
-    try await mut self.store_blob(device, id, draft: closing, now, alloc)
-    closing.closed = Some(id)
-    let closed = Closed(id: id, size: closing.size)
-    discard mut self.drafts.insert(draft, value: take closing)
-    return closed
+    discard mut self.drafts.insert(draft, value: Draft(filling: mem::Bytes.empty(alloc), keys: mem::List.empty(alloc), size: size, touched: closing.touched, closed: Some(id), agent: closing.agent))
+    return Closed(id: id, size: size)
 } Store.draft_close
 
-/// Drops the drafts unreferenced for an hour after their last append, freeing the blobs and pieces only they held.
-pub fn Store.drop_drafts[D: disk::Device](mut self, device: D, now: ident::WallTime, alloc: mem::Alloc) fails StoreError uses wait {
-    var stale = mem::List[u64].empty(alloc)
-    for entry in self.drafts.cursor() {
-        if now.utc_ns.saturating_sub(entry.value().touched) >= DRAFT_LIFE_NS {
-            mut stale.push(entry.key())
+/// The id of the blob `draft` closes into, its last piece logged and the blob recorded; `store.hash-mismatch` when it differs from `expected`.
+fn Store.blob_of[D: disk::Device](
+    mut self,
+    device: D,
+    mut draft: Draft,
+    expected: Option[ident::HashValue],
+    now: ident::WallTime,
+    alloc: mem::Alloc,
+    ) -> ident::HashValue fails StoreError uses wait {
+    let last = copied_bytes(draft.filling.view(), alloc)
+    if last.len() > 0 {
+        try await mut self.store_piece(device, mut draft, piece: last.view(), now, alloc)
+    }
+    let id = match draft.keys.len() >= 2 {
+        true => ident::HashValue.of_pieces(draft.keys.view(), alloc)
+        false => ident::HashValue.of_content(last.view())
+    }
+    if expected.is_some() and expected != Some(id) {
+        fail StoreError.HashMismatch
+    }
+    try await mut self.store_blob(device, id, draft, now, alloc)
+    return id
+} Store.blob_of
+
+/// Ends the closed drafts whose blobs `writes`, made durable on `branch`, put on `main`; a blob on another branch may go with that branch.
+pkg fn Store.end_drafts(mut self, branch: Str, writes: Slice[LogWrite]) {
+    if branch != "main" {
+        return
+    }
+    for write in writes {
+        let Some(entry) = write.entry else {
+            continue
+        }
+        let Content.Blob(id: id, size: _) = entry.content else {
+            continue
+        }
+        loop {
+            let Some(held) = self.draft_of(id) else {
+                break
+            }
+            let Some(ended) = mut self.drafts.remove(held) else {
+                break
+            }
+            if ended.agent {
+                self.agent_pending += ended.size
+            }
         }
     }
-    for draft in stale {
-        let Some(gone) = mut self.drafts.remove(draft) else {
-            continue
+} Store.end_drafts
+
+/// A draft closed into blob `id`, if any.
+pkg fn Store.draft_of(self, id: ident::HashValue) -> Option[u64] {
+    for entry in self.drafts.cursor() {
+        if entry.value().closed == Some(id) {
+            return Some(entry.key())
+        }
+    }
+    return None
+} Store.draft_of
+
+/// Whether an open draft holds piece `index` of key `key`.
+pkg fn Store.drafts_hold(self, index: u64, key: Slice[u8]) -> bool {
+    for entry in self.drafts.cursor() {
+        let draft = entry.value()
+        if index < u64.widen(draft.keys.len()) and draft.keys[usize.widen(index)].view() == key {
+            return true
+        }
+    }
+    return false
+} Store.drafts_hold
+
+/// Drops the drafts unreferenced for an hour after their last append, and while the drafts hold more than `FILLING_BYTES` that no piece holds, the one of them appended to longest ago, freeing the blobs and pieces only they held.
+pub fn Store.drop_drafts[D: disk::Device](mut self, device: D, now: ident::WallTime, alloc: mem::Alloc) fails StoreError uses wait {
+    loop {
+        let Some(due) = self.due_draft(now) else {
+            return
+        }
+        let Some(gone) = mut self.drafts.remove(due) else {
+            return
         }
         try await mut self.release_draft(device, draft: gone, alloc)
     }
 } Store.drop_drafts
+
+/// The draft to drop next, if any.
+fn Store.due_draft(self, now: ident::WallTime) -> Option[u64] {
+    var filling: usize = 0
+    var idle: Option[u64] = None
+    var since: i64 = now.utc_ns
+    for entry in self.drafts.cursor() {
+        let draft = entry.value()
+        if now.utc_ns.saturating_sub(draft.touched) >= DRAFT_LIFE_NS {
+            return Some(entry.key())
+        }
+        if draft.filling.len() > 0 and (idle.is_none() or draft.touched < since) {
+            idle = Some(entry.key())
+            since = draft.touched
+        }
+        filling += draft.filling.len()
+    }
+    return match filling > FILLING_BYTES {
+        true => idle
+        false => None
+    }
+} Store.due_draft
 
 /// The bytes from `offset` of the blob at `path` of `branch`, at its head or as of the retained commit `at`, at most `length`, each piece read checked against its key when `verify`.
 pub fn Store.read[D: disk::Device](
@@ -266,11 +361,7 @@ fn Store.store_piece[D: disk::Device](
     now: ident::WallTime,
     alloc: mem::Alloc,
     ) fails StoreError uses wait {
-    let index = u64.widen(draft.keys.len())
-    let key = ident::piece_key(piece, index)
-    if index == 0 {
-        draft.opening = copied_bytes(piece, alloc)
-    }
+    let key = ident::piece_key(piece, index: u64.widen(draft.keys.len()))
     mut draft.keys.push(key)
     let catalog = catalog_key(KIND_PIECE, key: key.view(), alloc)
     let held = try await mut self.catalog_get(device, key: catalog.view(), alloc)
@@ -417,29 +508,43 @@ fn Store.release_draft[D: disk::Device](mut self, device: D, draft: Draft, alloc
         None => {
         }
     }
+    var index: u64 = 0
     for key in draft.keys {
-        let catalog = catalog_key(KIND_PIECE, key: key.view(), alloc)
-        let Some(held) = try await mut self.catalog_get(device, key: catalog.view(), alloc) else {
-            continue
-        }
-        let entry = try decode_piece_entry(held.view(), alloc)
-        if entry.refcount == 0 {
-            discard try await mut self.catalog_remove(device, key: catalog.view(), alloc)
-            let Some(pointer) = disk::Pointer.of_bytes(entry.record.view()) else {
-                continue
-            }
-            mut self.log.release(pointer.target, bytes: u64.widen(disk::record_span(pointer.length)))
-        }
+        try await mut self.release_piece(device, index, key: key.view(), named: false, alloc)
+        index += 1
     }
 } Store.release_draft
 
-/// The id of the blob a closed draft holds: from its piece keys, or for one piece or none from its bytes.
-fn blob_id(draft: Draft, alloc: mem::Alloc) -> ident::HashValue {
-    if draft.keys.len() >= 2 {
-        return ident::HashValue.of_pieces(draft.keys.view(), alloc)
+/// Lets piece `index` of key `key` go, one blob entry fewer naming it when `named`: it is freed once no blob entry names it and no open draft holds it.
+pkg fn Store.release_piece[D: disk::Device](
+    mut self,
+    device: D,
+    index: u64,
+    key: Slice[u8],
+    named: bool,
+    alloc: mem::Alloc,
+    ) fails StoreError uses wait {
+    let piece_key = catalog_key(KIND_PIECE, key, alloc)
+    let Some(held) = try await mut self.catalog_get(device, key: piece_key.view(), alloc) else {
+        return
     }
-    return ident::HashValue.of_content(draft.opening.view())
-} blob_id
+    let entry = try decode_piece_entry(held.view(), alloc)
+    let names = match named {
+        true => entry.refcount.saturating_sub(1)
+        false => entry.refcount
+    }
+    if names > 0 or self.drafts_hold(index, key) {
+        if named {
+            try await mut self.catalog_put(device, key: piece_key.view(), value: wire_of(PieceEntry(record: take entry.record, refcount: names), alloc).view(), alloc)
+        }
+        return
+    }
+    discard try await mut self.catalog_remove(device, key: piece_key.view(), alloc)
+    let Some(pointer) = disk::Pointer.of_bytes(entry.record.view()) else {
+        return
+    }
+    mut self.log.release(pointer.target, bytes: u64.widen(disk::record_span(pointer.length)))
+} Store.release_piece
 
 /// Whether a piece's bytes have the key they are stored under.
 validator fn piece_holds(raw: Untrusted[Slice[u8]], index: u64, key: Slice[u8]) -> bool {

@@ -193,7 +193,7 @@ A commit entry keeps `record`, the commit record, while the commit is retained w
 
 ## Blob pieces
 
-A blob of n bytes has ⌈n / 64 KiB⌉ pieces; piece i holds bytes 65,536·i to 65,536·(i + 1) − 1. Its **piece key** is the chaining value, computed without the root flag, of the subtree of the blob's BLAKE3 tree that covers chunks 64·i to 64·i + 63, or the chunks that remain for the last piece. A blob id thus follows from its piece keys alone. Pieces with equal keys, which hold equal bytes at equal offsets in any blobs, are stored once. `draft_append` writes each piece as it fills; `draft_close` writes the blob record. The blob cache holds pieces in block-aligned frames that `map` maps read-only ([05-memory.md](05-memory.md#mapped-blobs)).
+A blob of n bytes has ⌈n / 64 KiB⌉ pieces; piece i holds bytes 65,536·i to 65,536·(i + 1) − 1. Its **piece key** is the chaining value, computed without the root flag, of the subtree of the blob's BLAKE3 tree that covers chunks 64·i to 64·i + 63, or the chunks that remain for the last piece. A blob id thus follows from its piece keys alone. Pieces with equal keys, which hold equal bytes at equal offsets in any blobs, are stored once. `draft_append` writes each piece but the last, `draft_close` the last piece and the blob record. The blob cache holds pieces in block-aligned frames that `map` maps read-only ([05-memory.md](05-memory.md#mapped-blobs)).
 
 ## Group commit
 
