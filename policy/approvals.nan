@@ -128,6 +128,13 @@ pub closed struct Held derives Render, Encode {
     pub reply: mem::Bytes
 } Held
 
+/// A write under way: the approval records it commits, the replies held for it, and the events it tells once committed.
+pub closed struct Flight derives Render, Encode {
+    pub records: mem::List[Approval]
+    pub replies: mem::List[Held]
+    pub told: mem::List[Told]
+} Flight
+
 /// An event `policy` emits once the records of a write are committed.
 pub closed enum Told derives Render, Encode {
     Asked(PolicyAsked)
@@ -284,10 +291,8 @@ fn least_expiry(requirements: mem::List[Requirement]) -> u16 {
     return least
 } least_expiry
 
-/// The key of the keyed task committing the approval records written, and of those verifying a decision's signature, plus the request's number.
+/// The key of the keyed task committing the approval records written.
 const WRITING: u64 = 4
-
-const VERIFYING: u64 = 0x1_0000_0000
 
 pub fn Overseer.ask(mut self, take asking: Asking, mut env: Env, mut cx: sys::Cx[Oversight]) -> Asked fails ApprovalFailure {
     let alloc = env.alloc
@@ -399,37 +404,25 @@ pub fn Overseer.approve(
                 mut self.reply_now(request, failure: ApprovalFailure.DecisionMismatch, mut cx, alloc)
                 fail ApprovalFailure.NotPending
             }
-            let keys = env.keys
-            let subject = decision.hash(alloc)
-            mut cx.spawn(key: VERIFYING + request, run: fn[take decided](out: sys::Outbox[Oversight]) fails task::Cancelled uses wait limits stack 16_384 {
-                var call = sys::Encoded.empty(alloc)
-                let reply = sys::Wire[keys::Keys].verify(mut call, principal: ident::Principal(text: decided.principal.text), kind: text::String.of("approval", alloc), subject, signature, former: false)
-                let verified = match first attempt await keys.call(take call, reply, alloc) {
-                    Ok(_) => true
-                    Err(os::PortError.Cancelled(cancelled)) => fail cancelled
-                    Err(_) => false
-                }
-                discard attempt await out.verified(request, approval: approval.number, take decided, effect: subject, verified)
-            })
+            mut self.begin(Errand.Verify(request: request, approval: approval.number, decided: take decided, effect: decision.hash(alloc), signature: signature), mut env, mut cx)
         }
         Deciding.Console(allow: _, constraint: _) => mut self.take_decision(at, request, take decided, effect: ident::HashValue.of_object(ident::Kind.Approval, bytes: b""), mut env, mut cx)
     }
     fail ApprovalFailure.NotPending
 } Overseer.approve
 
-/// Takes the decision of the request `request` on the approval `approval` once its signature verified, or answers `auth.bad-signature`.
+/// Takes the decision of the request `request` once its signature verified, or answers `auth.bad-signature`.
 fn Overseer.verified(
     mut self,
     take request: u64,
-    take approval: u64,
-    take decided: Decided,
-    take effect: ident::HashValue,
     take verified: bool,
     mut env: Env,
     mut cx: sys::Cx[Oversight],
     ) {
     let alloc = env.alloc
-    mut cx.cancel(key: VERIFYING + request)
+    let Some(Errand.Verify(request: _, approval: approval, decided: decided, effect: effect, signature: _)) = mut self.end_errand(VERIFYING + request, mut cx) else {
+        return
+    }
     if not verified {
         mut self.reply_now(request, failure: ApprovalFailure.BadSignature, mut cx, alloc)
         return
@@ -615,7 +608,7 @@ fn Overseer.sweep(mut self, now: ident::WallTime, mut env: Env, mut cx: sys::Cx[
 
 /// Queues the record of the approval kept at `at` for the next write, in place of an earlier one of the same number.
 fn Overseer.write(mut self, at: usize, alloc: mem::Alloc) {
-    let Some(record) = self.approvals[at].copied(alloc) else {
+    let Some(record) = duplicate(self.approvals[at], alloc) else {
         return
     }
     match self.outgoing.position(fn(each: Approval) => each.number == record.number) {
@@ -628,15 +621,15 @@ fn Overseer.write(mut self, at: usize, alloc: mem::Alloc) {
     mut self.outgoing.push(take record)
 } Overseer.write
 
-/// A copy of the approval, through its encoding.
-fn Approval.copied(self, alloc: mem::Alloc) -> Option[Approval] {
+/// A copy of `value`, through its encoding.
+fn duplicate[T: Encode](value: T, alloc: mem::Alloc) -> Option[T] {
     var bytes = mem::Bytes.empty(alloc)
-    mem::wire::Codec[Approval].encode(self, out: mut bytes)
-    return match attempt mem::wire::Codec[Approval].decode(Untrusted.of(bytes.view()), alloc) {
+    mem::wire::Codec[T].encode(value, out: mut bytes)
+    return match attempt mem::wire::Codec[T].decode(Untrusted.of(bytes.view()), alloc) {
         Ok(copy) => Some(take copy)
         Err(_) => None
     }
-} Approval.copied
+} duplicate
 
 /// Holds `outcome` as the reply to `request` until the records queued before it are written.
 fn Overseer.reply_after[T: Encode](mut self, request: u64, outcome: T, alloc: mem::Alloc) {
@@ -661,36 +654,69 @@ fn Overseer.reply_now(
 
 /// Has a keyed task commit the queued records to `/sys/approvals` and emit what they tell, once no write is under way, answering the replies held after them.
 fn Overseer.flush(mut self, mut env: Env, mut cx: sys::Cx[Oversight]) {
-    if self.writing or (self.outgoing.len() == 0 and self.replies.len() == 0) {
+    if self.flight.is_some() or (self.outgoing.len() == 0 and self.replies.len() == 0) {
         return
     }
-    self.writing = true
     let alloc = env.alloc
-    var records = mem::List[Approval].empty(alloc)
-    while self.outgoing.len() > 0 {
-        mut records.push(mut self.outgoing.remove(0))
+    let Some(records) = duplicate(self.outgoing, alloc) else {
+        return
     }
-    var replies = mem::List[Held].empty(alloc)
-    while self.replies.len() > 0 {
-        mut replies.push(mut self.replies.remove(0))
+    let Some(told) = duplicate(self.told, alloc) else {
+        return
     }
-    var told = mem::List[Told].empty(alloc)
-    while self.told.len() > 0 {
-        mut told.push(mut self.told.remove(0))
-    }
+    self.flight = Some(Flight(records: emptied(mut self.outgoing, alloc), replies: emptied(mut self.replies, alloc), told: emptied(mut self.told, alloc)))
     let approvals = env.approvals
     let events = env.events
-    mut cx.spawn(key: WRITING, run: fn[take records, take replies, take told](out: sys::Outbox[Oversight]) fails task::Cancelled uses wait limits stack 32_768 {
+    mut cx.spawn(key: WRITING, run: fn[take records, take told](out: sys::Outbox[Oversight]) fails task::Cancelled uses wait limits stack 32_768 {
         let code = try await commit_approvals(approvals, take records, alloc)
         if code.is_none() {
             for each in take told {
                 try await tell(events, told: take each, alloc)
             }
         }
-        discard attempt await out.approvals_written(replies: take replies, take code)
+        discard attempt await out.approvals_written(take code)
     })
     mut self.summarize(mut cx, alloc)
 } Overseer.flush
+
+/// Moves what `list` holds out of it.
+fn emptied[T: Send](mut list: mem::List[T], alloc: mem::Alloc) -> mem::List[T] {
+    var moved = mem::List[T].empty(alloc)
+    while list.len() > 0 {
+        mut moved.push(mut list.remove(0))
+    }
+    return moved
+} emptied
+
+/// Queues again, ahead of what is queued, what a write cut short carried, each record unless a later one of its number is; without `awaited`, the replies held, the errands and the proposals being weighed go, as their requests ended.
+fn Overseer.requeue(mut self, awaited: bool, alloc: mem::Alloc) {
+    match mut self.flight.extract() {
+        Some(Flight(records: records, replies: replies, told: told)) => {
+            for record in take records {
+                if self.outgoing.position(fn(each: Approval) => each.number == record.number).is_none() {
+                    mut self.outgoing.push(take record)
+                }
+            }
+            let later = emptied(mut self.replies, alloc)
+            self.replies = replies
+            for held in take later {
+                mut self.replies.push(take held)
+            }
+            let told_later = emptied(mut self.told, alloc)
+            self.told = told
+            for each in take told_later {
+                mut self.told.push(take each)
+            }
+        }
+        None => {
+        }
+    }
+    if not awaited {
+        mut self.replies.truncate(0)
+        mut self.errands.truncate(0)
+        mut self.proposing.truncate(0)
+    }
+} Overseer.requeue
 
 /// Publishes the summary of `policy`.
 fn Overseer.summarize(mut self, mut cx: sys::Cx[Oversight], alloc: mem::Alloc) {
@@ -700,14 +726,10 @@ fn Overseer.summarize(mut self, mut cx: sys::Cx[Oversight], alloc: mem::Alloc) {
 } Overseer.summarize
 
 /// Answers the replies held for a write that ended, each with the store's failure when it did not commit, then writes what was queued meanwhile.
-fn Overseer.approvals_written(
-    mut self,
-    take replies: mem::List[Held],
-    take code: Option[text::String],
-    mut env: Env,
-    mut cx: sys::Cx[Oversight],
-    ) {
-    self.writing = false
+fn Overseer.approvals_written(mut self, take code: Option[text::String], mut env: Env, mut cx: sys::Cx[Oversight]) {
+    let Some(Flight(records: _, replies: replies, told: _)) = mut self.flight.extract() else {
+        return
+    }
     let alloc = env.alloc
     let refused = match code {
         Some(failed) => Some(text::Fixed[32].of(failed.as_str()))
@@ -856,3 +878,25 @@ test approvals_complete_once_each_rule_has_its_quorum_of_distinct_approvers for 
     let two = approval.complete(alloc)
     expect not one and not repeated and two and approval.constraint() == Constraint.HashFor(seconds: 30)
 } approvals_complete_once_each_rule_has_its_quorum_of_distinct_approvers
+
+test a_write_cut_short_is_queued_again_with_the_replies_still_awaited for Overseer.requeue {
+    let alloc = testing::world().alloc
+    var kept = Overseer.fresh(alloc)
+    for number in 1..=2u64 {
+        var record = asked_of(Channel.Any, quorum: 1, irreversible: false, alloc)
+        record.number = number
+        mut kept.approvals.push(take record)
+        mut kept.write(at: usize.widen(number) - 1, alloc)
+        mut kept.reply_after(request: number, outcome: number, alloc)
+    }
+    kept.flight = Some(Flight(records: emptied(mut kept.outgoing, alloc), replies: emptied(mut kept.replies, alloc), told: mem::List.empty(alloc)))
+    kept.approvals[1].state = ApprovalState.Allowed
+    mut kept.write(at: 1, alloc)
+    mut kept.reply_after(request: 3, outcome: 3u64, alloc)
+    mut kept.requeue(awaited: true, alloc)
+    expect kept.flight.is_none() and kept.outgoing.len() == 2
+    expect kept.outgoing[0].number == 2 and kept.outgoing[0].state == ApprovalState.Allowed and kept.outgoing[1].number == 1
+    expect kept.replies.len() == 3 and kept.replies[0].request == 1 and kept.replies[2].request == 3
+    mut kept.requeue(awaited: false, alloc)
+    expect kept.outgoing.len() == 2 and kept.replies.len() == 0
+} a_write_cut_short_is_queued_again_with_the_replies_still_awaited

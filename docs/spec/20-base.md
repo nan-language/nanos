@@ -8,7 +8,7 @@ A **base instance** is an instance whose component is linked into the [kernel im
 
 - The base components form the kernel image's base bundle, of provenance `vendor`, and their specifications set `InstanceSpec.principal` to `system` ([base instances](10-code.md#base-instances)). Genesis writes their specifications, configuration records and grants ([genesis](13-tree.md#genesis)), and their top-level monikers are reserved ([instances](06-execution.md#instances)).
 - They run in the shared space, except `keys`, which runs alone in an isolated space ([placement](09-authority.md#placement)).
-- Their restart policy is `permanent` ([restarts](06-execution.md#restarts)).
+- Their restart policy is `permanent` ([restarts](06-execution.md#restarts)). A change that has another instance's Env rebuilt ([instance specifications](06-execution.md#instance-specifications)) restarts them, but for `clock`, `keys`, `net` and `policy`.
 - They update like any instance ([live update](10-code.md#live-update)) and all run in recovery mode ([recovery](03-boot.md#recovery)).
 - A session reaches an operation as `call <moniker> <operation>(<args>)`, a one-step plan the policy decides ([evaluation](19-oversight.md#evaluation)); an operation the tables give a holder is masked off every other port ([ports](07-communication.md#ports)) and refused to sessions (`auth.denied`), but for `enroll` of `keys`, which `link` calls for them. An operation that one base instance alone calls of another, as `store` asks `devices` for its volume, is held by its caller and stays out of the tables. A name naming nothing fails with `request.unknown-name` ([requests](18-link.md#requests)), which the tables omit.
 

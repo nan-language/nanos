@@ -52,7 +52,7 @@ The plan steps `start <moniker>` and `stop <moniker>` write `stopped`, and `upda
 | `stopped` | a start or a stop |
 | `lazy` | applied at the next start |
 
-An **Env rebuild** pauses the intake at quiescence, cancels the keyed tasks with acknowledgement ([NaN 17 §Acknowledged cancellation](https://github.com/nan-language/nan/blob/main/docs/spec/17-suspension-io.md#acknowledged-cancellation)), builds a new Env, calls `Resume` with reason `Rewired`, and resumes the intake. A **paused** intake receives messages and delivers none.
+An **Env rebuild** pauses the intake at quiescence, cancels the keyed tasks with acknowledgement ([NaN 17 §Acknowledged cancellation](https://github.com/nan-language/nan/blob/main/docs/spec/17-suspension-io.md#acknowledged-cancellation)), builds a new Env, calls `Resume` with reason `Rewired`, and resumes the intake. An instance holding a device restarts instead, as do the base instances whose keyed tasks do work their state does not describe ([common rules](20-base.md#common-rules)). A **paused** intake receives messages and delivers none.
 
 ## Runner
 
@@ -151,6 +151,7 @@ A **stop** is a specification change setting `stopped` or removing the specifica
 | `running` | a job's `main` returns or fails | `stopped`, or `starting` under `permanent` | [results](#branches-and-results) |
 | `running` | stop | `stopping` | [stopping](#stopping) |
 | `running` | restart | `stopping`, then `starting` | the intake keeps its messages |
+| `running` | [Env rebuild](#instance-specifications) | `running` | `instance.started`; the intake keeps its messages meanwhile |
 | `running` | update step | `updating` | [live update](10-code.md#live-update) |
 | `updating` | update completed, aborted or reverted | `running` | |
 | `updating` | stop or restart | `stopping` once the update completes or aborts ([live update](10-code.md#live-update)), then `starting` for a restart | [stopping](#stopping) |
@@ -170,7 +171,7 @@ An instance is `converged` in `/live` when `running` or `hibernated`, or `stoppe
 ### Starting
 
 1. The runner gives the instance a new incarnation, except for a revival, and draws its domain, in the space of its placement, and its budget ([cells and limits](05-memory.md#cells-and-limits)). A refused draw is handled as a trap.
-2. It builds the Env from `wiring`, `grants` and the configuration record ([Env construction](09-authority.md#env-construction)). An Env field without a source, or with a source of another type, sends the instance to `failed` with `instance.env-incomplete`; a wire failing its check, with `port.incompatible`.
+2. It builds the Env from `wiring`, `grants` and the configuration record ([Env construction](09-authority.md#env-construction)). An Env field without a source, or with a source of another type, sends the instance to `failed` with `instance.env-incomplete`; a wire whose target has no specification, with `port.no-target`; one failing its check, with `port.incompatible`.
 3. It loads the bundle when no instance uses it ([loading](10-code.md#loading)). A loading failure sends the instance to `failed` with its code.
 4. A revival decodes its hibernation image, or the checkpoint standing as it ([hibernation memory](05-memory.md#hibernation-memory)); any other start of a checkpointed instance with a checkpoint decodes its latest checkpoint; any other start calls `start(mut env)`. An image or a checkpoint that does not decode sends the instance to `failed` with `instance.checkpoint-undecodable`.
 5. It calls `resume`, when the state implements `Resume`.
@@ -271,7 +272,7 @@ A `lazy` instance enters `hibernated` without an image when it is created or its
 
 ## Forks
 
-A **fork** is a copy of an instance that the runner makes at quiescence for a [preview](14-changes.md#preview) or a [replay](17-observability.md#replay). It encodes the state and decodes it into a new domain, under the instance's bundle or the bundle a replay names, with an Env of recording substitutes (requires [N27](22-nan.md#n27)). A fork handles only the calls the preview or replay gives it, with an Env like the instance's own, in which a grant revoked since confers nothing. Its held effects are recorded and never released. It never checkpoints, never appears in `/live`, and ends with its preview or replay. An instance holding a resource is never forked.
+A **fork** is a copy of an instance that the runner makes at quiescence for a [preview](14-changes.md#preview) or a [replay](17-observability.md#replay). It encodes the state and decodes it into a new domain, under the instance's bundle or the bundle a replay names, with an Env of recording substitutes (requires [N27](22-nan.md#n27)). A fork handles only the calls the preview or replay gives it, within the instance's [handler limits](#handler-limits), with an Env like the instance's own, in which a grant revoked since confers nothing; the Env of a preview's fork is built from the specifications and grants of the preview's branch ([forked runs](14-changes.md#forked-runs)). Its held effects are recorded and never released. It never checkpoints, never appears in `/live`, and ends with its preview or replay. An instance holding a resource is never forked.
 
 ## Jobs
 
@@ -340,7 +341,7 @@ A field whose grant is absent denies every operation (requires [N65](22-nan.md#n
 
 | Kind | Payload | Section |
 | --- | --- | --- |
-| `instance.started` | incarnation; `start`, `checkpoint <n>` or `revival` | [Starting](#starting) |
+| `instance.started` | incarnation; `start`, `checkpoint <n>`, `revival`, `update` or `rebuild` | [Starting](#starting) |
 | `instance.stopped` | whether the domain was abandoned | [Stopping](#stopping) |
 | `instance.trapped` | incarnation, trap kind, dead letter `seq` | [Trap handling](#trap-handling) |
 | `instance.failed` | code or trap kind, restarts in the period, escalation target | [Restarts](#restarts) |

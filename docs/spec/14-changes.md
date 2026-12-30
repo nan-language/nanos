@@ -102,12 +102,13 @@ A failure ends the preview, which commits nothing; the store deletes the preview
 
 ### Forked runs
 
-A **forked run** runs, one level deep, a `call` or `redeliver` step's message, or an activation's `start`, or `Resume` when the instance keeps its state, then one `Health` probe, on a [fork](06-execution.md#forks) of the [instance](06-execution.md#instances): a fresh one for a `Start` activation, its state decoded or migrated for the new [bundle](10-code.md#artefacts-and-bundles) for an `Update` (requires [N3](22-nan.md#n3), [N5](22-nan.md#n5)). `Stop` and `Reboot` activations run nothing.
+A **forked run** runs, one level deep, a `call` or `redeliver` step's message, or an activation's `start`, or `Resume` when the instance keeps its state, then one `Health` probe, on a [fork](06-execution.md#forks) of the [instance](06-execution.md#instances): from what a [start](06-execution.md#starting) finds for a `Start` or a `Restart` activation, and from the instance's state for a `Rebuild` or, decoded or migrated for the new [bundle](10-code.md#artefacts-and-bundles), for an `Update` (requires [N3](22-nan.md#n3), [N5](22-nan.md#n5)). An instance that a plan activates in several ways has one forked run, of the activation other than its `Rebuild`. `Stop` and `Reboot` activations run nothing.
 
+- A message to an instance that is not running finds the fork started as the message would start it: its `start` runs, or its state is restored, then its `Resume`, whose sends and spawned tasks are not the step's.
 - The fork's substitutes serve store reads and writes from the preview branch; its sends to other instances and the messages it sends itself through `Cx.send` and `Cx.after` become **held outputs**, and the keyed tasks it spawns **held spawns**, which never run; calls of class above `recorded` on its other capabilities are recorded and answered with the operation's `Unit` success, and a call whose result is not `Unit` ends the run with the fault `opaque` (requires [N27](22-nan.md#n27)).
 - A trap or an `Unhealthy` reply is a fault of the effect set and ends the run.
 - An instance holding a resource is never forked: a step targeting it takes its operation's declared class, and its effects are `Declared`.
-- An activation that needs a grant the plan makes live runs nothing: the effects of its step are `Declared`.
+- A fork's Env is built from the specifications and grants of the preview branch. One that a start would refuse with `instance.env-incomplete`, `port.no-target` or `port.incompatible` ([starting](06-execution.md#starting)) fails the preview with that code; any other code keeping a fork from being built is a fault of the effect set.
 - The forks' encoded states and the recorded inputs of one plan total at most 1 MiB (`PlanConfig.preview_bytes`); beyond, the preview fails with `plan.preview-too-large`.
 
 A forked run records its nondeterministic inputs:

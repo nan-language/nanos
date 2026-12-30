@@ -19,6 +19,8 @@ enum Then derives Copy, Eq {
     Restart
     /// A start under the bundle an update or its revert moves the instance to, from the state the old code handed.
     Update
+    /// The return of the incarnation on an Env built anew, from the state its domain handed.
+    Rebuild
     /// A start after the backoff, as the policy `permanent` gives after an end that no fault caused.
     Again
     /// What the restart policy gives after a fault of the kind `kind`.
@@ -49,9 +51,9 @@ fn Driver.overran(mut self, incarnation: u64) {
     }
 } Driver.overran
 
-/// Abandons the domain of the incarnation `incarnation` that lingered past its stop.
-fn Driver.lingered(mut self, incarnation: u64) {
-    if incarnation == self.incarnation and self.lifecycle == Some(os::Lifecycle.Stopping) {
+/// Abandons the domain that lingered past the stop numbered `stop`.
+fn Driver.lingered(mut self, stop: u64) {
+    if stop == self.stops and self.lifecycle == Some(os::Lifecycle.Stopping) {
         self.abandonment = Abandonment.Lingered
         self.trigger()
     }
@@ -71,10 +73,13 @@ fn Driver.runs(self) -> bool {
     }
 } Driver.runs
 
-/// The lifecycle the instance shows: `updating` while an update or its revert is under way.
+/// The lifecycle the instance shows: `updating` while an update or its revert is under way, `running` while its Env is rebuilt.
 fn Driver.state(self) -> Option[os::Lifecycle] {
     if self.updates() {
         return Some(os::Lifecycle.Updating)
+    }
+    if self.rebuilding {
+        return Some(os::Lifecycle.Running)
     }
     return self.lifecycle
 } Driver.state
@@ -93,7 +98,7 @@ fn Shared.restart[J: Journal](
     }
 } Shared.restart
 
-/// Restarts the instance, or starts it from `failed`, what its Env is built from having changed; one waiting for its supervisor starts under the change once that has.
+/// Restarts the instance, or starts it from `failed`, what it runs on having changed; one waiting for its supervisor starts under the change once that has.
 fn Shared.renew[J: Journal](
     self,
     mut driver: Driver,
@@ -131,14 +136,14 @@ fn Shared.create_or_start[J: Journal](
         driver.lifecycle = Some(os::Lifecycle.Hibernated)
         return
     }
-    if driver.awaits_renewal() {
+    if driver.awaits_renewal() and driver.rebuilt.is_none() {
         driver.lifecycle = Some(os::Lifecycle.Starting)
         return
     }
     try await self.start(mut driver, sender, journal, s)
 } Shared.create_or_start
 
-/// Stops the instance, `then` following: its queued calls stay when it starts again and are dropped or failed otherwise, and unless an update moves it, what a hibernation left it is dropped and its probation ends. A stop asked for while an update is under way waits until the update completes or aborts.
+/// Stops the instance, `then` following: its queued calls stay when it starts again and are dropped or failed otherwise, and unless an update moves it, its probation ends and, but for a rebuild of its Env, what a hibernation left it is dropped. A stop asked for while an update is under way waits until the update completes or aborts, a rebuild giving way to any other.
 fn Shared.stop[J: Journal](
     self,
     mut driver: Driver,
@@ -149,7 +154,9 @@ fn Shared.stop[J: Journal](
     ) fails task::Cancelled uses wait {
     if then != Then.Update {
         if driver.updates() {
-            driver.pending = Some(then)
+            if then != Then.Rebuild or driver.pending.is_none() {
+                driver.pending = Some(then)
+            }
             return
         }
         let ended = match then.returns() {
@@ -157,7 +164,9 @@ fn Shared.stop[J: Journal](
             false => journal::ProbationEnd.Stop
         }
         try await self.end_probation(mut driver, ended, journal)
-        mut driver.forget_hibernation()
+        if then != Then.Rebuild {
+            mut driver.forget_hibernation()
+        }
     }
     if then == Then.Stop {
         driver.spec.stopped = true
@@ -179,6 +188,8 @@ fn Shared.stop[J: Journal](
     }
     let sleeping = driver.lifecycle == Some(os::Lifecycle.Hibernated)
     driver.lifecycle = Some(os::Lifecycle.Stopping)
+    driver.rebuilding = then == Then.Rebuild
+    driver.stops += 1
     let Some(domain) = driver.domain else {
         if driver.job.is_some() and not then.returns() {
             mut driver.cancel_job("stop")
@@ -196,9 +207,10 @@ fn Shared.stop[J: Journal](
         mut driver.cancel_job("stop")
         return
     }
-    let hand = match driver.updates() and not driver.reverts() {
-        true => Some(Handing(under: self.handing_shape(driver)))
-        false => None
+    let hand = match first then {
+        Then.Rebuild => Some(Handing(under: None))
+        Then.Update if not driver.reverts() => Some(Handing(under: self.handing_shape(driver)))
+        else => None
     }
     discard attempt await domain.deliveries.send(Delivery.Stop(hand: hand))
 } Shared.stop
@@ -243,6 +255,15 @@ fn Shared.ended[J: Journal](
         else => {
         }
     }
+    if driver.handed_for_rebuild(outcome) {
+        try await self.end_reservation(mut driver)
+        discard try await self.leave_domain(mut driver, outcome, sender, journal, s)
+        driver.lifecycle = Some(os::Lifecycle.Stopped)
+        try await self.after_stop(mut driver, sender, journal, s)
+        try await mut driver.settle()
+        return
+    }
+    driver.rebuilding = false
     try await self.end_reservation(mut driver)
     let raised = try await self.leave_domain(mut driver, outcome, sender, journal, s)
     let ordered = driver.lifecycle == Some(os::Lifecycle.Stopping) and (driver.then != Then.Update or driver.reverts())
@@ -316,7 +337,7 @@ fn Shared.after_stop[J: Journal](
             try await self.give_up(mut driver, code, journal, cause: driver.cause)
             mut driver.end_job()
         }
-        Then.Restart or Then.Update => try await self.create_or_start(mut driver, sender, journal, s, lazily: false)
+        Then.Restart or Then.Update or Then.Rebuild => try await self.create_or_start(mut driver, sender, journal, s, lazily: false)
         Then.Again => {
             let ns = mut driver.restarts.count(driver.spec.restart, started_ns: driver.started_ns, now_ns: now(self.config.clock))
             self.start_after(mut driver, ns, sender, s)
@@ -338,6 +359,7 @@ fn Shared.not_started[J: Journal](
     journal: J,
     s: task::Scope,
     ) fails task::Cancelled uses wait {
+    driver.rebuilding = false
     if mut driver.revert(reason: journal::RevertReason.Aborted(code: code)) {
         self.start_after(mut driver, ns: 0, sender, s)
         return
@@ -386,18 +408,18 @@ fn Shared.start_after(
     })
 } Shared.start_after
 
-/// Tells the driver on a task of `s` when incarnation `incarnation` has spent the grace of `grace_ms` that ending its keyed tasks has, after which the driver abandons its domain.
+/// Tells the driver on a task of `s` when the stop numbered `stop` has spent the grace of `grace_ms` that ending the keyed tasks has, after which the driver abandons the domain.
 fn Shared.linger(
     self,
     s: task::Scope,
     take inputs: task::Sender[Input],
-    incarnation: u64,
+    stop: u64,
     grace_ms: u64,
     ) {
     let clock = self.config.clock
     discard s.spawn(fn[take inputs]() fails task::Cancelled uses wait limits stack 8_192 {
         try await clock.sleep(grace_ms)
-        discard attempt await inputs.send(Input.Lingered(incarnation: incarnation))
+        discard attempt await inputs.send(Input.Lingered(stop: stop))
     })
 } Shared.linger
 
@@ -415,7 +437,7 @@ fn Shared.give_up[J: Journal](
     try await self.fail_instance(mut driver, code, escalation: None, journal, cause)
 } Shared.give_up
 
-/// Sends the instance to `failed` for the reason `code` in work of the cause `cause`, its failure counting against the supervisor `escalation`: its queued calls are dropped or failed, its gate closes, and the revert under way ends.
+/// Sends the instance to `failed` for the reason `code` in work of the cause `cause`, its failure counting against the supervisor `escalation`: its queued calls are dropped or failed as are the requests it postponed, its gate closes, and the revert under way ends.
 fn Shared.fail_instance[J: Journal](
     self,
     mut driver: Driver,
@@ -428,8 +450,10 @@ fn Shared.fail_instance[J: Journal](
     try await self.end_reservation(mut driver)
     mut driver.reverted(count: 0, journal)
     driver.lifecycle = Some(os::Lifecycle.Failed)
+    driver.rebuilding = false
     driver.gate.set(open: false)
     try await mut driver.refuse_queued()
+    try await mut driver.end_postponed(Ending.ServerStopped)
     journal.record(driver.slot, cause, event: Event.Failed(code: code, restarts: u32.fit(driver.restarts.times.len()), escalation: escalation))
 } Shared.fail_instance
 

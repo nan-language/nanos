@@ -240,7 +240,7 @@ A plan step `revoke g<n>` removes the grant and every grant descending from it, 
 
 ## Env construction
 
-The runner builds an instance's Env at every start, restore, revival and update ([starting](06-execution.md#starting)) from its spec's `grants`, which map Env fields to grant numbers, its `wiring`, which maps Env fields to wires ([wiring](07-communication.md#wiring)), and the instance's configuration record at `/sys/config/<moniker>`. Capabilities derive no `Encode`, so none outlives a restart or a reboot: after a reboot, authority is exactly what the records describe.
+The runner builds an instance's Env at every start, restore, revival, update and [Env rebuild](06-execution.md#instance-specifications) ([starting](06-execution.md#starting)) from its spec's `grants`, which map Env fields to grant numbers, its `wiring`, which maps Env fields to wires ([wiring](07-communication.md#wiring)), and the instance's configuration record at `/sys/config/<moniker>`. Capabilities derive no `Encode`, so none outlives a restart or a reboot: after a reboot, authority is exactly what the records describe.
 
 1. A field of type `mem::Alloc`, `task::Executor` or `sys::Log` receives the instance's cell, executor and journal stream.
 2. A field named in `grants` receives a capability minted from that grant, which must be live, held by `inst.<moniker>` and of an object minting the field's kind. A `Device` grant yields runner-held resources ([runner tables](06-execution.md#runner-tables); requires [N28](22-nan.md#n28)).

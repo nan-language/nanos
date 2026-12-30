@@ -255,7 +255,7 @@ The unavailability of steps 2 to 7, without the acknowledgement of cancelled I/O
 - the [flight recorder](17-observability.md#flight-recorders) records the instance's full inputs and the results of its nondeterministic capability calls;
 - the runner asks `Health` at its start and every 10 s (`Probation.health_s`), as [system interfaces](06-execution.md#system-interfaces) states.
 
-It reverts the update on an abandonment of the instance's domain ([trap handling](06-execution.md#trap-handling)), on a failed health check, or on a **regression**: at its end, the p99 handler latency during probation exceeds twice (`Probation.latency_factor`) the previous bundle's p99 over its last hour of running, plus 100 µs (`Probation.latency_margin_us`). No regression is computed when the previous bundle handled fewer than 100 messages in that hour. A probation also ends, without a revert, when its recording reaches 16 MiB (`Probation.max_record_bytes`), at a stop or a restart of an instance it covers, and at a reboot. A probation ending without a revert emits `update.passed` unless a reboot ended it. The old bundle then unloads when unused. These fields form the record `Probation`, the field `probation` of `SupervisorConfig` at `/sys/config/supervisor` ([`supervisor`](20-base.md#supervisor)).
+It reverts the update on an abandonment of the instance's domain ([trap handling](06-execution.md#trap-handling)), on a failed health check, or on a **regression**: at its end, the p99 handler latency during probation exceeds twice (`Probation.latency_factor`) the previous bundle's p99 over its last hour of running, plus 100 µs (`Probation.latency_margin_us`). No regression is computed when the previous bundle handled fewer than 100 messages in that hour. A probation also ends, without a revert, when its recording reaches 16 MiB (`Probation.max_record_bytes`), at a stop, a restart or an [Env rebuild](06-execution.md#instance-specifications) of an instance it covers, and at a reboot. A probation ending without a revert emits `update.passed` unless a reboot ended it. The old bundle then unloads when unused. These fields form the record `Probation`, the field `probation` of `SupervisorConfig` at `/sys/config/supervisor` ([`supervisor`](20-base.md#supervisor)).
 
 A **revert** runs these steps:
 
@@ -295,7 +295,7 @@ A new generation's kernel image folds in the bundles of updated base instances, 
 | `code.loaded` | code hash, space, code bytes | [Loading](#loading) |
 | `code.unloaded` | code hash, space | [Loading](#loading) |
 | `update.started` | moniker, old and new code hash, migration class | [Live update](#live-update) |
-| `update.passed` | moniker, code hash, messages handled, what ended it: its bounds, the recording bound, a stop or a restart | [Probation](#probation) |
+| `update.passed` | moniker, code hash, messages handled, what ended it: its bounds, the recording bound, a stop, or a restart or an Env rebuild | [Probation](#probation) |
 | `update.reverted` | moniker, old and new code hash, reason, inputs replayed, inputs dead-lettered | [Live update](#live-update), [Probation](#probation) |
 
 ## Codes
