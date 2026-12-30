@@ -39,12 +39,61 @@ fn opened(alloc: mem::Alloc) -> Ends {
     return Ends(client: take client, server: take server)
 } opened
 
+/// The server that took `syn` from `client`, their handshake over.
+fn server_of(syn: frames::Segment, mut client: Connection, alloc: mem::Alloc) -> Connection {
+    var server = Connection.accept(syn, initial: 9_000, mss: 1_460, now: 0, alloc)
+    discard deliver(mut server.output(0, alloc), receiver: mut client, now: 1, alloc)
+    discard deliver(mut client.output(1, alloc), receiver: mut server, now: 2, alloc)
+    return server
+} server_of
+
+test a_peer_that_asks_for_empty_segments_still_gets_data for Connection.take_syn {
+    let alloc = testing::world().alloc
+    var client = Connection.connect(initial: 1_000, mss: 1_460, now: 0, deadline: 15_000, alloc)
+    var syn = header_of((mut client.output(0, alloc))[0])
+    syn.options.mss = Some(0)
+    var server = server_of(syn, mut client, alloc)
+    discard mut server.write(b"hello over tcp", alloc)
+    let data = mut server.output(10, alloc)
+    expect data.len() == 1 and data[0].data.len() == 14
+} a_peer_that_asks_for_empty_segments_still_gets_data
+
+test only_a_newer_syn_ends_time_wait for Connection.gives_way {
+    let alloc = testing::world().alloc
+    let Ends(client: _, server: opened_server) = opened(alloc)
+    var lingering = opened_server
+    lingering.state = State.TimeWait
+    var newer = Connection.connect(initial: 1_000, mss: 1_460, now: 1, deadline: 15_000, alloc)
+    var syn = header_of((mut newer.output(1, alloc))[0])
+    let duplicate = lingering.gives_way(syn)
+    syn.seq = lingering.received
+    let numbered = lingering.gives_way(syn)
+    syn.options.timestamp = None
+    let unstamped = lingering.gives_way(syn)
+    syn.seq = lingering.received.wrapping_sub(1)
+    expect not duplicate and numbered and unstamped and not lingering.gives_way(syn)
+} only_a_newer_syn_ends_time_wait
+
 /// Up to `max` bytes `connection` received in order, taken.
 fn read_from(mut connection: Connection, max: u32, alloc: mem::Alloc) -> Untrusted[mem::Bytes] {
     let read = connection.readable.peek(max, alloc)
     mut connection.drop_front(u32.truncate(read.byte_len()))
     return read
 } read_from
+
+test a_read_that_opens_no_window_sends_nothing for Connection.drop_front {
+    let alloc = testing::world().alloc
+    var client = Connection.connect(initial: 1_000, mss: 1_460, now: 0, deadline: 15_000, alloc)
+    var syn = header_of((mut client.output(0, alloc))[0])
+    syn.options.scale = None
+    var server = server_of(syn, mut client, alloc)
+    discard mut client.write(counting(1_448 * 3, alloc).view(), alloc)
+    discard deliver(mut client.output(10, alloc), receiver: mut server, now: 11, alloc)
+    let acknowledged = mut server.output(11, alloc)
+    let read = read_from(mut server, max: 10_000, alloc)
+    let told = mut server.output(12, alloc)
+    expect read.byte_len() == 1_448 * 3 and acknowledged.len() == 1 and told.len() == 0
+} a_read_that_opens_no_window_sends_nothing
 
 test connections_handshake_exchange_data_and_close for Connection.arrived {
     let alloc = testing::world().alloc
@@ -125,6 +174,50 @@ test lost_segments_return_through_sack_and_timeout for Connection.expire {
     let again = mut client.output(2_000, alloc)
     expect again.len() == 1 and again[0].seq == lost[0].seq and again[0].data.len() == 4
 } lost_segments_return_through_sack_and_timeout
+
+/// Whether a server took for a loss the acknowledgements of segments received twice, then those of a segment that never came.
+struct Judged {
+    repeats: bool
+    loss: bool
+} Judged
+
+/// How a server, `sack` agreed or not, judges what follows a timeout of data its client had received: three acknowledgements of segments received twice, then those drawn by five of six new segments.
+fn judged(sack: bool, alloc: mem::Alloc) -> Judged {
+    var client = Connection.connect(initial: 1_000, mss: 1_460, now: 0, deadline: 15_000, alloc)
+    var syn = header_of((mut client.output(0, alloc))[0])
+    syn.options.sack_permitted = sack
+    var server = server_of(syn, mut client, alloc)
+    let data = counting(1_448 * 6, alloc)
+    discard mut server.write(data.view(), alloc)
+    discard deliver(mut server.output(10, alloc), receiver: mut client, now: 11, alloc)
+    var ack = header_of((mut client.output(11, alloc))[0])
+    mut server.expire(2_000)
+    discard mut server.output(2_000, alloc)
+    discard mut server.arrived(ack, data: Untrusted.of(b""), now: 2_001, alloc)
+    server.congestion.window = 20_000
+    discard mut server.write(data.view(), alloc)
+    var sent = mut server.output(2_002, alloc)
+    if sack {
+        mut ack.options.add_block(frames::Block(left: 9_001, right: 10_449))
+    }
+    for _ in 0..<3u32 {
+        discard mut server.arrived(ack, data: Untrusted.of(b""), now: 2_003, alloc)
+    }
+    let repeats = server.recovery.is_some()
+    discard mut sent.remove(1)
+    for each in take sent {
+        discard mut client.arrived(header_of(each), data: Untrusted.of(each.data.view()), now: 2_004, alloc)
+        discard deliver(mut client.output(2_004, alloc), receiver: mut server, now: 2_005, alloc)
+    }
+    return Judged(repeats: repeats, loss: server.recovery.is_some())
+} judged
+
+test segments_received_twice_show_no_loss for Connection.detect_loss {
+    let alloc = testing::world().alloc
+    let selective = judged(sack: true, alloc)
+    let cumulative = judged(sack: false, alloc)
+    expect not selective.repeats and selective.loss and not cumulative.repeats and cumulative.loss
+} segments_received_twice_show_no_loss
 
 /// Runs the timers of both ends from `now` to `end` in steps of a second, handing each the segments of the other while `answering`; gives the bytes the client sent meanwhile.
 fn run_until(
@@ -256,3 +349,88 @@ test pieces_received_ahead_never_overlap for Connection.hold_ahead {
     let same = testing::same(read, expected: Untrusted.of(take expected))
     expect same and ends.server.ahead.len() == 0
 } pieces_received_ahead_never_overlap
+
+/// The number after `drawn` in a sequence that looks random.
+fn drawn_after(drawn: u64) -> u64 {
+    let mixed = drawn.wrapping_add(0x9E37_79B9_7F4A_7C15).wrapping_mul(0xBF58_476D_1CE4_E5B9)
+    return mixed ^ (mixed >> 31)
+} drawn_after
+
+/// `segment` with one of its fields, in most cases, as `drawn` makes it up.
+fn made_up(segment: frames::Segment, drawn: u64) -> frames::Segment {
+    let word = u32.truncate(drawn >> 16)
+    let value = match (drawn >> 8) % 4 {
+        0 => 0u32
+        1 => 1
+        2 => 0xFFFF_FFFF
+        else => word
+    }
+    var changed = segment
+    match drawn % 12 {
+        0 => {
+            changed.seq = segment.seq.wrapping_add(value)
+        }
+        1 => {
+            changed.ack = segment.ack.wrapping_add(value)
+        }
+        2 => {
+            changed.flags = u8.truncate(word)
+        }
+        3 => {
+            changed.window = u16.truncate(value)
+        }
+        4 => {
+            changed.options.mss = Some(u16.truncate(value))
+        }
+        5 => {
+            changed.options.scale = Some(u8.truncate(value))
+        }
+        6 => {
+            changed.options.timestamp = Some(frames::Stamps(value: value, echo: word))
+        }
+        7 => {
+            let block = frames::Block(left: segment.ack.wrapping_add(value), right: segment.ack.wrapping_add(word % 9_000))
+            changed.options = frames::Options(mss: None, scale: None, sack_permitted: false, timestamp: segment.options.timestamp, blocks: Array[frames::Block, 4].filled(block), block_count: 1)
+        }
+        else => {
+        }
+    }
+    return changed
+} made_up
+
+/// Has `from` write and send, and `to` take each segment as `drawn` makes it up, one in eight lost.
+fn exchange(
+    mut from: Connection,
+    mut to: Connection,
+    now: u64,
+    drawn: u64,
+    alloc: mem::Alloc,
+    ) {
+    var next = drawn
+    mut from.expire(now)
+    discard mut from.write(counting(u32.truncate(next >> 40) % 9_000, alloc).view(), alloc)
+    for each in mut from.output(now, alloc) {
+        next = drawn_after(next)
+        if (next >> 60) == 0 {
+            continue
+        }
+        discard mut to.arrived(made_up(header_of(each), drawn: next), data: Untrusted.of(each.data.view()), now, alloc)
+    }
+    discard read_from(mut to, max: 20_000, alloc)
+} exchange
+
+test segments_a_peer_makes_up_stop_nothing for Connection.arrived (seed: u64) {
+    let alloc = testing::world().alloc
+    var client = Connection.connect(initial: 1_000, mss: 1_460, now: 0, deadline: 15_000, alloc)
+    let syn = made_up(header_of((mut client.output(0, alloc))[0]), drawn: seed)
+    var server = Connection.accept(syn, initial: 9_000, mss: 1_460, now: 0, alloc)
+    var drawn = seed
+    var now: u64 = 0
+    for _ in 0..<40u32 {
+        drawn = drawn_after(drawn)
+        now += (drawn >> 24) % 700
+        exchange(from: mut server, to: mut client, now, drawn, alloc)
+        exchange(from: mut client, to: mut server, now, drawn: drawn_after(drawn), alloc)
+    }
+    expect client.held() + server.held() < 16_000_000
+} segments_a_peer_makes_up_stop_nothing
