@@ -79,7 +79,7 @@ The reply is held until the handler returns, then passes to the calling task as 
 
 ## Credits
 
-A **credit** bounds what one sending instance has in flight through one minted port: at most `messages` one-way messages waiting in the target's intake, and at most `calls` requests outstanding. It is `Wire.credit` for a wire, and 64 messages and 64 calls for a port a grant mints.
+A **credit** bounds what one sending instance has in flight through one minted port: at most `messages` one-way messages waiting in the target's intake, and at most `calls` requests outstanding. It is `Wire.credit` for a wire, and 64 messages and 64 calls for a port a grant mints. The port to `net` an `Egress` or `Listen` grant mints has 2,112 calls: a read and a write waiting on each of the 1,024 [flows](16-network.md#egress-gate) an account may hold, and 64 more.
 
 - A one-way message counts from its release until a handler call of the target takes it; a request, from its release until its call ends.
 - A waiting message's memory is charged as [cells and limits](05-memory.md#cells-and-limits) and [transfers](05-memory.md#transfers) state.

@@ -116,7 +116,7 @@ When a flow opens, the gate checks the call against the capability: a host given
 | --- | --- | --- | --- | --- |
 | `Egress.connect` | `host: text`, `port: u16` | `Conn`, a TCP connection | `net.denied`, `net.unresolved`, `net.unreachable`, `net.refused`, `net.timeout`, `net.flow-limit` | `irreversible{emit}` |
 | `Egress.open_udp` | `host: text`, `port: u16` | `Datagrams` | `net.denied`, `net.unresolved`, `net.unreachable`, `net.flow-limit` | `none` |
-| `Conn.read` | `max: u32` | `Untrusted[Bytes]`, empty once the peer has closed | `net.reset`, `net.revoked` | `none` |
+| `Conn.read` | `max: u32` | `Untrusted[Bytes]`, at most 65,536 bytes, empty once the peer has closed | `net.reset`, `net.revoked` | `none` |
 | `Conn.write` | `data: Bytes` | `u32`, the bytes accepted | `net.reset`, `net.revoked`, `auth.budget-spent`, `budget.exhausted` | `irreversible{emit}` |
 | `Conn.close` | — | — | `net.reset` | `irreversible{emit}` |
 | `Conn.abandon` | — | — | — | `irreversible{emit}` |
@@ -181,7 +181,7 @@ The [link](18-link.md#transports) holds a `Listen` grant for port 7710, written 
 - **Messages:** message 1 (`e, es, s, ss`) has an empty payload. Message 2 (`e, ee, se`) carries as payload the 64-byte `handshake` [signature](09-authority.md#signatures) by the identity key; its object, of kind `handshake` ([hashes](02-identifiers.md#hashes)), is the 32-byte handshake hash before that payload. The client closes the connection when the signature does not verify. Transport messages then carry the link's byte stream both ways ([framing](18-link.md#framing)).
 - **Keys:** `link` passes message 1 to `keys` through its `KeyUse` capability of purpose `handshake`, and `keys` returns message 2, the initiator's static public key, the handshake hash and the two transport keys; no private key leaves `keys`.
 - **Binding:** the connection's binding derives from the final handshake hash ([connections and sessions](18-link.md#connections-and-sessions)); the principal whose key the initiator used is authenticated by the handshake alone.
-- **Limits:** message 1 must arrive within 10 s of the connection opening. The machine runs at most 100 handshakes per second, 10 per peer address; a connection beyond them closes before its message 1 is processed. The link holds at most 64 connections, the serial one included: past them, a new one takes the place of the TCP connection longest without its message 1 answered, which closes, or closes itself when there is none. A transport message that fails to decrypt closes the connection. Each failure emits `net.handshake-failed`.
+- **Limits:** message 1 must arrive within 10 s of the connection opening. The machine runs at most 100 handshakes per second, 10 per peer address; a connection beyond them closes before its message 1 is processed. The link holds at most 64 connections, the serial one included: past them, a new one takes the place of the TCP connection longest without its message 1 answered, else of the oldest vsock or TCP connection carrying no session, which closes, or closes itself when there is none. A transport message that fails to decrypt closes the connection. Each failure emits `net.handshake-failed`.
 - **Keepalive:** on a connection with nothing else to send, the link sends a transport message with an empty payload every 60 s. A client gone without closing its connection acknowledges none, and the connection is lost within 3 min.
 
 ## Events
