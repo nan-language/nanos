@@ -178,8 +178,8 @@ fn Sequencer.run(mut self, take scope: Scoped, take job: Job, world: Surrounding
         Job.Commit(transaction: _, typed: _) or Job.Map(path: _, at: _, offset: _, length: _) or Job.Branch(name: _, at: _) or Job.Preview or Job.Acting(principal: _, session: _, origins: _) or Job.OnBranch(name: _) or Job.DeleteBranch(name: _) => encoded(Err[Unit, Failure](Failure.Kind), alloc)
         Job.Append(path: path, entries: entries) => encoded(try await mut self.append(scope, path, take entries, world), alloc)
         Job.ReadStream(path: path, from: from, limit: limit) => encoded(try await mut self.read_stream(scope, path, from, limit, world), alloc)
-        Job.Subscribe(subscription: subscription, prefix: prefix, since: since, port: port) => encoded(try await mut self.subscribe(scope, subscription, prefix, since, port, world), alloc)
-        Job.Unsubscribe(subscription: subscription) => encoded(mut self.unsubscribe(subscription), alloc)
+        Job.Subscribe(subscription: subscription, view: view, prefix: prefix, since: since, port: port) => encoded(try await mut self.subscribe(scope, view, subscription, prefix, since, port, world), alloc)
+        Job.Unsubscribe(subscription: subscription) => encoded(try await world.lasting.unsubscribe(subscription), alloc)
         Job.History(path: path, before: before, limit: limit) => encoded(try await mut self.history(scope, path, before, limit, world), alloc)
         Job.Diff(from: from, to: to, path: path) => encoded(try await mut self.diff(scope, take from, take to, path, world), alloc)
         Job.Merge(source: source, takes: takes) => encoded(try await mut self.merge(scope, source, take takes, world), alloc)
@@ -415,12 +415,16 @@ fn Sequencer.append(
         Ok(next) => next
         Err(failure) => return Err(take failure)
     }
+    let stream = store::copied_path(resolved, alloc)
     var writes = mem::List[store::Write].empty(alloc)
     mut writes.push(store::Write.Append(path: take resolved, entries: take entries))
     let transaction = store::Transaction(base: None, reads: mem::List.empty(alloc), expects: mem::List.empty(alloc), writes: take writes, key: None, plan: None, intent: None)
-    return match try settled(attempt await mut self.engine.commit(self.volume, branch: scope.branch.as_str(), take transaction, stamp: scope.stamp(typed: false, alloc), now: world.now(), alloc)) {
-        Ok(_) => Ok(earliest)
-        Err(failure) => Err(take failure)
+    match try settled(attempt await mut self.engine.commit(self.volume, branch: scope.branch.as_str(), take transaction, stamp: scope.stamp(typed: false, alloc), now: world.now(), alloc)) {
+        Ok(done) => {
+            try await mut self.tell(branch: scope.branch.as_str(), commit: done.number, paths: only(take stream, alloc), world)
+            return Ok(earliest)
+        }
+        Err(failure) => return Err(take failure)
     }
 } Sequencer.append
 
@@ -441,57 +445,6 @@ fn Sequencer.read_stream(
     }
     return try settled(attempt await mut self.engine.read_stream(self.volume, branch: scope.branch.as_str(), path: resolved, from, limit, now: world.now(), alloc: world.alloc))
 } Sequencer.read_stream
-
-/// Adds a subscription, then tells it of the retained commits after `since` that changed nodes below its prefix, oldest first.
-fn Sequencer.subscribe(
-    mut self,
-    scope: Scoped,
-    subscription: u64,
-    prefix: ident::Path,
-    since: ident::CommitId,
-    port: os::PortHandle,
-    world: Surroundings,
-    ) -> Result[u64, Failure] fails task::Cancelled uses wait {
-    let alloc = world.alloc
-    if scope.as_of.is_some() {
-        return Err(Failure.Denied)
-    }
-    let resolved = match attempt scope.resolve(prefix, need: Need.Read, alloc) {
-        Ok(found) => found
-        Err(failure) => return Err(take failure)
-    }
-    let recent = match first try settled(attempt await mut self.engine.history(self.volume, branch: scope.branch.as_str(), path: ident::Path(text: text::String.of(resolved.text.as_str(), alloc)), before: None, limit: CAUGHT_UP, now: world.now(), alloc)) {
-        Ok(commits) => commits
-        Err(Failure.NotFound) => mem::List.empty(alloc)
-        Err(failure) => return Err(take failure)
-    }
-    var made = Subscription(number: subscription, prefix: ident::Path(text: text::String.of(resolved.text.as_str(), alloc)), branch: text::String.of(scope.branch.as_str(), alloc), port: port, lost: 0)
-    var at = recent.len()
-    while at > 0 {
-        at -= 1
-        let meta = recent[at]
-        if meta.number.number <= since.number {
-            continue
-        }
-        var paths = mem::List[ident::Path].empty(alloc)
-        mut paths.push(ident::Path(text: text::String.of(resolved.text.as_str(), alloc)))
-        made.lost = try await changed(made, commit: meta.number, take paths, alloc: world.transport)
-    }
-    mut self.subscriptions.push(take made)
-    return Ok(subscription)
-} Sequencer.subscribe
-
-fn Sequencer.unsubscribe(mut self, subscription: u64) -> Result[Unit, Failure] {
-    var at: usize = 0
-    while at < self.subscriptions.len() {
-        if self.subscriptions[at].number == subscription {
-            discard mut self.subscriptions.remove(at)
-            return Ok(Unit)
-        }
-        at += 1
-    }
-    return Err(Failure.NotFound)
-} Sequencer.unsubscribe
 
 fn Sequencer.history(
     mut self,
@@ -643,7 +596,21 @@ fn Sequencer.merge(
         None => {
         }
     }
-    return try settled(attempt await mut self.engine.merge(self.volume, target: scope.branch.as_str(), source: source.branch.as_str(), take takes, fast_forward: not source.branch.as_str().starts_with(JOB_BRANCHES), stamp: scope.stamp(typed: false, alloc: world.alloc), now: world.now(), alloc: world.alloc))
+    let alloc = world.alloc
+    let before = match attempt self.engine.branch_named(scope.branch.as_str(), alloc) {
+        Ok(target) => target.head
+        Err(failure) => return Err(Failure.of(take failure))
+    }
+    let done = match try settled(attempt await mut self.engine.merge(self.volume, target: scope.branch.as_str(), source: source.branch.as_str(), take takes, fast_forward: not source.branch.as_str().starts_with(JOB_BRANCHES), stamp: scope.stamp(typed: false, alloc), now: world.now(), alloc)) {
+        Ok(merged) => merged
+        Err(failure) => return Err(take failure)
+    }
+    match try settled(attempt await mut self.engine.changed(self.volume, branch: scope.branch.as_str(), since: before, to: store::Point.Head(text::String.of(scope.branch.as_str(), alloc)), path: ident::Path(text: text::String.of("/", alloc)), alloc)) {
+        Ok(paths) => try await mut self.tell(branch: scope.branch.as_str(), commit: done.number, paths, world)
+        Err(_) => {
+        }
+    }
+    return Ok(take done)
 } Sequencer.merge
 
 /// Takes the running trial branch into `main`, for a View covering `/sys/boot`.
@@ -709,10 +676,21 @@ fn Sequencer.erase(mut self, scope: Scoped, path: ident::Path, world: Surroundin
         Ok(found) => found
         Err(failure) => return Err(take failure)
     }
-    return try settled(attempt await mut self.engine.erase(self.volume, branch: scope.branch.as_str(), path: ident::Path(text: text::String.of(resolved.text.as_str(), alloc)), stamp: scope.stamp(typed: true, alloc), now: world.now(), alloc))
+    let done = match try settled(attempt await mut self.engine.erase(self.volume, branch: scope.branch.as_str(), path: resolved, stamp: scope.stamp(typed: true, alloc), now: world.now(), alloc)) {
+        Ok(erased) => erased
+        Err(failure) => return Err(take failure)
+    }
+    try await mut self.tell(branch: scope.branch.as_str(), commit: done.number, paths: only(take resolved, alloc), world)
+    return Ok(take done)
 } Sequencer.erase
 
-/// Reverts the commit `commit`, or gives the writes reverting it when `dry_run`, and tells the subscriptions of the revert's commit.
+/// The list of `path` alone.
+fn only(take path: ident::Path, alloc: mem::Alloc) -> mem::List[ident::Path] {
+    var paths = mem::List[ident::Path].empty(alloc)
+    mut paths.push(take path)
+    return paths
+} only
+
 /// Has branch `name` expire at `until`.
 fn Sequencer.keep_branch(
     mut self,
@@ -727,6 +705,7 @@ fn Sequencer.keep_branch(
     return try settled(attempt await mut self.engine.keep_branch(self.volume, name: name.as_str(), until, now: world.now(), alloc: world.alloc))
 } Sequencer.keep_branch
 
+/// Reverts the commit `commit`, or gives the writes reverting it when `dry_run`.
 fn Sequencer.revert(
     mut self,
     scope: Scoped,
@@ -749,7 +728,7 @@ fn Sequencer.revert(
     let reverted = try settled(attempt await mut self.engine.revert(self.volume, branch: scope.branch.as_str(), commit, dry_run: false, stamp: scope.stamp(typed: true, alloc), now: world.now(), alloc))
     match reverted {
         Ok(store::Reverted.Committed(done)) => {
-            try await mut self.tell(branch: scope.branch.as_str(), commit: done.number, paths: written_paths(writes, alloc), transport: world.transport, alloc)
+            try await mut self.tell(branch: scope.branch.as_str(), commit: done.number, paths: written_paths(writes, alloc), world)
             return Ok(store::Reverted.Committed(take done))
         }
         else => return reverted

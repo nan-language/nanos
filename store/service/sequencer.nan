@@ -1,15 +1,9 @@
 //! The sequencer: the one task holding the engine, which mounts the volume, commits genesis or the generation's base instances, tells the core every grant, then serves the requests handed to it in their order, committing each run of commits through one log flush, telling the core of the grants each commit to `main` writes before answering it, and telling subscriptions of the commits they watch.
 
-/// The most paths one `changed` message names.
-const MOST_PATHS: usize = 64
-
-/// The commits a subscription catches up on at most.
-const CAUGHT_UP: u32 = 64
-
 /// The grants one listing of `/sys/grants` gives at a mount.
 const GRANTS_LISTED: u32 = 256
 
-/// What the sequencer draws on besides its hand-off: the volume's port, the clocks, the random source, the reporter, its cell, the cell it draws what it sends out of the store's domain through, and the blob cache's.
+/// What the sequencer draws on besides its hand-off: the volume's port, the clocks, the random source, the reporter, its cell, the cell it draws what it sends out of the store's domain through, the blob cache's, and what the core holds of the store.
 struct Surroundings derives Copy {
     volume: os::Port[devices::Block]
     running: Running
@@ -23,24 +17,15 @@ struct Surroundings derives Copy {
     alloc: mem::Alloc
     transport: mem::Alloc
     pieces: mem::Alloc
+    lasting: Lasting
 } Surroundings
 
-/// A subscription: its number, the subtree and branch it watches, its port, and the commits it could not be told of since it was last told.
-struct Subscription {
-    number: u64
-    prefix: ident::Path
-    branch: text::String
-    port: os::PortHandle
-    lost: u64
-} Subscription
-
-/// The engine on its volume, the trial branch the running generation runs on, whose Views of `main` reach it, and the trial branch taken into `main`, whose Views reach `main`, the subscriptions, where `devices` placed the volume, and the bytes of its blob cache and of its index nodes last reported.
+/// The engine on its volume, the trial branch the running generation runs on, whose Views of `main` reach it, and the trial branch taken into `main`, whose Views reach `main`, where `devices` placed the volume, and the bytes of its blob cache and of its index nodes last reported.
 struct Sequencer {
     engine: store::Store
     volume: Volume
     running: Option[text::String]
     taken: Option[text::String]
-    subscriptions: mem::List[Subscription]
     placement: devices::StorePlacement
     cached: u64
     nodes: u64
@@ -82,6 +67,7 @@ fn sequence(
         Ok(ready) => {
             var sequencer = ready
             try await mut sequencer.hold_grants(world)
+            try await mut sequencer.tell_untold(world)
             discard attempt await out.mounted(failure: None)
             var mappings = Mappings.empty(alloc)
             defer take mappings.close()
@@ -128,7 +114,7 @@ fn mount(world: Surroundings, take genesis: Genesis, boot: TypedValue) -> Sequen
     discard attempt world.random.fill(mut id.view_mut())
     let sealer = Sealer(keys: world.keys, random: world.random, transport: world.transport)
     let key = match try await store::Store.sealed_binding(volume, alloc) {
-        Some(sealed) => Some(try await sealer.open_volume(take sealed))
+        Some(sealed) => Some(try await sealer.open_volume(sealed.view(), clock: world.clock))
         None => None
     }
     var nonces = Array[u8, 16].filled(0)
@@ -136,6 +122,11 @@ fn mount(world: Surroundings, take genesis: Genesis, boot: TypedValue) -> Sequen
     var engine = try await store::Store.unlocked(volume, volume_id: id, key, nonces, now: world.now(), alloc)
     mut engine.cache_pieces_through(world.pieces)
     let generation = genesis.generation
+    let taken = try await world.lasting.taken(alloc)
+    let trial: Option[TrialBoot] = match taken {
+        Some(_) => None
+        None => world.running.trial
+    }
     let blank = match first attempt engine.branch_named("main", alloc) {
         Err(store::StoreError.NotFound) => true
         Ok(_) => false
@@ -144,9 +135,9 @@ fn mount(world: Surroundings, take genesis: Genesis, boot: TypedValue) -> Sequen
     var running: Option[text::String] = None
     if blank {
         discard try await mut engine.genesis(volume, writes: take genesis.writes(boot, alloc), stamp: system_stamp(alloc), intent: intent_of("genesis", number: generation, alloc), now: world.now(), alloc)
-        running = try await trial_of(mut engine, volume, trial: world.running.trial, now: world.now(), alloc)
+        running = try await trial_of(mut engine, volume, trial, now: world.now(), alloc)
     } else {
-        running = try await trial_of(mut engine, volume, trial: world.running.trial, now: world.now(), alloc)
+        running = try await trial_of(mut engine, volume, trial, now: world.now(), alloc)
         let branch = branch_of(running, alloc)
         let writes = try await genesis.changes(mut engine, device: volume, branch: branch.as_str(), now: world.now(), alloc)
         if writes.len() > 0 {
@@ -174,7 +165,7 @@ fn mount(world: Surroundings, take genesis: Genesis, boot: TypedValue) -> Sequen
         Err(_) => {
         }
     }
-    return Sequencer(engine: take engine, volume: volume, running: take running, taken: None, subscriptions: mem::List.empty(alloc), placement: try await placement_of(world.devices, alloc: world.transport), cached: 0, nodes: 0)
+    return Sequencer(engine: take engine, volume: volume, running: take running, taken: take taken, placement: try await placement_of(world.devices, alloc: world.transport), cached: 0, nodes: 0)
 } mount
 
 /// The trial branch a boot of generation n runs on, `trial/<n>`: in mode `trial`, the one forked at or after the commit that installed n, which `/sys/boot` on `main` names, else one the boot creates at the head of `main` in place of an older one; for a later boot of n, the one that remains; `None` otherwise.
@@ -292,11 +283,7 @@ fn Sequencer.take_running(mut self, take takes: mem::List[store::Take], world: S
     let taken = attempt await mut self.engine.take_branch(self.volume, source: name.as_str(), take takes, stamp: system_stamp(alloc), now: world.now(), alloc)
     match first taken {
         Ok(done) => {
-            for at in 0..<self.subscriptions.len() {
-                if self.subscriptions[at].branch.as_str() == name.as_str() {
-                    self.subscriptions[at].branch = text::String.of("main", alloc)
-                }
-            }
+            try await world.lasting.take_trial(name.as_str(), commit: done.number)
             self.taken = Some(take name)
             self.running = None
             try await mut self.hold_grants(world)
@@ -385,6 +372,7 @@ fn Sequencer.tend(mut self, world: Surroundings) fails task::Cancelled uses wait
     discard try settled(attempt await mut self.engine.drop_drafts(self.volume, now, alloc: world.alloc))
     discard try settled(attempt await mut self.engine.keep_clean(self.volume, now, alloc: world.alloc))
     mut self.engine.trim_nodes()
+    try await world.lasting.tell_lost(transport: world.transport, alloc: world.alloc)
     try await mut self.report(world)
 } Sequencer.tend
 
@@ -496,10 +484,7 @@ fn Sequencer.flush_run(mut self, take run: Run, world: Surroundings, out: sys::O
         var reply = mem::Bytes.empty(alloc)
         match outcome {
             Ok(done) => {
-                if branches[at] == self.running_name(alloc) {
-                    try await mut self.tell_grants(paths[at], commit: done.number.number, whole: false, world)
-                }
-                try await mut self.tell(branch: branches[at].as_str(), commit: done.number, paths: paths[at], transport: world.transport, alloc)
+                try await mut self.tell(branch: branches[at].as_str(), commit: done.number, paths: paths[at], world)
                 let accepted: Result[store::Committed, Failure] = Ok(take done)
                 reply = encoded(accepted, alloc)
             }
@@ -513,6 +498,20 @@ fn Sequencer.flush_run(mut self, take run: Run, world: Surroundings, out: sys::O
     }
     try await mut self.show(world)
 } Sequencer.flush_run
+
+/// Tells the core of the grants among `paths`, which the commit `commit` wrote on `branch`, when the generation runs on it, waiting until it holds them, then the subscriptions.
+fn Sequencer.tell(
+    mut self,
+    branch: Str,
+    commit: ident::CommitId,
+    paths: mem::List[ident::Path],
+    world: Surroundings,
+    ) fails task::Cancelled uses wait {
+    if self.running_name(world.alloc).as_str() == branch {
+        try await mut self.tell_grants(paths, commit: commit.number, whole: false, world)
+    }
+    try await world.lasting.tell(branch, commit, paths, transport: world.transport, alloc: world.alloc)
+} Sequencer.tell
 
 /// Tells the core of every grant of `/sys/grants` on `main` and waits until it holds them.
 fn Sequencer.hold_grants(mut self, world: Surroundings) fails task::Cancelled uses wait {
@@ -594,68 +593,6 @@ fn grant_number(path: ident::Path, alloc: mem::Alloc) -> Option[u64] {
     return Some(number)
 } grant_number
 
-/// Tells each subscription on `branch` of the commit `commit`, which wrote `paths`, naming those below its prefix, through calls drawn through `transport`.
-fn Sequencer.tell(
-    mut self,
-    branch: Str,
-    commit: ident::CommitId,
-    paths: mem::List[ident::Path],
-    transport: mem::Alloc,
-    alloc: mem::Alloc,
-    ) fails task::Cancelled uses wait {
-    var at: usize = 0
-    while at < self.subscriptions.len() {
-        let subscription = self.subscriptions[at]
-        var watched = mem::List[ident::Path].empty(alloc)
-        if subscription.branch.as_str() == branch {
-            for path in paths {
-                if within(path, prefix: subscription.prefix, alloc) {
-                    mut watched.push(ident::Path(text: text::String.of(path.text.as_str(), alloc)))
-                }
-            }
-        }
-        if watched.len() > 0 {
-            self.subscriptions[at].lost = try await changed(subscription, commit, paths: take watched, alloc: transport)
-        }
-        at += 1
-    }
-} Sequencer.tell
-
-/// Offers `subscription`'s port the commit `commit` changing `paths`, at most 64 of them named, after one `lost` for the commits it could not be told of; gives the commits it could not be told of now, none when it is stale or serves no `Watcher`.
-fn changed(subscription: Subscription, commit: ident::CommitId, take paths: mem::List[ident::Path], alloc: mem::Alloc) -> u64 fails task::Cancelled uses wait {
-    let Some(watcher) = os::Port[Watcher].of(subscription.port) else {
-        return 0
-    }
-    if subscription.lost > 0 {
-        var told = sys::Encoded.empty(alloc)
-        sys::Wire[Watcher].lost(mut told, subscription: subscription.number, commits: subscription.lost)
-        if not try await offered(watcher, call: take told, alloc) {
-            return subscription.lost + 1
-        }
-    }
-    var named = paths
-    var more: u64 = 0
-    while named.len() > MOST_PATHS {
-        discard mut named.pop()
-        more += 1
-    }
-    var call = sys::Encoded.empty(alloc)
-    sys::Wire[Watcher].changed(mut call, subscription: subscription.number, commit, paths: take named, more)
-    return match try await offered(watcher, take call, alloc) {
-        true => 0
-        false => 1
-    }
-} changed
-
-/// Whether `watcher` took `call`, which it does not without credit; a stopped or revoked port takes nothing more.
-fn offered(watcher: os::Port[Watcher], take call: sys::Encoded, alloc: mem::Alloc) -> bool fails task::Cancelled uses wait {
-    return match first attempt await watcher.offer(take call, alloc) {
-        Ok(taken) => taken
-        Err(os::PortError.Cancelled(cancelled)) => fail cancelled
-        Err(_) => true
-    }
-} offered
-
 /// The paths a transaction's writes name.
 fn written_paths(writes: mem::List[store::Write], alloc: mem::Alloc) -> mem::List[ident::Path] {
     var paths = mem::List[ident::Path].empty(alloc)
@@ -664,18 +601,3 @@ fn written_paths(writes: mem::List[store::Write], alloc: mem::Alloc) -> mem::Lis
     }
     return paths
 } written_paths
-
-/// Whether `path` is `prefix` or lies below it.
-fn within(path: ident::Path, prefix: ident::Path, alloc: mem::Alloc) -> bool {
-    let under = prefix.segments(alloc)
-    let named = path.segments(alloc)
-    if named.len() < under.len() {
-        return false
-    }
-    for at in 0..<under.len() {
-        if named[at].view() != under[at].view() {
-            return false
-        }
-    }
-    return true
-} within

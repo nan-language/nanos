@@ -157,7 +157,7 @@ pub fn Supervision.resume(mut self, reason: sys::ResumeReason, mut env: Env, mut
     let exec = env.exec
     let alloc = env.alloc
     mut cx.spawn(key: STARTING, run: fn(out: sys::Outbox[Supervisor]) fails task::Cancelled uses wait limits stack 32_768 {
-        try await start_in_order(control, devices: manager, exec, alloc)
+        try await start_in_order(control, devices: manager, tree, exec, alloc)
         let Some(view) = tree else {
             return
         }
@@ -879,18 +879,26 @@ fn holds(monikers: mem::List[ident::Moniker], moniker: ident::Moniker) -> bool {
     return false
 } holds
 
-/// Starts the base instances in their order, each step once every instance of the step before runs, hibernates or has failed, and the steps after those holding `devices` or `fat` once `devices` has settled the role holders they need.
-fn start_in_order(control: os::Control, devices: Option[os::Port[devices::Devices]], exec: task::Executor, alloc: mem::Alloc) fails task::Cancelled uses wait {
+/// Starts the base instances in their order, each step once every instance of the step before runs, hibernates or has failed, the steps after those holding `devices` or `fat` once `devices` has settled the role holders they need, and those after `store`, which restart the `keys` that opens an encrypted volume, once it has mounted its volume.
+fn start_in_order(
+    control: os::Control,
+    devices: Option[os::Port[devices::Devices]],
+    tree: Option[store::service::View],
+    exec: task::Executor,
+    alloc: mem::Alloc,
+    ) fails task::Cancelled uses wait {
     var step = mem::List[Starting].empty(alloc)
     var started = mem::List[ident::Moniker].empty(alloc)
     var name = text::Fixed[59].empty()
     var settling = false
+    var mounting = false
     for byte in START_ORDER.as_bytes() {
         if byte != b' ' and byte != b'\n' {
             mut name.push(char.checked_from_bits(u32.widen(byte)).value_or(' '))
             continue
         }
         settling = settling or name.as_str() == "devices" or name.as_str() == "fat"
+        mounting = mounting or name.as_str() == "store"
         let again = holds(started, moniker: ident::Moniker(text: name))
         if not again {
             mut started.push(ident::Moniker(text: name))
@@ -903,7 +911,11 @@ fn start_in_order(control: os::Control, devices: Option[os::Port[devices::Device
             if settling {
                 try await settle(devices, alloc)
             }
+            if mounting {
+                try await mounted(tree, alloc)
+            }
             settling = false
+            mounting = false
         }
     }
 } start_in_order
@@ -921,6 +933,18 @@ fn settle(devices: Option[os::Port[devices::Devices]], alloc: mem::Alloc) fails 
         }
     }
 } settle
+
+/// Waits until `store` has mounted its volume, before which it answers no read, at once without a View.
+fn mounted(tree: Option[store::service::View], alloc: mem::Alloc) fails task::Cancelled uses wait {
+    let Some(view) = tree else {
+        return
+    }
+    match attempt await view.get(ident::Path(text: text::String.of("/", alloc)), at: None, alloc) {
+        Err(store::service::ViewError.Cancelled(cancelled)) => fail cancelled
+        else => {
+        }
+    }
+} mounted
 
 /// A base instance a step of the start order starts, or restarts when an earlier step started it.
 struct Starting {
@@ -952,12 +976,11 @@ fn start_all(control: os::Control, take steps: mem::List[Starting], exec: task::
     })
 } start_all
 
-/// Answers `count` orders from `orders` as a runner whose only instances are `fat` and `store`, and gives the monikers of the orders, in the order they came.
-fn answered(take orders: task::Receiver[os::Order], count: usize, alloc: mem::Alloc) -> mem::List[text::String] fails task::Cancelled uses wait {
-    var receiver = orders
+/// Answers the next `count` orders of `orders` as a runner whose only instances are `fat` and `store`, and gives the monikers of the orders, in the order they came.
+fn answered(mut orders: task::Receiver[os::Order], count: usize, alloc: mem::Alloc) -> mem::List[text::String] fails task::Cancelled uses wait {
     var names = mem::List[text::String].empty(alloc)
     while names.len() < count {
-        let Some(order) = try await mut receiver.receive() else {
+        let Some(order) = try await mut orders.receive() else {
             break
         }
         let name = order.moniker.text.as_str()
@@ -971,25 +994,51 @@ fn answered(take orders: task::Receiver[os::Order], count: usize, alloc: mem::Al
     return names
 } answered
 
-test base_instances_start_step_by_step for start_in_order {
+/// Ends the next call of `calls`, and those after it, as a store that stopped.
+fn refuse_next(take calls: task::Receiver[os::Call]) fails task::Cancelled uses wait {
+    var receiver = calls
+    let Some(os::Call(hash: _, encoded: _, reply: asked, lease: lease, header: _)) = try await mut receiver.receive() else {
+        return
+    }
+    discard receiver
+    try await take lease.end(reply: take asked, answer: os::Answer.ServerStopped)
+} refuse_next
+
+test base_instances_start_step_by_step_and_those_after_the_store_once_it_answers for start_in_order {
     let world = testing::world()
     let alloc = world.alloc
     let task::Channel(sender: orders, receiver: ordered) = task::Channel[os::Order].bounded(4, alloc)
     let minted = os::MintedControl.of(orders, grant: None, prefix: None, alloc)
     defer take minted.close()
     let control = minted.mint(os::ControlRights(read: false, lifecycle: true, spawn: false, reserved: 0))
-    var names = mem::List[text::String].empty(alloc)
+    let task::Channel(sender: intake, receiver: calls) = task::Channel[os::Call].bounded(1, alloc)
+    let gate = os::Gate.of(alloc)
+    gate.set(open: true)
+    let port = os::MintedPort.of(intake, gate, protocols: os::Protocols(own: sys::Wire[store::service::Store].hash(), serves: None), operations: None, credit: os::Credit(messages: 1, calls: 1), clock: world.clock, attribution: None, alloc)
+    defer take port.close()
+    let root = store::service::MintedView.of(store: port.handle(), prefix: ident::Path(text: text::String.of("/", alloc)), branch: "main", redirect: None, principal: ident::Principal(text: text::Fixed[64].of("system")), instance: None, ingress: None, alloc)
+    defer take root.close()
+    let tree = root.mint(store::service::Rights.reading())
+    var before = mem::List[text::String].empty(alloc)
+    var after = mem::List[text::String].empty(alloc)
     var given = Some(take ordered)
-    try await task::scope(world.exec, body: fn[mut names, mut given](s: task::Scope) fails task::Cancelled uses wait {
+    var asked = Some(take calls)
+    try await task::scope(world.exec, body: fn[mut before, mut after, mut given, mut asked](s: task::Scope) fails task::Cancelled uses wait {
         discard s.spawn(fn() fails task::Cancelled uses wait limits stack 16_384 {
-            try await start_in_order(control, devices: None, exec: world.exec, alloc)
+            try await start_in_order(control, devices: None, tree: Some(tree), exec: world.exec, alloc)
         })
         let Some(receiver) = mut given.extract() else {
             return
         }
-        names = try await answered(take receiver, count: 15, alloc)
+        let Some(served) = mut asked.extract() else {
+            return
+        }
+        var ordering = receiver
+        before = try await answered(mut ordering, count: 4, alloc)
+        try await refuse_next(take served)
+        after = try await answered(mut ordering, count: 11, alloc)
     })
-    expect names.len() == 15
-    expect names[0].as_str() == "devices" and names[1].as_str() == "fat" and names[2].as_str() == "keys" and names[3].as_str() == "store"
-    expect names[6].as_str() == "policy" and names[7].as_str() == "boot"
-} base_instances_start_step_by_step
+    expect before.len() == 4 and after.len() == 11
+    expect before[0].as_str() == "devices" and before[1].as_str() == "fat" and before[2].as_str() == "keys" and before[3].as_str() == "store"
+    expect after[2].as_str() == "policy" and after[3].as_str() == "boot"
+} base_instances_start_step_by_step_and_those_after_the_store_once_it_answers
