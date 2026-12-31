@@ -349,7 +349,7 @@ pub fn Vsock.link(mut self, take known: devices::LinkState, mut env: VsockEnv, m
     return self.current
 } Vsock.link
 
-/// Hands the packets `frames` to the transmit queue, waiting for transmit buffers when too few are free.
+/// Hands the packets `frames` to the transmit queue, waiting for the device to free transmit buffers for those that found none.
 pub fn Vsock.send(
     mut self,
     take queue: u16,
@@ -357,7 +357,7 @@ pub fn Vsock.send(
     mut env: VsockEnv,
     mut cx: sys::Cx[VsockDevice],
     ) fails devices::DeviceError {
-    if queue != 0 or frames.len() == 0 or frames.len() > usize.widen(env.tx_ring.size) {
+    if queue != 0 or frames.len() == 0 {
         fail devices::DeviceError.OutOfRange
     }
     for frame in frames {
@@ -367,15 +367,18 @@ pub fn Vsock.send(
     }
     let account = os::Header.current().account
     mut self.reclaim(mut env)
-    if self.sending.len() == 0 and self.free.len() >= frames.len() {
-        mut self.transmit(account, take frames, mut env)
-        return
+    var handed: usize = 0
+    if self.sending.len() == 0 {
+        handed = mut self.transmit(account, frames, from: 0, mut env)
+        if handed == frames.len() {
+            return
+        }
     }
     let Some(request) = mut cx.postpone() else {
         fail devices::DeviceError.Io
     }
-    mut self.sending.push(Sending(request: request, account: account, frames: take frames))
-    discard unmute(mut env.tx_queue, seen: self.tx_used, event_idx: false)
+    mut self.sending.push(Sending(request: request, account: account, frames: take frames, handed: handed))
+    mut self.transmit_waiting(mut env, mut cx)
 } Vsock.send
 
 /// From 1 to `max` packets received, at once when some wait, else once some arrive.
@@ -436,18 +439,29 @@ fn Vsock.signalled(mut self, mut env: VsockEnv, mut cx: sys::Cx[VsockDevice]) {
     if self.receiving.len() > 0 and unmute(mut env.rx_queue, seen: self.rx_used, event_idx: false) {
         mut cx.send(VsockDevice.signalled())
     }
+    mut self.transmit_waiting(mut env, mut cx)
+    mut self.take_events(mut env, mut cx)
+} Vsock.signalled
+
+/// Hands the packets of the sends waiting, in their order, to the transmit buffers the device freed, answering each send once its last packet went; while one waits, the device tells of the next buffer it frees.
+fn Vsock.transmit_waiting(mut self, mut env: VsockEnv, mut cx: sys::Cx[VsockDevice]) {
     mut self.reclaim(mut env)
-    while self.sending.len() > 0 and self.free.len() >= self.sending[0].frames.len() {
-        let Sending(request: request, account: account, frames: frames) = mut self.sending.remove(0)
-        mut self.transmit(account, take frames, mut env)
+    while self.sending.len() > 0 {
+        let Sending(request: request, account: account, frames: frames, handed: handed) = mut self.sending.remove(0)
+        let left = mut self.transmit(account, frames, from: handed, mut env)
+        if left < frames.len() {
+            let waiting = Sending(request: request, account: account, frames: take frames, handed: left)
+            mut self.sending.insert(0, value: take waiting)
+            if unmute(mut env.tx_queue, seen: self.tx_used, event_idx: false) {
+                mut cx.send(VsockDevice.signalled())
+            }
+            return
+        }
         let answered: Result[Unit, devices::DeviceError] = Ok(Unit)
         reply_with(request, result: answered, alloc: env.alloc, mut cx)
     }
-    if self.sending.len() == 0 {
-        mute(mut env.tx_queue)
-    }
-    mut self.take_events(mut env, mut cx)
-} Vsock.signalled
+    mute(mut env.tx_queue)
+} Vsock.transmit_waiting
 
 /// Takes the events the device wrote, each buffer handed back once read: a transport reset rereads the guest's context id and answers the `link` requests waiting with the link down, the link being up again at once.
 fn Vsock.take_events(mut self, mut env: VsockEnv, mut cx: sys::Cx[VsockDevice]) {
@@ -529,20 +543,34 @@ fn Vsock.reclaim(mut self, mut env: VsockEnv) {
     }
 } Vsock.reclaim
 
-/// Writes the packets `frames` to free transmit buffers and hands them to the device, charged to the account `account`.
-fn Vsock.transmit(mut self, account: u32, take frames: mem::List[mem::Bytes], mut env: VsockEnv) {
+/// Writes the packets `frames`, from the one at `from` on, to the free transmit buffers and hands them to the device, charged to the account `account`; the index of the first that found no buffer.
+fn Vsock.transmit(
+    mut self,
+    account: u32,
+    frames: mem::List[mem::Bytes],
+    from: usize,
+    mut env: VsockEnv,
+    ) -> usize {
     var bytes: u64 = 0
-    for frame in take frames {
-        let slot = mut self.free.remove(0)
-        write_packet(mut env.sent, slot, packet: frame.view())
+    var at = from
+    while at < frames.len() {
+        let Some(slot) = mut self.free.pop() else {
+            break
+        }
+        let length = frames[at].len()
+        write_packet(mut env.sent, slot, packet: frames[at].view())
         let address = env.sent.at(usize.widen(slot)).bus_addr().value
-        mut env.tx_queue.write_release_at(Queue.descriptors, index: usize.widen(slot), value: Descriptor(addr: address, len: u32.fit(frame.len()), flags: 0, next: 0))
+        mut env.tx_queue.write_release_at(Queue.descriptors, index: usize.widen(slot), value: Descriptor(addr: address, len: u32.fit(length), flags: 0, next: 0))
         self.tx_available = offer(mut env.tx_queue, head: slot, index: self.tx_available, size: env.tx_ring.size)
-        env.tally.completed(read: 0, written: u64.widen(frame.len()))
-        bytes += u64.widen(frame.len())
+        env.tally.completed(read: 0, written: u64.widen(length))
+        bytes += u64.widen(length)
+        at += 1
     }
-    mut env.tx_notify.write(Notify.queue, value: TRANSMITTING_QUEUE)
-    discard env.meter.charge(account, bytes, way: os::Way.Sent)
+    if at > from {
+        mut env.tx_notify.write(Notify.queue, value: TRANSMITTING_QUEUE)
+        discard env.meter.charge(account, bytes, way: os::Way.Sent)
+    }
+    return at
 } Vsock.transmit
 
 /// Writes `packet` to transmit buffer `slot`, a word at a time.

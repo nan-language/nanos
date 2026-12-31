@@ -156,7 +156,8 @@ A **device protocol** is a [protocol](07-communication.md#protocols) that driver
 | `write_reserved` | `data: Bytes` (at most 4 KiB) | — | `device.too-large`, `device.reset` | `irreversible{emit}` |
 | `read_reserved` | `max: u32` | `Untrusted[Bytes]` of 1 to `max` bytes, none when `max` is 0 | `device.reset` | `none` |
 
-- The `_reserved` operations form the **reserved lane** of the `console` [base instance](20-base.md#base-instances); operation masks keep every other holder off it. Reserved output goes ahead of queued output, at the end of the current line or after 256 bytes without a line feed. From a `read_reserved` on, input is kept for the reserved lane, between its reads too, and never goes to `read`, until a `read_reserved` whose `max` is 0, which returns at once.
+- The `_reserved` operations form the **reserved lane** of the `console` [base instance](20-base.md#base-instances); operation masks keep every other holder off it. Reserved output goes ahead of queued output, at the end of the current line or after 256 bytes without a line feed. From the driver's start on, input is kept for the reserved lane, between its reads too, and never goes to `read`, until a `read_reserved` whose `max` is 0. That read is answered only at the lane's next one, so a restart of the driver, which keeps input for the lane again, fails it with `device.reset` and its caller leaves the input to `read` anew.
+- Input goes to the oldest read of its lane whose caller still waits; the bytes of one given up stay for the next.
 - `write` replies once its bytes are queued, and waits while 64 KiB are queued.
 - Driver rules: receive and transmit by interrupt, the receive FIFO interrupting at 8 bytes and on timeout; never polled or suspended. Line settings stay as the firmware left them unless the driver's configuration record (`/sys/config/<moniker>`) sets `baud`, `data_bits`, `parity` and `stop_bits`.
 
@@ -186,11 +187,12 @@ A **device protocol** is a [protocol](07-communication.md#protocols) that driver
 | --- | --- | --- | --- | --- |
 | `info` | — | `NicInfo` | — | `none` |
 | `link` | `known: LinkState` | the `LinkState` once it differs from `known` | `device.reset` | `none` |
-| `send` | `queue: u16`, `frames: list of Bytes` | — | `device.too-large`, `device.link-down`, `device.reset` | `irreversible{emit}` |
+| `send` | `queue: u16`, `frames: list of Bytes` | — | `device.out-of-range`, `device.too-large`, `device.link-down`, `device.reset` | `irreversible{emit}` |
 | `receive` | `queue: u16`, `max: u32` | list of 1 to `max` `Untrusted[Bytes]` frames | `device.reset` | `none` |
 | `filter` | `multicast: list of Bytes`, `promiscuous: bool` | — | `device.unsupported`, `device.reset` | `restorable` |
 
 - `NicInfo` holds `medium` (`ethernet` or `vsock`), `address` (the 6-byte MAC, or the 8-byte little-endian guest context id), `mtu_bytes: u32` (of frame payload), `queues: u16`, and the offload flags `rx_checksum`, `tx_checksum` and `tso`. `LinkState` holds `up: bool` and `full_duplex: bool`.
+- `send` hands its frames to the queue in order as the device frees places in it, whatever their number, and replies once the device took the last.
 - An `ethernet` frame starts at its destination address and has no frame check sequence; a `vsock` frame is a virtio-vsock packet, header first (Virtio 1.2 §5.10).
 - Driver rules: one queue pair per CPU when offered, spread by the device's receive hash; one MSI-X vector per queue pair, bound to its CPU. After a receive interrupt the driver masks that vector and polls the queue until it is empty, then unmasks it; it uses notification suppression (virtio `EVENT_IDX`) when offered. Never suspended.
 

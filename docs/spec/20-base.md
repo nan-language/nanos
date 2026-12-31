@@ -96,7 +96,7 @@ Keys and signatures ([keys and signatures](09-authority.md#keys-and-signatures))
 - `enroll` writes `/sys/principals/<principal>` and `/data/<principal>` ([enrollment](19-oversight.md#enrollment)), and only `link` holds it and `issue`, which serves `delegate` ([delegation](09-authority.md#delegation)).
 - `rotate` and `revoke` follow [rotation and revocation](09-authority.md#rotation-and-revocation); `set_pin` and `check_pin` keep the PINs of [console PINs](19-oversight.md#console-pins), and only `console` holds them.
 - Its checkpoint holds its keys and PIN tags ([keys on the machine](09-authority.md#keys-on-the-machine)).
-- Wiring: the `entropy` role; the `tpm` role, through which it seals its keys and unseals the volume key; ports to `store` and `journal`.
+- Wiring: the `entropy` role; the `tpm` role, through which it seals its keys and unseals the volume key; Views of `/sys/principals`, `/data`, `/sys/grants` and `/state/keys`, the last giving it what opens [secret records](11-store.md#secret-records); a port to `journal`.
 
 ## `journal`
 

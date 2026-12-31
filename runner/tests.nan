@@ -8,6 +8,8 @@ protocol Counter {
     pub fn add(amount: u32) -> u64 fails Refused limits pure
     pub fn note(amount: u32) limits pure
     pub fn divide(by: u32) limits pure
+    /// Adds how many bytes `data` holds.
+    pub fn weigh(data: mem::Bytes) -> u64 limits pure
     /// The total once `settle` answers it.
     pub fn later() -> u64 limits recorded
     /// How many `later` wait for `settle`.
@@ -20,6 +22,8 @@ protocol Counter {
     pub fn cause() -> u64 limits pure
     /// The deadline of the handler call, as a header holds it.
     pub fn deadline() -> u64 limits pure
+    /// Asks the runner `times` times for a checkpoint, giving how many of them it took.
+    pub fn sync(times: u32) -> u32 limits recorded
     /// Adds `amount`, adds it again a minute later and spawns a keyed task, giving the total.
     pub fn echo(amount: u32) -> u64 limits recorded
     /// The pressure levels the tally was told of, in order, one decimal digit each.
@@ -133,6 +137,11 @@ fn Tally.divide(mut self, take by: u32, mut env: TallyEnv, mut cx: sys::Cx[Count
     self.total = self.total / u64.widen(by)
 } Tally.divide
 
+fn Tally.weigh(mut self, take data: mem::Bytes, mut env: TallyEnv, mut cx: sys::Cx[Counter]) -> u64 {
+    self.total += u64.widen(data.len())
+    return self.total
+} Tally.weigh
+
 fn Tally.later(mut self, mut env: TallyEnv, mut cx: sys::Cx[Counter]) -> u64 {
     match mut cx.postpone() {
         Some(request) => mut self.waiting.push(request)
@@ -171,6 +180,16 @@ fn Tally.cause(mut self, mut env: TallyEnv, mut cx: sys::Cx[Counter]) -> u64 {
 fn Tally.deadline(mut self, mut env: TallyEnv, mut cx: sys::Cx[Counter]) -> u64 {
     return os::Header.current().deadline
 } Tally.deadline
+
+fn Tally.sync(mut self, take times: u32, mut env: TallyEnv, mut cx: sys::Cx[Counter]) -> u32 {
+    var took: u32 = 0
+    for _ in 0..<times {
+        if (attempt mut cx.sync()).is_ok() {
+            took += 1
+        }
+    }
+    return took
+} Tally.sync
 
 fn Tally.echo(mut self, take amount: u32, mut env: TallyEnv, mut cx: sys::Cx[Counter]) -> u64 {
     self.total += u64.widen(amount)
@@ -832,14 +851,15 @@ fn granted_sessions(accounts: os::Accounts, machine: Squeezed, alloc: mem::Alloc
     return seen
 } granted_sessions
 
-/// Starts the tally and opens session 1, then has the tally handle calls: one sent under a deadline 10 s ahead, which its handler call takes, and one sent as session 1's work. Its handler's deadline, the task's own, and the account whose terms `machine` last lent the tally's account first.
+/// Starts the tally and opens session 1, then has the tally handle calls: one sent under a deadline 10 s ahead, which its handler call takes, one without a deadline dispatched while another under that deadline waits, and one sent as session 1's work. The first handler's deadline, its task's own, the account whose terms `machine` last lent the tally's account first, and the second handler's deadline.
 fn dispatched_terms(
     core: Core,
     accounts: os::Accounts,
     machine: Squeezed,
     clock: sys::Clock,
+    exec: task::Executor,
     alloc: mem::Alloc,
-    ) -> Array[u64, 3] fails Failure uses wait {
+    ) -> Array[u64, 4] fails Failure uses wait {
     discard try await core.control.start(named("tally"), alloc)
     let Some(minted) = try await core.port(named("tally"), credit: os::Credit(messages: 2, calls: 2)) else {
         fail Failure.Control(os::ControlError.Missing)
@@ -848,11 +868,26 @@ fn dispatched_terms(
     let Some(port) = os::Port[Counter].of(minted.handle()) else {
         fail Failure.Control(os::ControlError.Missing)
     }
-    var seen = Array[u64, 3].filled(0)
+    var seen = Array[u64, 4].filled(0)
     let at = now(clock) + 10_000_000_000
     seen[0] = try await task::paced(clock, at_ns: at, body: fn[mut seen]() -> u64 fails Failure uses wait {
         seen[1] = task::deadline_ns(clock).value_or(0)
         return try await deadline_of(port, alloc)
+    })
+    try await core.control.pause(named("tally"), alloc)
+    try await task::scope(exec, body: fn[mut seen](s: task::Scope) fails Failure uses wait {
+        let untimed = s.spawn(fn() -> u64 fails os::PortError[Never] uses wait limits stack 16_384 {
+            return try await deadline_of(port, alloc)
+        })
+        try await clock.sleep(1)
+        discard s.spawn(fn() -> u64 fails os::PortError[Never] uses wait limits stack 16_384 {
+            return try await task::paced(clock, at_ns: at, body: fn() -> u64 fails os::PortError[Never] uses wait {
+                return try await deadline_of(port, alloc)
+            })
+        })
+        try await clock.sleep(1)
+        try await core.control.resume(named("tally"), alloc)
+        seen[3] = try await take untimed.join()
     })
     discard try await accounts.open(1, principal: ident::Principal(text: text::Fixed[64].of("agent.tests")), grant: None, memory_bytes: Some(SESSION_BYTES), alloc)
     discard try await sys::run_headed(os::Header.of_work(cause: 0, slot: 0).charged_to(os::SESSION_ACCOUNTS | 1).carried(), body: fn() -> u64 fails Failure uses wait {
@@ -872,14 +907,14 @@ test dispatches_take_the_deadline_and_terms_of_the_calls_they_serve for Shared.l
     let minted = os::MintedAccounts.of(accounted, alloc: world.alloc)
     defer take minted.close()
     let accounts = minted.mint()
-    let seen = try await run(one_tally(world.alloc, adjust: unchanged), components: Tallies(), journal: Counts.of(world.alloc), machine: machine.share(), take accounting, config: configured(world), postings: unread(world.alloc), logs: unlogged(world.alloc), gauges: Gauges.empty(world.alloc), tracings: untraced(world.alloc), arming: unarmed(world.alloc), granting: ungranted(world.alloc), body: fn(core: Core) -> Array[u64, 3] fails Failure uses wait {
-        return try await dispatched_terms(core, accounts, machine: seeing, clock: world.clock, alloc: world.alloc)
+    let seen = try await run(one_tally(world.alloc, adjust: unchanged), components: Tallies(), journal: Counts.of(world.alloc), machine: machine.share(), take accounting, config: configured(world), postings: unread(world.alloc), logs: unlogged(world.alloc), gauges: Gauges.empty(world.alloc), tracings: untraced(world.alloc), arming: unarmed(world.alloc), granting: ungranted(world.alloc), body: fn(core: Core) -> Array[u64, 4] fails Failure uses wait {
+        return try await dispatched_terms(core, accounts, machine: seeing, clock: world.clock, exec: world.exec, alloc: world.alloc)
     })
     let Some(read) = seen else {
         expect false
         return
     }
-    expect read[0] == read[1] and read[1] > 0
+    expect read[0] == read[1] and read[1] > 0 and read[3] == os::NO_DEADLINE
     expect read[2] == u64.widen(os::SESSION_ACCOUNTS | 1)
 } dispatches_take_the_deadline_and_terms_of_the_calls_they_serve
 
@@ -999,7 +1034,7 @@ fn describing(core: Core, alloc: mem::Alloc) -> bool fails Failure uses wait {
     }
     var bundle = Array[u8, 33].filled(0)
     bundle[0] = 0x01
-    return volatile and described.schema.hash == sys::Wire[Counter].hash() and described.schema.operations.len() == 13 and described.bundle == ident::HashValue(bytes: bundle)
+    return volatile and described.schema.hash == sys::Wire[Counter].hash() and described.schema.operations.len() == 15 and described.bundle == ident::HashValue(bytes: bundle)
 } describing
 
 test controls_describe_instances_and_restore_only_checkpointed_ones for Shared.described {
@@ -1100,6 +1135,50 @@ test calls_that_do_not_decode_are_told_and_refused for Shared.malformed {
     expect seen == Some(expected) and undecodable == 1 and trapped == 0
 } calls_that_do_not_decode_are_told_and_refused
 
+/// Has the tally weigh 4 MiB, then 5 bytes: whether the first call was refused as malformed, and the total of the second.
+fn weighed(core: Core, alloc: mem::Alloc) -> Array[u64, 2] fails Failure uses wait {
+    discard try await core.control.start(named("tally"), alloc)
+    let Some(minted) = try await core.port(named("tally"), credit: os::Credit(messages: 1, calls: 1)) else {
+        fail Failure.Control(os::ControlError.Missing)
+    }
+    defer take minted.close()
+    let Some(port) = os::Port[Counter].of(minted.handle()) else {
+        fail Failure.Control(os::ControlError.Missing)
+    }
+    var seen = Array[u64, 2].filled(0)
+    var large = sys::Encoded.empty(alloc)
+    let refused = sys::Wire[Counter].weigh(mut large, data: mem::Bytes.zeroed(4_194_304, alloc))
+    seen[0] = match first attempt await port.call(take large, reply: refused, alloc) {
+        Err(os::PortError.Malformed) => 1
+        else => 0
+    }
+    var small = sys::Encoded.empty(alloc)
+    let held = sys::Wire[Counter].weigh(mut small, data: mem::Bytes.zeroed(5, alloc))
+    seen[1] = match first attempt await port.call(take small, reply: held, alloc) {
+        Ok(total) => total
+        else => 0
+    }
+    return seen
+} weighed
+
+/// Lowers the memory limit to 1 MiB.
+fn slender(mut spec: os::InstanceSpec) {
+    spec.budget = os::Budget(limit: 1_048_576, reserved: false)
+} slender
+
+test a_message_its_receiver_cannot_hold_is_refused for Shared.malformed {
+    let world = testing::world()
+    let counts = Counts.of(world.alloc)
+    let seen = try await run(one_tally(world.alloc, adjust: slender), components: Tallies(), journal: counts, machine: Spare(alloc: world.alloc, holds: true), accounting: unaccounted(world.alloc), config: configured(world), postings: unread(world.alloc), logs: unlogged(world.alloc), gauges: Gauges.empty(world.alloc), tracings: untraced(world.alloc), arming: unarmed(world.alloc), granting: ungranted(world.alloc), body: fn(core: Core) -> Array[u64, 2] fails Failure uses wait limits stack 16_384 {
+        return try await weighed(core, alloc: world.alloc)
+    })
+    var expected = Array[u64, 2].filled(1)
+    expected[1] = 5
+    let undecodable = counts.undecodable.contents().load()
+    let trapped = counts.trapped.contents().load()
+    expect seen == Some(expected) and undecodable == 1 and trapped == 0
+} a_message_its_receiver_cannot_hold_is_refused
+
 /// Adds 5 to the running tally, then forks it fresh: the fork's run, which sees no fault, leaves the tally's total as it was.
 fn forked(core: Core, alloc: mem::Alloc) -> Option[os::Forked] fails Failure uses wait {
     discard try await core.control.start(named("tally"), alloc)
@@ -1162,15 +1241,37 @@ test forks_handle_one_call_on_a_copy_of_the_live_state for Shared.fork_source {
         expect false
         return
     }
-    let Some(reply) = forked_run.reply else {
-        expect false
-        return
-    }
-    let total = attempt mem::wire::Codec[Result[u64, Never]].decode(Untrusted.of(reply.view()), alloc: world.alloc)
-    expect total == Ok(Ok(7)) and forked_run.state.is_some() and forked_run.fault.is_none() and not forked_run.reached
+    let total = number_in(forked_run.reply, alloc: world.alloc)
+    expect total == Some(7) and forked_run.state.is_some() and forked_run.fault.is_none() and forked_run.unserved.is_none()
     expect forked_run.sent.len() == 1 and forked_run.spawns.len() == 1
     expect forked_run.sent[0].operation.as_str() == "again" and forked_run.sent[0].delay_ns > 0
 } forks_handle_one_call_on_a_copy_of_the_live_state
+
+/// The number a call's `reply` gives, `None` for none or another reply.
+fn number_in(reply: Option[mem::Bytes], alloc: mem::Alloc) -> Option[u64] {
+    let Some(encoded) = reply else {
+        return None
+    }
+    return match attempt mem::wire::Codec[Result[u64, Never]].decode(Untrusted.of(encoded.view()), alloc) {
+        Ok(Ok(number)) => Some(number)
+        else => None
+    }
+} number_in
+
+/// Arms the flight recorder of the tally through `arming` for a minute; whether it did.
+fn arm_tally(arming: task::Sender[journal::Arming], alloc: mem::Alloc) -> bool fails task::Cancelled uses wait {
+    let task::Channel(sender: done, receiver: armed) = task::Channel[bool].bounded(1, alloc)
+    discard attempt await arming.send(journal::Arming(moniker: named("tally"), duration_s: 60, bound: 1_048_576, done: take done))
+    var receiver = armed
+    return try await mut receiver.receive() == Some(true)
+} arm_tally
+
+/// Re-runs the last input the tally's flight recorder holds on forks.
+fn rerun_last(core: Core, alloc: mem::Alloc) -> os::Rerun fails os::ControlError uses wait {
+    let inputs = try await core.control.inputs(named("tally"), alloc)
+    let seq = inputs[inputs.len() - 1].header.seq
+    return try await core.control.rerun(named("tally"), seq, bundle: None, branch: text::String.of("main", alloc), alloc)
+} rerun_last
 
 /// Adds 5 to the running tally, arms its flight recorder through `arming`, adds 2 then 3, and re-runs the recorded `add(3)` on forks: what they gave, `None` unless the recorder was armed and the tally's own total stays 10.
 fn reran(core: Core, arming: task::Sender[journal::Arming], alloc: mem::Alloc) -> Option[os::Rerun] fails Failure uses wait {
@@ -1183,17 +1284,12 @@ fn reran(core: Core, arming: task::Sender[journal::Arming], alloc: mem::Alloc) -
         fail Failure.Control(os::ControlError.Missing)
     }
     discard try await add(port, amount: 5, alloc)
-    let task::Channel(sender: done, receiver: armed) = task::Channel[bool].bounded(1, alloc)
-    discard attempt await arming.send(journal::Arming(moniker: named("tally"), duration_s: 60, bound: 1_048_576, done: take done))
-    var receiver = armed
-    if try await mut receiver.receive() != Some(true) {
+    if not try await arm_tally(arming, alloc) {
         return None
     }
     discard try await add(port, amount: 2, alloc)
     discard try await add(port, amount: 3, alloc)
-    let inputs = try await core.control.inputs(named("tally"), alloc)
-    let seq = inputs[inputs.len() - 1].header.seq
-    let seen = try await core.control.rerun(named("tally"), seq, bundle: None, branch: text::String.of("main", alloc), alloc)
+    let seen = try await rerun_last(core, alloc)
     if try await add(port, amount: 0, alloc) != 10 {
         return None
     }
@@ -1210,13 +1306,71 @@ test recorded_inputs_rerun_on_forks_as_they_ran for Forks.rerun {
         expect false
         return
     }
-    let Some(reply) = rerun.forked.reply else {
-        expect false
-        return
-    }
-    let total = attempt mem::wire::Codec[Result[u64, Never]].decode(Untrusted.of(reply.view()), alloc: world.alloc)
-    expect total == Ok(Ok(10)) and rerun.forked.fault.is_none() and not rerun.forked.reached
+    let total = number_in(rerun.forked.reply, alloc: world.alloc)
+    expect total == Some(10) and rerun.forked.fault.is_none() and rerun.forked.unserved.is_none()
 } recorded_inputs_rerun_on_forks_as_they_ran
+
+/// What re-running calls the tally's flight recorder holds gave: how many callers a `settle` answered, in how many answers, the deadline a `deadline` gave, and what a `sync` of more times than a recording holds was refused for.
+struct Reruns derives Copy, Eq {
+    awaited: Option[u64]
+    answers: usize
+    deadline: Option[u64]
+    lacked: Option[text::Fixed[32]]
+} Reruns
+
+/// Records the running tally, armed through `arming`, as it answers a request it postponed, tells the deadline `at_ns` of a call, and asks the runner for 65 checkpoints, and re-runs each of the three on forks; `None` unless the recorder was armed.
+fn reran_calls(
+    core: Core,
+    arming: task::Sender[journal::Arming],
+    at_ns: u64,
+    clock: sys::Clock,
+    exec: task::Executor,
+    alloc: mem::Alloc,
+    ) -> Option[Reruns] fails Failure uses wait {
+    discard try await core.control.start(named("tally"), alloc)
+    let Some(minted) = try await core.port(named("tally"), credit: os::Credit(messages: 1, calls: 2)) else {
+        fail Failure.Control(os::ControlError.Missing)
+    }
+    defer take minted.close()
+    let Some(port) = os::Port[Counter].of(minted.handle()) else {
+        fail Failure.Control(os::ControlError.Missing)
+    }
+    if not try await arm_tally(arming, alloc) {
+        return None
+    }
+    try await task::scope(exec, body: fn(s: task::Scope) fails Failure uses wait {
+        let postponed = s.spawn(fn() -> u64 fails os::PortError[Never] uses wait limits stack 16_384 {
+            return try await wait_later(port, alloc)
+        })
+        while try await held_calls(port, alloc) == 0 {
+        }
+        discard try await settle_all(port, alloc)
+        discard try await take postponed.join()
+    })
+    let answering = try await rerun_last(core, alloc)
+    discard try await task::paced(clock, at_ns, body: fn() -> u64 fails Failure uses wait {
+        return try await deadline_of(port, alloc)
+    })
+    let timed = try await rerun_last(core, alloc)
+    var asking = sys::Encoded.empty(alloc)
+    let taking = sys::Wire[Counter].sync(mut asking, times: 65)
+    discard try await port.call(take asking, reply: taking, alloc)
+    let lacked = match first attempt await rerun_last(core, alloc) {
+        Err(os::ControlError.Diverged(by: call)) => Some(call)
+        Err(failure) => fail Failure.Control(take failure)
+        Ok(_) => None
+    }
+    return Some(Reruns(awaited: number_in(answering.forked.reply, alloc), answers: answering.forked.replies.len(), deadline: number_in(timed.forked.reply, alloc), lacked: lacked))
+} reran_calls
+
+test recorded_calls_are_given_again_what_they_were_given for Tape.replay {
+    let world = testing::world()
+    let task::Channel(sender: arming, receiver: armings) = task::Channel[journal::Arming].bounded(1, alloc: world.alloc)
+    let seen = try await run(one_tally(world.alloc, adjust: unchanged), components: Tallies(), journal: Counts.of(world.alloc), machine: Spare(alloc: world.alloc, holds: true), accounting: unaccounted(world.alloc), config: configured(world), postings: unread(world.alloc), logs: unlogged(world.alloc), gauges: Gauges.empty(world.alloc), tracings: untraced(world.alloc), arming: take armings, granting: ungranted(world.alloc), body: fn(core: Core) -> Option[Reruns] fails Failure uses wait {
+        return try await reran_calls(core, arming, at_ns: 100_000_000_000, clock: world.clock, exec: world.exec, alloc: world.alloc)
+    })
+    expect seen == Some(Some(Reruns(awaited: Some(1), answers: 1, deadline: Some(100_000_000_000), lacked: Some(text::Fixed[32].of("Cx.sync")))))
+} recorded_calls_are_given_again_what_they_were_given
 
 /// What replaying `echo(2)` on the tally holding 5 gave: whether a replay was refused before the tally paused, the total it replied, the messages and keyed tasks it kept, the tally's total once it resumed, and whether delivering its keyed task once released and its note once dropped found nothing kept.
 struct Replays derives Copy, Eq {
@@ -1253,12 +1407,8 @@ fn replay_echo(core: Core, alloc: mem::Alloc) -> Replays fails Failure uses wait
     }
     try await core.control.pause(named("tally"), alloc)
     let given = try await core.control.replay(named("tally"), call: echo_call(alloc), redelivery: None, branch: text::String.of("preview/9", alloc), recorded: os::Recorded.empty(alloc), alloc)
-    let Some(reply) = given.reply else {
+    let Some(total) = number_in(given.reply, alloc) else {
         fail Failure.Control(os::ControlError.Missing)
-    }
-    let total = match attempt mem::wire::Codec[Result[u64, Never]].decode(Untrusted.of(reply.view()), alloc) {
-        Ok(Ok(found)) => found
-        else => 0
     }
     var notes = mem::List[os::Kept].empty(alloc)
     for output in given.sent {
@@ -1293,13 +1443,7 @@ fn woken_replay(core: Core, alloc: mem::Alloc) -> u64 fails Failure uses wait {
     let given = try await core.control.replay(named("tally"), call: echo_call(alloc), redelivery: None, branch: text::String.of("preview/9", alloc), recorded: os::Recorded.empty(alloc), alloc)
     try await core.control.resume(named("tally"), alloc)
     try await core.control.release(named("tally"), kept: mem::List.empty(alloc), alloc)
-    let Some(reply) = given.reply else {
-        fail Failure.Control(os::ControlError.Missing)
-    }
-    return match attempt mem::wire::Codec[Result[u64, Never]].decode(Untrusted.of(reply.view()), alloc) {
-        Ok(Ok(found)) => found
-        else => 0
-    }
+    return number_in(given.reply, alloc).value_or(0)
 } woken_replay
 
 test hibernating_instances_start_for_their_replays for Shared.replay {
@@ -2333,6 +2477,43 @@ test worlds_draw_randomness_and_read_wall_time_only_under_their_grants for Direc
     }
     expect refused.is_err() and filled.is_ok() and unknown.is_err() and noon_read == NOON_NS
 } worlds_draw_randomness_and_read_wall_time_only_under_their_grants
+
+/// An endpoint of the instance serving the protocol of hash `served`, whose calls nobody takes.
+fn silent_endpoint(served: sys::ProtocolHash, alloc: mem::Alloc) -> Endpoint {
+    let task::Channel(sender: intake, receiver: _) = task::Channel[os::Call].bounded(1, alloc)
+    return Endpoint(intake: take intake, gate: os::Gate.of(alloc), protocols: os::Protocols(own: served, serves: None))
+} silent_endpoint
+
+test views_read_secrets_in_isolated_spaces_alone for Directory.view {
+    let world = testing::world()
+    let alloc = world.alloc
+    var listed = Directory.empty(desk: os::Desk.unattended(alloc), clock: world.clock, alloc)
+    discard mut listed.endpoints.insert(named(STORE_MONIKER), value: silent_endpoint(sys::Wire[store::service::Store].hash(), alloc))
+    discard mut listed.endpoints.insert(named(KEYS_MONIKER), value: silent_endpoint(sys::Wire[store::service::Sealing].hash(), alloc))
+    let data = ident::Path(text: text::String.of("/data", alloc))
+    var rights = mem::Set[os::Right].empty(alloc)
+    discard mut rights.insert(os::Right.Read)
+    discard mut rights.insert(os::Right.SecretRead)
+    let reading = os::Object.Tree(prefix: ident::Path(text: text::String.of("/data", alloc)), branch: text::String.of("main", alloc))
+    let grant = os::Grant(holder: ident::Principal(text: text::Fixed[64].of("inst.reader")), object: take reading, rights: take rights, caveats: os::Caveats.none(), parent: None, granted_by: ident::CommitId(number: 1))
+    let spec = os::InstanceSpec.of(principal: ident::Principal(text: text::Fixed[64].of("owner")), bundle: ident::HashValue.zero(), component: "runner::Tally", alloc)
+    let task::Channel(sender: orders, receiver: _) = task::Channel[os::Order].bounded(1, alloc)
+    let Ok(withheld) = attempt Withheld.of(world.clock, alloc) else {
+        expect false
+        return
+    }
+    let walls = noon(world)
+    defer take walls.close()
+    var request = Request(moniker: named("reader"), slot: 1, speaks: mem::Map.empty(alloc), cell: alloc, exec: world.exec, clock: world.clock, wall: walls.mint(moves: false), random: world.random, withheld: withheld, attribution: None, isolated: false, orders: take orders, logs: unlogged(alloc), forking: None, alloc: alloc)
+    var minted = Minted.none(alloc)
+    defer take minted.close()
+    let shared_view = listed.view(mut minted, grant, number: 7, prefix: data, branch: "main", spec, request)
+    request.isolated = true
+    let isolated_view = listed.view(mut minted, grant, number: 7, prefix: data, branch: "main", spec, request)
+    let again = listed.view(mut minted, grant, number: 7, prefix: data, branch: "main", spec, request)
+    expect shared_view.is_some() and isolated_view.is_some() and again.is_some() and minted.views.len() == 2
+    expect minted.views[0].opener.is_none() and minted.views[1].opener.is_some()
+} views_read_secrets_in_isolated_spaces_alone
 
 test worlds_of_forks_hold_the_grants_their_instance_lost_with_their_views_revoked for Directory.forked {
     let world = testing::world()

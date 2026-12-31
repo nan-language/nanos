@@ -263,7 +263,7 @@ A **revert** runs these steps:
 
 1. The runner pauses the intake, waits for the running handler call and cancels the keyed tasks with acknowledgement.
 2. It discards the new state, decodes the pre-update encoding with the old bundle and builds the old Env.
-3. It calls the old code's handler on each recorded input, in order, releasing none of the held effects of these calls. When a call traps, its input becomes a [dead letter](06-execution.md#dead-letters), and the replay starts again from the pre-update encoding without it. A message these calls have the instance send itself enters its intake once it falls due, unless a later recorded input is that message.
+3. It calls the old code's handler on each recorded input its protocol decodes, in order, serving each what the [recording](17-observability.md#flight-recorders) holds and releasing none of the held effects of these calls. When a call traps, its input becomes a [dead letter](06-execution.md#dead-letters), and the replay starts again from the pre-update encoding without it. A message these calls have the instance send itself enters its intake once it falls due, unless a later recorded input is that message.
 4. It calls `resume` with reason `Updated` and reopens the intake.
 5. The specification [returns](#return-of-the-specification) to the old bundle. The runner emits `update.reverted`.
 

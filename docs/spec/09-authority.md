@@ -43,11 +43,11 @@ Private keys and the keyring master key exist on the machine only inside `keys` 
 | --- | --- | --- | --- |
 | link key | X25519 static key and an Ed25519 identity key | `handshake`: the responder's Noise_IK operations and the `handshake` signature of the transcript | `link` |
 | audit key | Ed25519 | `anchor`: the `anchor` signature of an audit anchor `journal` built | `journal` |
-| keyring master key | 256-bit | `node`: sealing values into the [secret records](11-store.md#secret-records) the holder's `View` covers, and opening them for a holder in an isolated space | `store`, and instances in isolated spaces |
+| keyring master key | 256-bit | `node`: sealing values into the [secret records](11-store.md#secret-records) the holder's `View` covers, and opening them for a holder in an isolated space | `store`, which seals, and a `View` with `secret-read` of an instance in an isolated space, which opens |
 | volume key | 256-bit | `volume`: sealing a new volume key with the TPM, and unsealing the sealed key `store` passes from its superblock ([volumes](12-store-format.md#volumes)) | `store` |
 
 - `keys` generates the link, audit and keyring master keys at genesis from the kernel's entropy. On a machine with `tpm`, it keeps them encrypted under a 256-bit key it seals with the TPM, bound to no PCR ([Tpm](15-devices.md#tpm)); otherwise in plaintext in its checkpoint, and `/live/security` reports `key_storage: software`. Code booted on the machine in NaN OS's place unseals that 256-bit key as `keys` does and decrypts the link, audit and keyring master keys with it. While the TPM does not unseal it, as one other than the TPM that sealed it does not, `keys` fails every operation that needs these keys, `/live/security` reports `key_storage: locked`, and `keys` asks the TPM again every minute; it emits `auth.keys-locked` at the first refusal since its start. `keys` keeps no state for the volume key, which exists only sealed in the store's superblock and, once the volume was opened, in `store` and in the core, which holds it for the restarts of `store`.
-- A **`KeyUse`** capability performs one purpose's operation with one key. Each operation takes that purpose's record type, so no `KeyUse` signs or decrypts arbitrary bytes, and none but `volume` returns key bytes. Its cryptography runs in constant time (requires [N25](22-nan.md#n25)).
+- No grant gives a **`KeyUse`** capability: genesis wires those of `link`, `journal` and `store`, and the core adds the opening of secret records to the `View` it mints from a grant with `secret-read` for an instance in an isolated space. A `KeyUse` performs one purpose's operation with one key. Each operation takes that purpose's record type, so no `KeyUse` signs or decrypts arbitrary bytes, and none but `volume` returns key bytes. Its cryptography runs in constant time (requires [N25](22-nan.md#n25)).
 
 ### Signatures
 
@@ -135,7 +135,6 @@ pub closed enum Object derives Encode {
     WallClock
     Random
     Exec
-    Key(purpose: text::String)
     Principals(prefix: text::String)
     Session(share: Share, budget: SessionBudget)
 } Object
@@ -166,12 +165,11 @@ pub closed enum Right derives Copy, Eq, Ord, Encode {
 | `Clock`, `WallClock` | `fine` | `sys::Clock`, `WallClock` | none | the clock at its own resolution, except at 1 ms for a job of provenance `agent` without `fine` ([worlds](06-execution.md#worlds)) |
 | `Random` | none | `sys::Random` | none | the kernel's entropy |
 | `Exec` | `parallel` | none | none | with `parallel`, the parallel executor for a job of provenance `agent` ([worlds](06-execution.md#worlds)) |
-| `Key` | none | `KeyUse` | none | the key purpose `purpose` |
 | `Principals` | `enroll` | none | none | enrolling principals named `prefix` or under it, `prefix` being a principal or a kind prefix such as `agent` |
 | `Session` | none | none | none | opening sessions with that [share](08-scheduling.md#shares-and-reservations) and [session budget](18-link.md#budgets) ([sessions as authority](#sessions-as-authority)) |
 
 - A right is written `<object>.<right>` in lower case in policy rules and output: `tree.write`, `exec.parallel`, `clock.fine`.
-- `Tree`: `read` covers reads, queries, diffs, history and watches, on every path except `/state/keys`; `write` covers writes and deletes, and `admin` branches, merges and pins ([branches](11-store.md#branches)); neither covers `/sys`, `/state`, `/live`, `/journal` or `/history`, whose nodes their owning operations write. `secret-read` lets a `View` held in an isolated space read the plaintext of secret records ([secret records](11-store.md#secret-records)).
+- `Tree`: `read` covers reads, queries, diffs, history and watches, on every path except `/state/keys`; `write` covers writes and deletes, and `admin` branches, merges and pins ([branches](11-store.md#branches)); neither covers `/sys`, `/state`, `/live`, `/journal` or `/history`, whose nodes their owning operations write. `secret-read` lets a `View` held in an isolated space read the plaintext of secret records ([secret records](11-store.md#secret-records)); one held in the shared space gains nothing from it.
 - `Instance`: `spawn` creates and deletes specs, `lifecycle` starts, stops, hibernates and wakes, `update` changes bundles, `grants`, `wiring` and `/sys/config` records, and `read` reads specs, configuration, `/state` and `/live/instances`. A change of a spec needs `update` for `bundle`, `grants` and `wiring`, `lifecycle` for `stopped`, and `spawn` for every other field.
 - `destination` is a host name in lower case; `*.` and a domain, matching its subdomains; or an address with a prefix length (`10.0.0.0/8`, `fd00::/8`); any other text is refused (`schema.invalid`). A host pattern matches flows opened by name, an address pattern the peer address.
 
@@ -281,9 +279,8 @@ Placement is computed when an instance starts, from its bundle's [admission reco
 
 1. its bundle's provenance is `vendor` or `reviewed`, or `agent` with no trust escape in its closure under a policy allowing agent code in the shared space (`agent_shared_space`, [policy](19-oversight.md#policy)) on a machine with `iommu`;
 2. every trust escape of the closure carries an accepted seal by a `vendor.*`, `human.*` or `owner` principal;
-3. its Env holds no `KeyUse` capability other than those genesis wires into base instances;
-4. it acts for `system` or `owner`;
-5. its spec's `placement` is not `isolated`.
+3. it acts for `system` or `owner`;
+4. its spec's `placement` is not `isolated`.
 
 Admission records conditions 1 and 2 as the bundle's `shared` field. Every other instance runs in an **isolated space** of its principal and provenance class, which no instance of another pair shares (requires [N55](22-nan.md#n55), [N63](22-nan.md#n63), [N67](22-nan.md#n67), [N70](22-nan.md#n70), [N71](22-nan.md#n71)), named `<principal>/<class>` in `/live`; a pair has as many spaces as its instances need ([placement mechanics](04-kernel.md#placement-mechanics)). `keys` runs alone in the isolated space `keys` (requires [N54](22-nan.md#n54)); the other base instances run in the shared space. The mechanics of spaces are [placement mechanics](04-kernel.md#placement-mechanics); isolated spaces require [N23](22-nan.md#n23).
 

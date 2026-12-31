@@ -321,11 +321,11 @@ The keyring holds one slot per secret record node. Block i of the keyring exists
 | commit | 40 | 8 | the commit that created the record |
 | reserved | 48 | 16 | |
 
-- The node key of secret s is BLAKE3 in key-derivation mode, context `NaN OS store node key 1`, over the keyring master key, the slot's seed and s as 8 bytes. Only `keys` derives it ([09-authority.md](09-authority.md#keys-on-the-machine)): the store passes the seed with each value it has `keys` encrypt, and `keys` reads the seed of a record it opens with `keyring_seed` ([11-store.md](11-store.md#the-store-protocol)).
+- The node key of secret s is BLAKE3 in key-derivation mode, context `NaN OS store node key 1`, over the keyring master key, the slot's seed and s as 8 bytes. Only `keys` derives it ([09-authority.md](09-authority.md#keys-on-the-machine)): the store passes the seed with each value it has `keys` encrypt, and `keys` reads the seed of a record it opens with `sealed` ([11-store.md](11-store.md#the-store-protocol)).
 - A secret record's stored bytes, its **envelope**, are s as 8 bytes, a 24-byte random nonce, the XChaCha20-Poly1305 ciphertext of its wire bytes and the 16-byte tag; the associated data is s as 8 bytes followed by the schema hash.
 - A new secret takes the lowest free slot and a seed the store draws from its `sys::Random`; the store writes both copies of its block and flushes the device before the commit holding the record becomes durable.
 - `erase` checks the node's deletion through steps 1 to 8 of the [commit procedure](11-store.md#commit-procedure). Then, when a slot still holds the node's secret id, it zeroes that slot, writes the copy with the lower sequence, flushes the device, writes the other copy and flushes again. Only then does it number and append the deletion, and it answers once that commit is durable.
-- A secret id that no slot holds is erased: `keyring_seed` of it and every read of a record carrying it fail with `store.erased`. A crash between the zeroing and the commit leaves the node on its branch, erased, and a repeated `erase` commits its deletion.
+- A secret id that no slot holds is erased: every read of a record carrying it fails with `store.erased`. A crash between the zeroing and the commit leaves the node on its branch, erased, and a repeated `erase` commits its deletion.
 
 After an erase no operation of the machine can derive the node key; a reader of the raw device recovers it only with both an old copy of the slot that the device kept and the keyring master key. The keyring holds 61,442 slots; a secret beyond them fails with `store.full`.
 

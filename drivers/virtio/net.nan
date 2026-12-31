@@ -145,11 +145,12 @@ pub closed struct Receiving derives Copy, Eq, Encode {
     pub max: u32
 } Receiving
 
-/// A `send` waiting for transmit buffers, with the account of the message that asked for it and its frames.
+/// A `send` waiting for transmit buffers, with the account of the message that asked for it, its frames and how many of them the device was handed.
 pub closed struct Sending derives Encode {
     pub request: u64
     pub account: u32
     pub frames: mem::List[mem::Bytes]
+    pub handed: usize
 } Sending
 
 /// A `link` waiting for the link to differ from `known`.
@@ -576,7 +577,7 @@ pub fn Net.link(mut self, take known: devices::LinkState, mut env: NetEnv, mut c
     return self.current
 } Net.link
 
-/// Hands `frames` to the transmit queue of pair `queue`, waiting for transmit buffers when too few are free.
+/// Hands `frames` to the transmit queue of pair `queue`, waiting for the device to free transmit buffers for those that found none.
 pub fn Net.send(
     mut self,
     take queue: u16,
@@ -585,7 +586,7 @@ pub fn Net.send(
     mut cx: sys::Cx[NetDevice],
     ) fails devices::DeviceError {
     let pair = usize.widen(queue)
-    if pair >= self.tracks.len() or frames.len() == 0 or frames.len() > usize.widen(env.pairs[pair].tx_ring.size) {
+    if pair >= self.tracks.len() or frames.len() == 0 {
         fail devices::DeviceError.OutOfRange
     }
     for frame in frames {
@@ -601,15 +602,18 @@ pub fn Net.send(
     }
     let account = os::Header.current().account
     mut self.reclaim(pair, mut env)
-    if self.tracks[pair].sending.len() == 0 and self.tracks[pair].free.len() >= frames.len() {
-        mut self.transmit(pair, account, take frames, mut env)
-        return
+    var handed: usize = 0
+    if self.tracks[pair].sending.len() == 0 {
+        handed = mut self.transmit(pair, account, frames, from: 0, mut env)
+        if handed == frames.len() {
+            return
+        }
     }
     let Some(request) = mut cx.postpone() else {
         fail devices::DeviceError.Io
     }
-    mut self.tracks[pair].sending.push(Sending(request: request, account: account, frames: take frames))
-    unmute_transmit(mut env, pair, seen: self.tracks[pair].tx_used)
+    mut self.tracks[pair].sending.push(Sending(request: request, account: account, frames: take frames, handed: handed))
+    mut self.transmit_waiting(pair, mut env, mut cx)
 } Net.send
 
 /// From 1 to `max` frames pair `queue` received, at once when some wait, else once some arrive.
@@ -701,17 +705,28 @@ fn Net.polled(mut self, take pair: u16, mut env: NetEnv, mut cx: sys::Cx[NetDevi
     if self.tracks[index].receiving.len() > 0 and unmute(mut env.pairs.at_mut(index).rx_queue, seen: self.tracks[index].rx_used, event_idx: (env.features & EVENT_FEATURE) != 0) {
         mut cx.send(NetDevice.polled(pair: pair))
     }
+    mut self.transmit_waiting(index, mut env, mut cx)
+} Net.polled
+
+/// Hands the frames of the sends waiting, in their order, to the transmit buffers the device freed, answering each send once its last frame went; while one waits, the device tells of the next buffer it frees.
+fn Net.transmit_waiting(mut self, index: usize, mut env: NetEnv, mut cx: sys::Cx[NetDevice]) {
     mut self.reclaim(index, mut env)
-    while self.tracks[index].sending.len() > 0 and self.tracks[index].free.len() >= self.tracks[index].sending[0].frames.len() {
-        let Sending(request: request, account: account, frames: frames) = mut self.tracks[index].sending.remove(0)
-        mut self.transmit(index, account, take frames, mut env)
+    while self.tracks[index].sending.len() > 0 {
+        let Sending(request: request, account: account, frames: frames, handed: handed) = mut self.tracks[index].sending.remove(0)
+        let left = mut self.transmit(index, account, frames, from: handed, mut env)
+        if left < frames.len() {
+            let waiting = Sending(request: request, account: account, frames: take frames, handed: left)
+            mut self.tracks[index].sending.insert(0, value: take waiting)
+            if unmute(mut env.pairs.at_mut(index).tx_queue, seen: self.tracks[index].tx_used, event_idx: (env.features & EVENT_FEATURE) != 0) {
+                mut cx.send(NetDevice.polled(pair: u16.fit(index)))
+            }
+            return
+        }
         let answered: Result[Unit, devices::DeviceError] = Ok(Unit)
         reply_to(request, result: answered, alloc: env.alloc, mut cx)
     }
-    if self.tracks[index].sending.len() == 0 {
-        mute(mut env.pairs.at_mut(index).tx_queue)
-    }
-} Net.polled
+    mute(mut env.pairs.at_mut(index).tx_queue)
+} Net.transmit_waiting
 
 /// Reads the link after a configuration change, answering the `link` requests it no longer matches.
 fn Net.changed(mut self, mut env: NetEnv, mut cx: sys::Cx[NetDevice]) {
@@ -789,26 +804,35 @@ fn Net.reclaim(mut self, index: usize, mut env: NetEnv) {
     }
 } Net.reclaim
 
-/// Writes `frames` to free transmit buffers of pair `index` behind a zero header and hands them to the device, charged to the account `account`.
+/// Writes `frames`, from the one at `from` on, to the free transmit buffers of pair `index` behind a zero header and hands them to the device, charged to the account `account`; the index of the first that found no buffer.
 fn Net.transmit(
     mut self,
     index: usize,
     account: u32,
-    take frames: mem::List[mem::Bytes],
+    frames: mem::List[mem::Bytes],
+    from: usize,
     mut env: NetEnv,
-    ) {
+    ) -> usize {
     var bytes: u64 = 0
-    for frame in take frames {
-        let slot = mut self.tracks[index].free.remove(0)
-        mut env.pairs.at_mut(index).write_frame(slot, frame: frame.view())
+    var at = from
+    while at < frames.len() {
+        let Some(slot) = mut self.tracks[index].free.pop() else {
+            break
+        }
+        let length = frames[at].len()
+        mut env.pairs.at_mut(index).write_frame(slot, frame: frames[at].view())
         let address = env.pairs[index].sent.at(usize.widen(slot)).bus_addr().value
-        mut env.pairs.at_mut(index).tx_queue.write_release_at(Queue.descriptors, index: usize.widen(slot), value: Descriptor(addr: address, len: u32.fit(frame.len() + HEADER_BYTES), flags: 0, next: 0))
+        mut env.pairs.at_mut(index).tx_queue.write_release_at(Queue.descriptors, index: usize.widen(slot), value: Descriptor(addr: address, len: u32.fit(length + HEADER_BYTES), flags: 0, next: 0))
         self.tracks[index].tx_available = offer(mut env.pairs.at_mut(index).tx_queue, head: slot, index: self.tracks[index].tx_available, size: env.pairs[index].tx_ring.size)
-        env.tally.completed(read: 0, written: u64.widen(frame.len()))
-        bytes += u64.widen(frame.len())
+        env.tally.completed(read: 0, written: u64.widen(length))
+        bytes += u64.widen(length)
+        at += 1
     }
-    mut env.pairs.at_mut(index).tx_notify.write(Notify.queue, value: u16.fit(index * 2 + 1))
-    discard env.meter.charge(account, bytes, way: os::Way.Sent)
+    if at > from {
+        mut env.pairs.at_mut(index).tx_notify.write(Notify.queue, value: u16.fit(index * 2 + 1))
+        discard env.meter.charge(account, bytes, way: os::Way.Sent)
+    }
+    return at
 } Net.transmit
 
 /// Writes `frame` to transmit buffer `slot` after a zero header, a word at a time.
@@ -827,11 +851,6 @@ fn Pair.write_frame(mut self, slot: u16, frame: Slice[u8]) {
         at += 1
     }
 } Pair.write_frame
-
-/// Asks the device for an interrupt once it uses a transmit buffer after `seen`, while sends wait for some.
-fn unmute_transmit(mut env: NetEnv, pair: usize, seen: u16) {
-    discard unmute(mut env.pairs.at_mut(pair).tx_queue, seen, event_idx: (env.features & EVENT_FEATURE) != 0)
-} unmute_transmit
 
 /// Answers the request `request` with `result`.
 fn reply_to[R: Encode](request: u64, take result: Result[R, devices::DeviceError], alloc: mem::Alloc, mut cx: sys::Cx[NetDevice]) {

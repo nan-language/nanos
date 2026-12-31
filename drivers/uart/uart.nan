@@ -92,14 +92,14 @@ pub closed struct Writer derives Encode {
     pub data: mem::Bytes
 } Writer
 
-/// The driver's state: the output queued and the reserved output, the bytes of queued output sent since its last line feed, the bytes received, whether they are kept for the reserved lane, and the reads and writes waiting.
+/// The driver's state: the output queued and the reserved output, the bytes of queued output sent since its last line feed, the bytes received, whether they are kept for the reserved lane, as they are until a read of that lane leaves them, the reads waiting for them, that of the reserved lane, and the writes waiting for room.
 pub closed struct Uart derives Encode {
     pub queued: mem::Bytes
     pub reserved: mem::Bytes
     pub line: u32
     pub input: mem::Bytes
     pub kept: bool
-    pub reader: Option[Reader]
+    pub readers: mem::List[Reader]
     pub reserved_reader: Option[Reader]
     pub writers: mem::List[Writer]
 } Uart
@@ -166,7 +166,7 @@ pub fn Uart.resume(mut self, reason: sys::ResumeReason, mut env: UartEnv, mut cx
     })
 } Uart.resume
 
-pub fn Uart.start(mut env: UartEnv) -> Uart = Uart(queued: mem::Bytes.empty(env.alloc), reserved: mem::Bytes.empty(env.alloc), line: 0, input: mem::Bytes.empty(env.alloc), kept: false, reader: None, reserved_reader: None, writers: mem::List.empty(env.alloc))
+pub fn Uart.start(mut env: UartEnv) -> Uart = Uart(queued: mem::Bytes.empty(env.alloc), reserved: mem::Bytes.empty(env.alloc), line: 0, input: mem::Bytes.empty(env.alloc), kept: true, readers: mem::List.empty(env.alloc), reserved_reader: None, writers: mem::List.empty(env.alloc))
 
 /// Queues `data`, waiting while the queue holds 64 KiB.
 pub fn Uart.write(mut self, take data: mem::Bytes, mut env: UartEnv, mut cx: sys::Cx[UartDevice]) fails devices::DeviceError {
@@ -195,31 +195,29 @@ pub fn Uart.write_reserved(mut self, take data: mem::Bytes, mut env: UartEnv, mu
 
 /// From 1 to `max` received bytes, once any arrive that are not kept for the reserved lane.
 pub fn Uart.read(mut self, take max: u32, mut env: UartEnv, mut cx: sys::Cx[UartDevice]) -> Untrusted[mem::Bytes] fails devices::DeviceError {
-    if self.reader.is_none() and not self.kept and self.input.len() > 0 and max > 0 {
-        return Untrusted.of(mut self.take_input(max, alloc: env.alloc))
-    }
     let Some(request) = mut cx.postpone() else {
         fail devices::DeviceError.Reset
     }
-    self.reader = Some(Reader(request: request, max: max))
+    mut self.readers.push(Reader(request: request, max: max))
+    mut self.answer_reads(env.alloc, mut cx)
     return Untrusted.of(mem::Bytes.empty(env.alloc))
 } Uart.read
 
-/// From 1 to `max` received bytes on the reserved lane, for which every byte is kept from then on, until a read of none leaves them to `read`.
+/// From 1 to `max` received bytes on the reserved lane, for which every byte is kept from then on; a `max` of 0 leaves them to `read` until the next read of the lane, which ends the one before it with no bytes.
 pub fn Uart.read_reserved(mut self, take max: u32, mut env: UartEnv, mut cx: sys::Cx[UartDevice]) -> Untrusted[mem::Bytes] fails devices::DeviceError {
-    self.kept = max > 0
-    if not self.kept {
-        self.reserved_reader = None
-        mut self.answer_reads(env.alloc, mut cx)
-        return Untrusted.of(mem::Bytes.empty(env.alloc))
-    }
-    if self.reserved_reader.is_none() and self.input.len() > 0 {
-        return Untrusted.of(mut self.take_input(max, alloc: env.alloc))
-    }
     let Some(request) = mut cx.postpone() else {
         fail devices::DeviceError.Reset
     }
+    match mut self.reserved_reader.extract() {
+        Some(former) => {
+            discard answer_read(former, bytes: mem::Bytes.empty(env.alloc), alloc: env.alloc, mut cx)
+        }
+        None => {
+        }
+    }
     self.reserved_reader = Some(Reader(request: request, max: max))
+    self.kept = max > 0
+    mut self.answer_reads(env.alloc, mut cx)
     return Untrusted.of(mem::Bytes.empty(env.alloc))
 } Uart.read_reserved
 
@@ -335,28 +333,48 @@ fn Uart.consume(mut self, sent: Output, alloc: mem::Alloc) {
     self.line = sent.line
 } Uart.consume
 
-/// Answers the read the input received is for, when one waits.
+/// Answers the reads the input received is for, each byte going to one whose caller awaits it.
 fn Uart.answer_reads(mut self, alloc: mem::Alloc, mut cx: sys::Cx[UartDevice]) {
-    let Some(reader) = mut self.served_reader() else {
-        return
-    }
-    let bytes = mut self.take_input(max: reader.max, alloc)
-    let answer: Result[Untrusted[mem::Bytes], devices::DeviceError] = Ok(Untrusted.of(take bytes))
-    var reply = sys::Encoded.empty(alloc)
-    mem::wire::Codec[Result[Untrusted[mem::Bytes], devices::DeviceError]].encode(answer, out: mut reply.bytes)
-    discard attempt mut cx.reply(reader.request, reply)
+    mut self.hand_input(alloc, give: fn[mut cx](reader: Reader, take bytes: mem::Bytes) => answer_read(reader, take bytes, alloc, mut cx))
 } Uart.answer_reads
 
-/// The read the input received is for, which waits no longer: a reserved one while the input is kept for its lane; `None` when none waits or nothing is received.
-fn Uart.served_reader(mut self) -> Option[Reader] {
-    if self.input.len() == 0 {
-        return None
+/// Has `give` hand the input received to the reads it is for, the oldest first, and drops the bytes it says a read took.
+fn Uart.hand_input(mut self, alloc: mem::Alloc, give: fn(reader: Reader, take bytes: mem::Bytes) -> bool) {
+    while self.input.len() > 0 {
+        let Some(reader) = mut self.served_reader() else {
+            return
+        }
+        let count = usize.widen(reader.max).min(self.input.len())
+        var front = mem::Bytes.empty(alloc)
+        match self.input.view().prefix(count) {
+            Some(bytes) => mut front.append(bytes)
+            None => {
+            }
+        }
+        if give(reader, bytes: take front) {
+            self.input = without_front(self.input, count, alloc)
+        }
     }
+} Uart.hand_input
+
+/// The next read the input is for, which waits no longer: the reserved lane's while the input is kept for it; `None` when none waits.
+fn Uart.served_reader(mut self) -> Option[Reader] {
     if self.kept {
         return mut self.reserved_reader.extract()
     }
-    return mut self.reader.extract()
+    if self.readers.len() == 0 {
+        return None
+    }
+    return Some(mut self.readers.remove(0))
 } Uart.served_reader
+
+/// Answers the read `reader` with `bytes`; whether its caller awaited it.
+fn answer_read(reader: Reader, take bytes: mem::Bytes, alloc: mem::Alloc, mut cx: sys::Cx[UartDevice]) -> bool {
+    let answered: Result[Untrusted[mem::Bytes], devices::DeviceError] = Ok(Untrusted.of(take bytes))
+    var reply = sys::Encoded.empty(alloc)
+    mem::wire::Codec[Result[Untrusted[mem::Bytes], devices::DeviceError]].encode(answered, out: mut reply.bytes)
+    return (attempt mut cx.reply(reader.request, reply)).is_ok()
+} answer_read
 
 /// Queues the writes waiting while the queue has room for them, answering each.
 fn Uart.admit_writers(mut self, alloc: mem::Alloc, mut cx: sys::Cx[UartDevice]) {
@@ -370,19 +388,6 @@ fn Uart.admit_writers(mut self, alloc: mem::Alloc, mut cx: sys::Cx[UartDevice]) 
     }
 } Uart.admit_writers
 
-/// The first `max` bytes of the input, which leave it.
-fn Uart.take_input(mut self, max: u32, alloc: mem::Alloc) -> mem::Bytes {
-    let count = usize.widen(max).min(self.input.len())
-    var taken = mem::Bytes.empty(alloc)
-    match self.input.view().prefix(count) {
-        Some(front) => mut taken.append(front)
-        None => {
-        }
-    }
-    self.input = without_front(self.input, count, alloc)
-    return taken
-} Uart.take_input
-
 /// `bytes` without its first `count` bytes.
 fn without_front(bytes: mem::Bytes, count: usize, alloc: mem::Alloc) -> mem::Bytes {
     var rest = mem::Bytes.empty(alloc)
@@ -394,17 +399,32 @@ fn without_front(bytes: mem::Bytes, count: usize, alloc: mem::Alloc) -> mem::Byt
     return rest
 } without_front
 
-test input_kept_for_the_reserved_lane_waits_for_its_next_read for Uart.served_reader {
+test input_goes_to_the_oldest_read_still_awaited_on_its_lane for Uart.hand_input {
     let alloc = testing::world().alloc
     var input = mem::Bytes.empty(alloc)
     mut input.append(b"freeze")
-    let queued = Reader(request: 1, max: 64)
-    let reserved = Reader(request: 2, max: 64)
-    var state = Uart(queued: mem::Bytes.empty(alloc), reserved: mem::Bytes.empty(alloc), line: 0, input: take input, kept: true, reader: Some(queued), reserved_reader: None, writers: mem::List.empty(alloc))
-    let between = mut state.served_reader()
-    state.reserved_reader = Some(reserved)
-    let next = mut state.served_reader()
+    var readers = mem::List[Reader].empty(alloc)
+    mut readers.push(Reader(request: 1, max: 64))
+    mut readers.push(Reader(request: 2, max: 4))
+    mut readers.push(Reader(request: 3, max: 64))
+    var state = Uart(queued: mem::Bytes.empty(alloc), reserved: mem::Bytes.empty(alloc), line: 0, input: take input, kept: true, readers: take readers, reserved_reader: None, writers: mem::List.empty(alloc))
+    var told = text::String.empty(alloc)
+    mut state.hand_input(alloc, give: fn[mut told](reader: Reader, take bytes: mem::Bytes) => heard(reader, bytes, given_up: 0, mut told))
+    state.reserved_reader = Some(Reader(request: 4, max: 64))
+    mut state.hand_input(alloc, give: fn[mut told](reader: Reader, take bytes: mem::Bytes) => heard(reader, bytes, given_up: 4, mut told))
     state.kept = false
-    let left = mut state.served_reader()
-    expect between == None and next == Some(reserved) and left == Some(queued)
-} input_kept_for_the_reserved_lane_waits_for_its_next_read
+    mut state.hand_input(alloc, give: fn[mut told](reader: Reader, take bytes: mem::Bytes) => heard(reader, bytes, given_up: 1, mut told))
+    expect testing::same(told.as_str(), expected: "4 freeze, 1 freeze, 2 free, 3 ze, ")
+    expect state.input.len() == 0
+} input_goes_to_the_oldest_read_still_awaited_on_its_lane
+
+/// Writes to `told` the bytes a read is given; whether its caller awaits them, as all but the caller of the read `given_up` do.
+fn heard(reader: Reader, bytes: mem::Bytes, given_up: u64, mut told: text::String) -> bool {
+    mut told.write(Dyn[Render].view(reader.request), budget: 20)
+    mut told.push(' ')
+    for byte in bytes {
+        mut told.push(char.checked_from_bits(u32.widen(byte)).value_or(' '))
+    }
+    mut told.append(", ")
+    return reader.request != given_up
+} heard

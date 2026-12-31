@@ -21,7 +21,7 @@ linear struct Replying {
 /// What answers for the component that `serving` starts, which gives it the requests it has yet to answer, on a cell split from that of `alloc`.
 fn Replying.of(mut serving: Serving, alloc: mem::Alloc) -> Replying {
     let handing = alloc.split(HANDED_LIMIT)
-    let outgoing = mem::Shared.of(Outgoing.of(keeps: serving.keeping.is_some(), postponed: mut serving.postponed, alloc: handing.alloc()), alloc)
+    let outgoing = mem::Shared.of(Outgoing.of(keeps: serving.keeps(), postponed: mut serving.postponed, tape: serving.tape.share(), alloc: handing.alloc()), alloc)
     return Replying(handing: take handing, replier: sys::Minter[Replier, mem::Shared[Outgoing], u8].of(outgoing.share(), alloc), outgoing: take outgoing, reports: serving.reports.split(), incarnation: serving.incarnation)
 } Replying.of
 
@@ -53,7 +53,7 @@ impl Replier: sys::Kind[mem::Shared[Outgoing], u8]
 
 impl Replier: sys::RunnerService
 
-/// What an incarnation's component has for its driver: the requests it has yet to answer with the replies it gave, the last summary it published, the signal telling that a reply or a summary waits, and whether the task handing them over is to end; whether its checkpoints are kept and one is asked for; and where the replies' and summaries' copies are drawn from.
+/// What an incarnation's component has for its driver: the requests it has yet to answer with the replies it gave, the last summary it published, the signal telling that a reply or a summary waits, and whether the task handing them over is to end; whether its checkpoints are kept and one is asked for; the tape the runner's answers to its calls pass through; and where the replies' and summaries' copies are drawn from.
 struct Outgoing {
     pending: hw::SpinLock[mem::List[Option[Pending]]]
     summary: hw::SpinLock[Option[mem::Bytes]]
@@ -61,6 +61,7 @@ struct Outgoing {
     closing: core::atomic::AtomicBool
     keeps: bool
     syncing: core::atomic::AtomicBool
+    tape: Tape
     alloc: mem::Alloc
 } Outgoing
 
@@ -78,8 +79,8 @@ struct Reply {
     reply: sys::Encoded
 } Reply
 
-/// Nothing yet for the driver, the requests `postponed` holds, which it takes, to be answered, copies drawn through `alloc`.
-fn Outgoing.of(keeps: bool, mut postponed: mem::List[Pending], alloc: mem::Alloc) -> Outgoing {
+/// Nothing yet for the driver, the requests `postponed` holds, which it takes, to be answered, the runner's answers to the component's calls passing through `tape`, copies drawn through `alloc`.
+fn Outgoing.of(keeps: bool, mut postponed: mem::List[Pending], take tape: Tape, alloc: mem::Alloc) -> Outgoing {
     var slots = mem::List[Option[Pending]].empty(alloc)
     loop {
         let Some(pending) = mut postponed.pop() else {
@@ -87,7 +88,7 @@ fn Outgoing.of(keeps: bool, mut postponed: mem::List[Pending], alloc: mem::Alloc
         }
         mut slots.push(Some(take pending))
     }
-    return Outgoing(pending: hw::SpinLock.of(take slots), summary: hw::SpinLock.of(None), signal: hw::Signal[Unit].empty(), closing: core::atomic::AtomicBool.of(false), keeps: keeps, syncing: core::atomic::AtomicBool.of(false), alloc: alloc)
+    return Outgoing(pending: hw::SpinLock.of(take slots), summary: hw::SpinLock.of(None), signal: hw::Signal[Unit].empty(), closing: core::atomic::AtomicBool.of(false), keeps: keeps, syncing: core::atomic::AtomicBool.of(false), tape: take tape, alloc: alloc)
 } Outgoing.of
 
 /// Has the component answer the call `id` when it is a request, whose caller `awaited` tells of; whether it is one.
@@ -252,6 +253,19 @@ fn Outgoing.take_reply(self, from: usize) -> Option[Reply] {
     })
 } Outgoing.take_reply
 
+/// The encodings of the replies given that nobody took, in the order of the requests' slots, which ends their requests.
+fn Outgoing.replies(self, alloc: mem::Alloc) -> mem::List[mem::Bytes] {
+    var replies = mem::List[mem::Bytes].empty(alloc)
+    var from: usize = 0
+    loop {
+        let Some(Reply(slot: slot, request: _, reply: reply)) = self.take_reply(from) else {
+            return replies
+        }
+        from = slot + 1
+        mut replies.push(take reply.bytes)
+    }
+} Outgoing.replies
+
 fn Outgoing.take_summary(self) -> Option[mem::Bytes] {
     return hw::without_irqs(fn(t: hw::IrqsDisabled) -> Option[mem::Bytes] limits notrap, terminates {
         return self.summary.with(t, body: fn(mut held: Option[mem::Bytes]) -> Option[mem::Bytes] limits notrap, terminates, noalloc {
@@ -310,7 +324,8 @@ fn encoded_of(bytes: Slice[u8], handles: Slice[sys::Handle], alloc: mem::Alloc) 
 /// Replies to the request `request` with `bytes` and the handles beside them; unknown when the component has no such request to answer, or its caller gave it up.
 pub fn Replier.reply(self, request: u64, bytes: Slice[u8], handles: Slice[sys::Handle]) fails sys::RunnerError limits stack 4_096 {
     let awaited = sys::reach(self, body: fn(outgoing: mem::Shared[Outgoing], record: u8) -> bool {
-        return outgoing.contents().reply(request, reply: encoded_of(bytes, handles, alloc: outgoing.contents().alloc))
+        let taken = outgoing.contents().reply(request, reply: encoded_of(bytes, handles, alloc: outgoing.contents().alloc))
+        return outgoing.contents().tape.answer_read(call: os::RunnerCall.Reply(request: request), real: taken)
     })
     if awaited != Some(true) {
         fail sys::RunnerError.Unknown
@@ -340,15 +355,16 @@ pub fn Replier.call(
 
 /// Hands the driver the component's summary, which it publishes with the instance's record; one of more than `MOST_SUMMARY` bytes is refused.
 pub fn Replier.publish(self, summary: Slice[u8]) fails sys::RunnerError limits stack 4_096 {
-    if summary.len() > MOST_SUMMARY {
-        fail sys::RunnerError.Unknown
-    }
-    let published = sys::reach(self, body: fn(outgoing: mem::Shared[Outgoing], record: u8) {
-        var bytes = mem::Bytes.empty(outgoing.contents().alloc)
-        mut bytes.append(summary)
-        outgoing.contents().publish(take bytes)
+    let published = sys::reach(self, body: fn(outgoing: mem::Shared[Outgoing], record: u8) -> bool {
+        let fits = summary.len() <= MOST_SUMMARY
+        if fits {
+            var bytes = mem::Bytes.empty(outgoing.contents().alloc)
+            mut bytes.append(summary)
+            outgoing.contents().publish(take bytes)
+        }
+        return outgoing.contents().tape.answer_read(call: os::RunnerCall.Publish, real: fits)
     })
-    if published.is_none() {
+    if published != Some(true) {
         fail sys::RunnerError.Unknown
     }
 } Replier.publish
@@ -359,7 +375,7 @@ pub fn Replier.sync(self) fails sys::RunnerError limits stack 4_096 {
         if outgoing.contents().keeps {
             outgoing.contents().syncing.store(true)
         }
-        return outgoing.contents().keeps
+        return outgoing.contents().tape.answer_read(call: os::RunnerCall.Sync, real: outgoing.contents().keeps)
     })
     if asked != Some(true) {
         fail sys::RunnerError.Unknown

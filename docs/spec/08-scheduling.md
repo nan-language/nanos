@@ -54,9 +54,9 @@ A reservation is admitted when its instance starts or its `Session` grant is wri
 
 ## Deadlines
 
-- A task's deadline is its earliest enclosing `task::within` deadline ([NaN 16 §Deadlines and races](https://github.com/nan-language/nan/blob/main/docs/spec/16-concurrency.md#deadlines-and-races)) (requires [N9](22-nan.md#n9)) or, for a keyed task without one, the deadline of the dispatch that spawned it. A dispatch's deadline is its message's.
+- A task's deadline is its earliest enclosing `task::within` deadline ([NaN 16 §Deadlines and races](https://github.com/nan-language/nan/blob/main/docs/spec/16-concurrency.md#deadlines-and-races)) (requires [N9](22-nan.md#n9)) or, for a keyed task without one, the deadline of the dispatch that spawned it. A dispatch's deadline is its message's, which its handler's header gives.
 - A message carries a deadline in its [header](07-communication.md#headers): the deadline of the dispatch or task that sent it, or none.
-- **Inheritance**: an instance's next dispatch takes the earliest deadline among the messages in its intake and runs in the highest class among their accounts (requires [N39](22-nan.md#n39)). In `latency` it consumes the reservation of the account whose message holds that deadline, while its CPU time is charged as [accounting](#accounting) states.
+- **Inheritance**: an instance's next dispatch takes the earliest deadline among the messages in its intake and runs in the highest class among their accounts (requires [N39](22-nan.md#n39)). In `latency` it consumes the reservation of the account whose message holds that deadline, while its CPU time is charged as [accounting](#accounting) states. What it inherits orders its run and shows neither in its handler's header nor in what the handler sends.
 - In `latency`, deadlines order the entities; an entity without one uses the end of its reservation's current period. Deadlines never change the order of `normal` or `background` entities.
 
 ## Wake placement

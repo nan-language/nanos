@@ -121,7 +121,7 @@ A keyed task sends with the cause and account of the handler call that spawned i
 The base instances form one bundle, so their messages move. A transfer between bundles costs one encode, one copy and one decode. Store blobs pass between instances as read-only views, without copy ([mapped blobs](05-memory.md#mapped-blobs)).
 
 - A decoder of a message enum that is a parsing type is a parsing validator; any other is a declassifying one, a trust escape that admission treats as such ([NaN 15 §Validator classes](https://github.com/nan-language/nan/blob/main/docs/spec/15-untrusted.md#validator-classes)). `Untrusted` fields decode structurally and stay opaque (requires [N29](22-nan.md#n29)).
-- A message that does not decode is discarded: a request fails with `port.malformed`, and the runner emits `port.undecodable`.
+- A message that does not decode, or whose value the receiver's [cell](05-memory.md#cells-and-limits) cannot hold, is discarded: a request fails with `port.malformed`, and the runner emits `port.undecodable`.
 - When an instance changes bundle, the runner re-encodes the messages in its intake and its pending `after` messages with the old bundle's encoders, and the new bundle decodes them when a handler call takes them (requires [N4](22-nan.md#n4)).
 
 ## Capability transfer

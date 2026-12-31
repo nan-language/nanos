@@ -105,22 +105,25 @@ A failure ends the preview, which commits nothing; the store deletes the preview
 A **forked run** runs, one level deep, a `call` or `redeliver` step's message, or an activation's `start`, or `Resume` when the instance keeps its state, then one `Health` probe, on a [fork](06-execution.md#forks) of the [instance](06-execution.md#instances): from what a [start](06-execution.md#starting) finds for a `Start` or a `Restart` activation, and from the instance's state for a `Rebuild` or, decoded or migrated for the new [bundle](10-code.md#artefacts-and-bundles), for an `Update` (requires [N3](22-nan.md#n3), [N5](22-nan.md#n5)). An instance that a plan activates in several ways has one forked run, of the activation other than its `Rebuild`. `Stop` and `Reboot` activations run nothing.
 
 - A message to an instance that is not running finds the fork started as the message would start it: its `start` runs, or its state is restored, then its `Resume`, whose sends and spawned tasks are not the step's.
-- The fork's substitutes serve store reads and writes from the preview branch; its sends to other instances and the messages it sends itself through `Cx.send` and `Cx.after` become **held outputs**, and the keyed tasks it spawns **held spawns**, which never run; calls of class above `recorded` on its other capabilities are recorded and answered with the operation's `Unit` success, and a call whose result is not `Unit` ends the run with the fault `opaque` (requires [N27](22-nan.md#n27)).
+- The messages the fork sends itself through `Cx.send` and `Cx.after` become **held outputs**, and the keyed tasks it spawns **held spawns**, which never run (requires [N27](22-nan.md#n27)).
+- A fork from the instance's state holds the requests the instance has yet to answer: a reply, a [summary](06-execution.md#runner) or a [checkpoint](06-execution.md#durability) its handler asks the runner for is granted or refused as the instance's would be, and goes nowhere.
+- A call a fork makes to another instance through a port is refused, and its step takes its operation's declared class, its effects being `Declared`.
 - A trap or an `Unhealthy` reply is a fault of the effect set and ends the run.
 - An instance holding a resource is never forked: a step targeting it takes its operation's declared class, and its effects are `Declared`.
 - A fork's Env is built from the specifications and grants of the preview branch. One that a start would refuse with `instance.env-incomplete`, `port.no-target` or `port.incompatible` ([starting](06-execution.md#starting)) fails the preview with that code; any other code keeping a fork from being built is a fault of the effect set.
 - The forks' encoded states and the recorded inputs of one plan total at most 1 MiB (`PlanConfig.preview_bytes`); beyond, the preview fails with `plan.preview-too-large`.
 
-A forked run records its nondeterministic inputs:
+A forked run records what its handler is given that the apply's may not be, and the apply serves it back:
 
-| Input | Recorded | At apply |
-| --- | --- | --- |
-| store read | the path, the [commit](11-store.md#transactions) that last wrote the node, and the value | validated, then served from the recording |
-| `/live` read | the path and the hash of the value | read again and compared |
-| clock read, random draw | the value | served from the recording |
-| result of a recorded capability call | the value | served from the recording |
+| Input | Recorded |
+| --- | --- |
+| reads of the clock and of the wall clock | one reading of each, which every read of the handler call gives |
+| random draws | the first 16 words of 8 bytes |
+| replies, summaries and checkpoints asked of the runner | whether the runner took each of the first 64 |
 
-The store reads, the nodes that tree steps write and the nodes `--expect` names form the plan's **read set**.
+A handler never waits, so it reads neither the store nor `/live`: what its keyed tasks read reaches it in messages, each a handler call of its own. A handler taking more than is recorded parts from its fork at apply (`plan.diverged`).
+
+The nodes that tree steps write and the nodes `--expect` names form the plan's **read set**.
 
 ### Horizon
 
@@ -235,7 +238,6 @@ pub closed struct Fault derives Encode {
 pub closed enum FaultKind derives Copy, Eq, Encode {
     Trap
     Unhealthy
-    Opaque
 } FaultKind
 
 pub closed struct ApprovalNeed derives Encode {
@@ -265,7 +267,7 @@ pub closed struct Costs derives Encode {
 - `activations`: each [instance](06-execution.md#instances) a step activates, its kind being the reconciliation effect of the change ([instance specifications](06-execution.md#instance-specifications)), `Rebuild` for an Env rebuild or a change of its configuration record that the instance applies itself, `Restart` for a `restore-checkpoint` step and `Reboot` for a `generation` step, with the migration class of an update ([admission](10-code.md#admission)), the expected pause, and the CPU the [reservation](08-scheduling.md#shares-and-reservations) of an instance it starts or restarts gets.
 - `widenings`: authority a holder gains: a [grant](09-authority.md#grants) beyond what the holder held at the base, an admission whose authority summary exceeds the previous [bundle](10-code.md#artefacts-and-bundles)'s, or a revert restoring a revoked grant, with the CPU the [reservation](08-scheduling.md#shares-and-reservations) of a `Session` grant gets.
 - `deliveries`: held outputs and held spawns of class above `none`, and requests to instances holding resources. Those of irreversible class are the plan's outbox entries.
-- `faults`: traps, `Unhealthy` replies and `opaque` results of forked runs, the report giving the trap kind and site or the reason.
+- `faults`: traps and `Unhealthy` replies of forked runs, the report giving the trap kind and site or the reason.
 - `approvals`: the policy's `ask`, `notify` and `deny` decisions with the deciding rule, among them the rule of two ([rule of two](19-oversight.md#rule-of-two)).
 - `cuts`: each open [session](18-link.md#connections-and-sessions) whose transport a step can cut ([provisional commits](#provisional-commits)).
 - `costs`: the CPU time and energy of applying, estimated from the forked runs, the change of memory charged, and the store bytes written, history included.
@@ -311,7 +313,6 @@ pub closed struct PlanOptions derives Encode {
 
 pub closed struct RecordedInputs derives Encode {
     pub reads: mem::List[NodeRead]
-    pub live: mem::List[LiveRead]
     pub values: mem::List[RecordedValue]
 } RecordedInputs
 
@@ -321,11 +322,7 @@ pub closed struct NodeRead derives Encode {
     pub commit: CommitId
 } NodeRead
 
-pub closed struct LiveRead derives Encode {
-    pub path: Path
-    pub hash: HashValue
-} LiveRead
-
+/// What the message of the step numbered `step` was given, encoded.
 pub closed struct RecordedValue derives Encode {
     pub step: u32
     pub source: ValueSource
@@ -333,10 +330,10 @@ pub closed struct RecordedValue derives Encode {
 } RecordedValue
 
 pub closed enum ValueSource derives Copy, Eq, Encode {
-    Store
     Clock
+    WallClock
     Random
-    Capability
+    Runner
 } ValueSource
 ```
 
@@ -357,9 +354,9 @@ A **point of no return** is an irreversible step of a plan. A **span** is a maxi
 Apply runs these steps for each span in order:
 
 1. Authorize: each [grant](09-authority.md#grants) the preview used is live, has the same holder and covers at least what it covered then, otherwise the plan fails with `auth.denied`; and `policy` allows the plan with the approvals present. A missing approval moves the plan to `awaiting-approval` ([plan lifecycle](#plan-lifecycle)); a `Deny` decision fails with `policy.denied` ([evaluation](19-oversight.md#evaluation)).
-2. Validate: each node of the read set is at its recorded commit or at the commit of an earlier span of this plan, and each `/live` read hashes as recorded; otherwise the plan fails with `plan.stale`.
+2. Validate: each node of the read set is at its recorded commit or at the commit of an earlier span of this plan; otherwise the plan fails with `plan.stale`.
 3. Pause the intakes of the span's targets, the [instances](06-execution.md#instances) it activates and those its `call` and `redeliver` steps name, in [moniker](02-identifiers.md#monikers) order, waiting for running handlers to return, within 1 s in total (`PlanConfig.activation_ms`); otherwise the paused intakes resume and the plan fails with `plan.activation-timeout`.
-4. Replay each `call` and `redeliver` step of the span on its real target, its nondeterministic inputs served from the recording. Its store writes, held outputs, held spawns and reply must equal the preview's byte for byte; otherwise the intakes resume and the plan fails with `plan.diverged`. Steps targeting instances that hold resources are not replayed.
+4. Replay each `call` and `redeliver` step of the span on its real target, what its fork was given served from the recording. A reply it gives to an earlier request goes out at once. Its store writes, held outputs, held spawns and reply must equal the preview's byte for byte; otherwise the intakes resume and the plan fails with `plan.diverged`. Steps targeting instances that hold resources are not replayed.
 5. Commit, on the plan's [branch](11-store.md#branches), the span's tree steps, the replayed store writes, one `Held` outbox entry per irreversible delivery and, for a provisional span, the plan's `Plan` record at `/sys/plans/<hash>`, with the plan hash, the intent and the request key `<key>.<span>` ([transactions](11-store.md#transactions)). The committed delta is exactly the span's part of the previewed delta. A commit that fails ends the plan with the store's code; when it failed with `store.io` and the next mount replays it ([commit procedure](11-store.md#commit-procedure)), `link` treats it as a span commit of an interrupted plan.
 6. Resume the intakes. `supervisor` activates the instances the span changes, and the span's held outputs and held spawns of class at most `restorable`, and its requests to instances holding resources, are released.
 7. Run the span's health window, then wait for its confirmation when it is provisional.
@@ -558,7 +555,7 @@ pub closed struct TimedPlan derives Encode {
 | `plan.late` | a timed plan's time passed beyond the grace while the machine was off | [Timed plans](#timed-plans) |
 | `plan.not-provisional` | the commit is not a provisional commit of the principal | [Provisional commits](#provisional-commits) |
 | `plan.preview-too-large` | the plan's forked copies and recorded inputs exceed the bound | [Forked runs](#forked-runs) |
-| `plan.stale` | a node of the read set, a `/live` read or an `--expect` changed since the preview | [Procedure](#procedure), [Steps](#steps) |
+| `plan.stale` | a node of the read set or an `--expect` changed since the preview | [Procedure](#procedure), [Steps](#steps) |
 | `plan.step-misplaced` | a `generation` step is not last, or a step needs the running branch | [Steps](#steps) |
 | `plan.unconfirmed` | a provisional commit was not confirmed in time | [Provisional commits](#provisional-commits) |
 | `plan.unhealthy` | an activated instance failed in its health window | [Health windows](#health-windows) |
