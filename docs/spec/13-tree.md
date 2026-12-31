@@ -25,7 +25,7 @@ Every write below `/sys` is a serializable commit recorded in history ([11-store
 | --- | --- | --- | --- |
 | `/sys/instances/<moniker>` | record: an instance's [specification](06-execution.md#instance-specifications) | plans; the kernel at genesis and generation boots; `devices` for drivers ([driver instances](15-devices.md#driver-instances)); `supervisor` for update reverts ([probation](10-code.md#probation)) | `supervisor` |
 | `/sys/config/<moniker>` | record of the [configuration type](09-authority.md#env-construction) of the instance's component, or at `/sys/config/auth`, `auth` naming no [instance](06-execution.md#instances), the `AuthConfig` of [delegation](09-authority.md#delegation) ([/sys/config](#sysconfig)) | plans; the kernel at genesis and generation boots; `policy` for the machine id ([owner](19-oversight.md#owner)); `supervisor` for `SupervisorConfig.frozen` ([emergency controls](19-oversight.md#emergency-controls)) | the runner, into the instance's Env ([Env construction](09-authority.md#env-construction)); `supervisor`, which activates the instance on a write ([14-changes.md](14-changes.md#apply)); `link` for `/sys/config/auth` |
-| `/sys/code/<hash>` | dir named by a bundle's code hash, holding `admission`, `bundle` and `image` ([10-code.md](10-code.md#admission-record)) | `admission` | `admission`, `supervisor`, the store's schema registry |
+| `/sys/code/<hash>` | dir named by a bundle's code hash, holding `admission`, `types`, `bundle` and `image` ([10-code.md](10-code.md#admission-record)) | `admission`; the kernel at genesis and generation boots | `admission`, `supervisor`, the store's [schema registry](11-store.md#declared-types-and-validity) |
 | `/sys/principals/<principal>` | record: a principal record ([09-authority.md](09-authority.md#principals)) | `keys`; `link` for `delegate` ([delegation](09-authority.md#delegation)); genesis | `link`, `keys`, `policy` |
 | `/sys/grants/<id>` | record: a [grant](09-authority.md#grants) | plans; `link` for `delegate` and expiries ([revocation](09-authority.md#revocation)); `keys` at claim; `devices` for drivers; genesis | the runner, `link`, `policy` |
 | `/sys/policy` | record: the owner-signed [policy](19-oversight.md#policy) | plans; genesis | `policy` |
@@ -34,8 +34,9 @@ Every write below `/sys` is a serializable commit recorded in history ([11-store
 | `/sys/outbox/<id>` | record: an [outbox](14-changes.md#the-outbox) entry | plans; `link` as it delivers | `link` |
 | `/sys/schedule/<id>` | record: a [timed plan](14-changes.md#timed-plans) | `link` | `link` |
 | `/sys/boot` | record `BootState` | `boot` | `boot`, `link` |
+| `/sys/genesis` | record `Definition`: what the running generation defines ([genesis](#genesis)) | the kernel at genesis and generation boots | the kernel, `link` |
 
-The steps `write` and `delete` change no node of `/sys/principals`, `/sys/code`, `/sys/approvals`, `/sys/plans`, `/sys/outbox`, `/sys/schedule` or `/sys/boot`, nor `/sys` or `/sys/grants` themselves (`auth.denied`), but for the deletion of a [principal](09-authority.md#principals)'s record; a `revert` brings back no approval, no plan's record and no outbox entry.
+The steps `write` and `delete` change no node of `/sys/principals`, `/sys/code`, `/sys/approvals`, `/sys/plans`, `/sys/outbox`, `/sys/schedule`, `/sys/boot` or `/sys/genesis`, nor `/sys` or `/sys/grants` themselves (`auth.denied`), but for the deletion of a [principal](09-authority.md#principals)'s record; a `revert` brings back no approval, no plan's record and no outbox entry.
 
 ### /sys/config
 
@@ -196,19 +197,34 @@ A generation's **genesis record**, the file `/nanos/gen/<n>/genesis` ([03-boot.m
 | --- | --- | --- |
 | `format` | `u32` | 1 |
 | `generation` | `u64` | the manifest's generation |
+| `definition` | `Definition` | the system the generation defines |
+| `admission` | `TypedValue` | the base bundle's [admission record](10-code.md#admission-record) |
+| `types` | `store::BundleTypes` | the base bundle's [types](10-code.md#admission-record): those of the records the kernel image writes and of the states of the base components |
+| `jobs` | `mem::Map[HashValue, TypedValue]` | the admission records of the [jobs](20-base.md#jobs) the kernel image runs, by code hash |
+
+A `Definition` holds:
+
+| Field | Type | Meaning |
+| --- | --- | --- |
 | `nodes` | `mem::Map[Path, Declaration]` | the dirs and streams to create with their declarations: the dirs of `/sys`, `/data` and `/state`, and the streams of `/journal` |
 | `instances` | `mem::Map[Moniker, InstanceSpec]` | the specifications of the [base instances](20-base.md#common-rules) |
-| `admission` | `TypedValue` | the base bundle's [admission record](10-code.md#admission-record) |
-| `jobs` | `mem::Map[HashValue, TypedValue]` | the admission records of the [jobs](20-base.md#jobs) the kernel image runs, by code hash |
-| `config` | `mem::Map[Moniker, TypedValue]` | their configuration records, `store`'s holding the retention defaults, and under `auth` the `AuthConfig` of [delegation](09-authority.md#delegation) |
-| `principals` | `mem::List[TypedValue]` | the vendor principals' records |
-| `grants` | `mem::List[TypedValue]` | the root grant `g0` and the base instances' grants ([09-authority.md](09-authority.md#grants)) |
+| `config` | `mem::Map[Moniker, TypedValue]` | the [configuration records](#sysconfig) with their defaults, except those of `console` and `devices`, whose defaults follow the machine, and of `policy`, which writes its own |
+| `principals` | `mem::Map[Principal, TypedValue]` | the vendor principals' records |
+| `grants` | `mem::Map[u64, TypedValue]` | the root grant `g0` and the base instances' grants ([09-authority.md](09-authority.md#grants)) |
 | `policy` | `TypedValue` | the preset `supervised` ([19-oversight.md](19-oversight.md#presets)) |
 
 `TypedValue` is `{ type: TypeRef, bytes: mem::Bytes }`, a record value with its type ([11-store.md](11-store.md#declared-types-and-validity)).
 
 1. When the store mounts a volume holding no commit, the kernel decodes the running generation's genesis record with its validator. A failure halts the kernel ([04-kernel.md](04-kernel.md#kernel-halts)).
-2. The store creates `main` and commits #1, of kind `Genesis`, principal `system` and intent `genesis <n>`: the declared nodes, every specification, the admission records of the base bundle and of the jobs at `/sys/code/<hash>`, every configuration record, principal record and grant, the policy, and `/sys/boot` from the [handoff record](03-boot.md#handoff-record). On a claimed machine, whose handoff record holds the owner key, it also writes the owner's principal record and grant and `/data/owner`; in `dev` mode on an unclaimed machine it writes them with no key, so the console's `hello owner` holds the owner's authority ([03-boot.md](03-boot.md#modes)). Genesis runs in every mode, recovery included. A failure halts the kernel.
+2. The store creates `main` and commits #1, of kind `Genesis`, principal `system` and intent `genesis <n>`: the declared nodes, the admission records of the base bundle, with its types, and of the jobs at `/sys/code/<hash>`, every specification, configuration record, principal record and grant, the policy, `/sys/boot` from the [handoff record](03-boot.md#handoff-record), and the definition itself at `/sys/genesis`. On a claimed machine, whose handoff record holds the owner key, it also writes the owner's principal record and grant and `/data/owner`; in `dev` mode on an unclaimed machine it writes them with no key, so the console's `hello owner` holds the owner's authority ([03-boot.md](03-boot.md#modes)). Genesis runs in every mode, recovery included. A failure halts the kernel.
 3. `supervisor` reconciles `/sys/instances`.
 
-At every boot after genesis, before `supervisor` reconciles, the kernel compares the base instances of the running generation's genesis record with the running branch. When they differ, it commits, as `system` with intent `generation <n>`, the specifications and configuration records of base monikers the branch lacks, the removal of the top-level specifications acting for `system` that the record no longer lists, and the kernel image's bundle in every base specification ([06-execution.md](06-execution.md#instance-specifications)), with the admission records of that bundle and of the jobs the branch has none of; it touches no other node. A failure of that commit halts the kernel ([04-kernel.md](04-kernel.md#kernel-halts)). A claim completing after genesis writes the owner's records as [claim](19-oversight.md#claim) states.
+At every boot after genesis, before `supervisor` reconciles, the kernel brings the running branch from the definition `/sys/genesis` holds, the one the branch was last brought to, to the running generation's:
+
+- it writes the admission records and types of the base bundle and of the jobs that the branch lacks;
+- each base specification takes the new principal, bundle and component ([06-execution.md](06-execution.md#instance-specifications)), and the branch the specifications it lacks;
+- the other fields of a base specification, each of its wires and grants, the declarations, the configuration records, the principals' records and the grants take what the new definition changes of the former one, where the branch still holds what the former one gave; what the branch changed, added or removed since stays;
+- the base instances and grants the new definition no longer lists are removed;
+- the policy stays the owner's.
+
+It commits these as `system` with intent `generation <n>`, with the new definition at `/sys/genesis`, and nothing when the branch holds them already. A failure of that commit halts the kernel ([04-kernel.md](04-kernel.md#kernel-halts)). A claim completing after genesis writes the owner's records as [claim](19-oversight.md#claim) states.

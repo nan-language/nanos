@@ -97,7 +97,7 @@ NaN's std capabilities are reached through them: `sys::Fs` is a `View` of a dir 
 
 ## Grants
 
-A **grant** is a record conferring authority on a holder, at `/sys/grants/g<n>`, n allocated in commit order and never reused. Capabilities are minted from grants and never persist.
+A **grant** is a record conferring authority on a holder, at `/sys/grants/g<n>`, n allocated in commit order from 1,024 and never reused. The numbers below are the kernel image's: `g0`, the root grant, and one per field of a base instance that a grant fills, the same in every generation ([genesis](13-tree.md#genesis)). Capabilities are minted from grants and never persist.
 
 ```nan
 pub closed struct Grant derives Encode {
@@ -231,7 +231,8 @@ A child expires `expires_s` after its delegation, by default 24 hours (`AuthConf
 
 A plan step `revoke g<n>` removes the grant and every grant descending from it, in one commit.
 
-- The core keeps one **root entry** per live grant, and every capability minted from the grant derives from it. The core revokes the root entries of a commit's removed grants before the commit is acknowledged, so no capability check starting after the acknowledgement passes: every copy of those capabilities is stale at once ([NaN 14 §Revocation](https://github.com/nan-language/nan/blob/main/docs/spec/14-authority.md#revocation)).
+- The core keeps one **root entry** per live grant, and every capability minted from the grant derives from it. The core revokes the root entries of a commit's removed grants before the commit is acknowledged, so no capability check starting after the acknowledgement passes: every copy of those capabilities is stale at once ([NaN 14 §Revocation](https://github.com/nan-language/nan/blob/main/docs/spec/14-authority.md#revocation)). The clocks and random sources minted from a `Clock` or `Random` grant go stale when the runner's task driving the instance takes the revocation, which the acknowledgement does not wait for.
+- A write changing a live grant's record revokes what was minted from the former one, and an [Env rebuild](06-execution.md#instance-specifications) gives the instance what the new one confers.
 - The core [awaits](08-scheduling.md#wall-clock) the earliest expiry among live grants, except on an [idle machine](08-scheduling.md#idle-machine), whose next wake-up first revokes the grants whose expiry passed. When the wall clock's time plus its uncertainty reaches a grant's expiry, the core revokes its root entry and its descendants', and `link` commits their removal as `system`. At boot, grants past their expiry are removed before any capability is minted.
 - A grant whose parent is not in the tree, as when a revert restores a grant after the removal of its parent, is not live, and `link` removes it as an expired one.
 - An instance keeps running when a capability in its Env goes stale; operations through it fail, and its next start fails as [starting](06-execution.md#starting) states unless its spec changes.

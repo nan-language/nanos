@@ -282,7 +282,7 @@ Unbinding and the policy `Off` stop the driver at quiescence ([lifecycle](06-exe
 - `write` creates or replaces a whole file, creating missing directories: it writes the data to free clusters, flushes, rewrites the file's directory entry in one block write, flushes, then frees the old clusters in both FATs. A crash leaves the old file or the new one, and clusters no entry reaches, which `fat` frees when it mounts the volume.
 - `overwrite` replaces bytes inside the file's size in place, one aligned block being one device write; the [boot record](03-boot.md#boot-record) copies use it. `remove` deletes a file or an empty directory.
 - `allocate` creates a file of `bytes` bytes on one run of free clusters, its contents unspecified; without such a run it fails with `device.no-space`. `extent` gives the block range of a file whose clusters are contiguous, and `free` the bytes of the volume's free clusters. While `devices.store-img` exists, `write`, `overwrite` and `remove` of `/nanos/store.img` fail with `device.in-use`.
-- `fat` validates the boot sector and FAT geometry when it mounts the volume; after a failed validation every operation fails with `device.bad-volume`. It caches up to 256 KiB of FAT and directory blocks, dropped under memory [pressure](05-memory.md#pressure).
+- `fat` validates the boot sector and FAT geometry when it mounts the volume; after a failed validation every operation fails with `device.bad-volume`. It moves a file's consecutive blocks up to 64 KiB at a time, and caches up to 256 KiB of FAT and directory blocks, dropped under memory [pressure](05-memory.md#pressure).
 
 ## Events
 

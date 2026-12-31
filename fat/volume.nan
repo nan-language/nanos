@@ -11,8 +11,8 @@ const FAT16_CLUSTERS: u32 = 65_525
 /// The value of a FAT entry that ends a chain, as `Volume.next` reads it.
 pub const END: u32 = 0x0FFF_FFFF
 
-/// The most bytes of the FAT a scan reads at once.
-const SCAN_BYTES: u64 = 65_536
+/// The bytes one read or write of consecutive blocks moves at most, which every device transfers at once.
+const RUN_BYTES: u64 = 65_536
 
 /// The blocks the volume lies on, from block 0.
 pub interface Storage {
@@ -167,17 +167,57 @@ pub fn Volume.put_block[D: Storage](
     take bytes: mem::Bytes,
     alloc: mem::Alloc,
     ) fails Failure uses wait {
-    try await disk.write(block, data: copy(bytes, alloc), alloc)
-    var at: usize = 0
-    while at < self.cached.len() {
-        if self.cached[at].block == block {
-            discard mut self.cached.remove(at)
-        } else {
-            at += 1
-        }
-    }
+    try await mut self.put_run(disk, block, data: copy(bytes, alloc), alloc)
     mut self.keep(block, take bytes)
 } Volume.put_block
+
+/// Writes `data` over the consecutive blocks from `block`, which the cache no longer holds.
+pub fn Volume.put_run[D: Storage](
+    mut self,
+    disk: D,
+    block: u64,
+    take data: mem::Bytes,
+    alloc: mem::Alloc,
+    ) fails Failure uses wait {
+    let past = block + u64.widen(data.len()) / u64.widen(self.geometry.block_bytes)
+    mut self.cached.retain(keep: fn(cached: Cached) => cached.block < block or cached.block >= past)
+    try await disk.write(block, take data, alloc)
+} Volume.put_run
+
+/// Consecutive blocks of the volume, from `block`.
+pub closed struct Run derives Copy {
+    pub block: u64
+    pub blocks: u64
+} Run
+
+/// The bytes of the blocks of `run`, from the disk.
+pub fn Volume.run_bytes[D: Storage](self, disk: D, run: Run, alloc: mem::Alloc) -> mem::Bytes fails Failure uses wait {
+    let raw = try await disk.read(run.block, count: u32.truncate(run.blocks), alloc)
+    let bytes = admitted(raw.view(), alloc)
+    if u64.widen(bytes.len()) != run.blocks * u64.widen(self.geometry.block_bytes) {
+        fail devices::FatError.Io
+    }
+    return bytes
+} Volume.run_bytes
+
+/// The consecutive blocks that hold the bytes of a file on `clusters` from `offset`: up to `length` bytes and `RUN_BYTES` in all; `None` past its clusters.
+pub fn Geometry.run(self, clusters: Slice[u32], offset: u64, length: u64) -> Option[Run] {
+    let block_bytes = u64.widen(self.block_bytes)
+    let per_cluster = u64.widen(self.cluster_blocks)
+    var at = usize.widen(offset / self.cluster_bytes())
+    if at >= clusters.len() {
+        return None
+    }
+    let within = offset % self.cluster_bytes() / block_bytes
+    let start = self.cluster_block(clusters[at]) + within
+    let wanted = min_u64((offset % block_bytes + length + block_bytes - 1) / block_bytes, b: RUN_BYTES / block_bytes)
+    var blocks = per_cluster - within
+    while blocks < wanted and at + 1 < clusters.len() and clusters[at + 1] == clusters[at] + 1 {
+        blocks += per_cluster
+        at += 1
+    }
+    return Some(Run(block: start, blocks: min_u64(blocks, b: wanted)))
+} Geometry.run
 
 /// Keeps a block in the cache, dropping the oldest past `CACHE_BYTES`.
 fn Volume.keep(mut self, block: u64, take bytes: mem::Bytes) {
@@ -209,46 +249,43 @@ fn Volume.entry_place(self, cluster: u32, fat_index: u32) -> FatPlace {
     return FatPlace(block: self.geometry.fat_start + u64.widen(fat_index) * self.geometry.fat_blocks + bytes / block_bytes, offset: usize.widen(bytes % block_bytes))
 } Volume.entry_place
 
-/// The FAT entry of `cluster`: the next cluster of its chain, 0 when free, `END` when it ends the chain or is bad.
-pub fn Volume.next[D: Storage](mut self, disk: D, cluster: u32, alloc: mem::Alloc) -> u32 fails Failure uses wait {
-    let place = self.entry_place(cluster, fat_index: 0)
-    let block = try await mut self.block(disk, block: place.block, alloc)
-    var raw: u32 = 0
-    match self.geometry.kind {
-        Variant.Fat12 => {
-            var high: u32 = 0
-            if place.offset + 1 < block.len() {
-                high = u32.widen(block[place.offset + 1])
-            } else {
-                let following = try await mut self.block(disk, block: place.block + 1, alloc)
-                high = u32.widen(following[0])
-            }
-            let pair = u32.widen(block[place.offset]) | (high << 8)
-            raw = pair & 0xFFF
-            if cluster % 2 == 1 {
-                raw = pair >> 4
-            }
-        }
-        Variant.Fat16 => {
-            raw = u32.widen(block.view().u16_le(place.offset))
-        }
-        Variant.Fat32 => {
-            raw = block.view().u32_le(place.offset) & 0x0FFF_FFFF
-        }
+/// The bytes of the first FAT's block `block`, and for FAT12, whose entries cross blocks, those of the next.
+fn Volume.fat_block[D: Storage](mut self, disk: D, block: u64, alloc: mem::Alloc) -> mem::Bytes fails Failure uses wait {
+    var bytes = try await mut self.block(disk, block, alloc)
+    if self.geometry.kind == Variant.Fat12 and block + 1 < self.geometry.fat_start + self.geometry.fat_blocks {
+        let following = try await mut self.block(disk, block: block + 1, alloc)
+        mut bytes.append(following.view())
     }
-    let last: u32 = match self.geometry.kind {
-        Variant.Fat12 => 0xFF7
-        Variant.Fat16 => 0xFFF7
-        Variant.Fat32 => 0x0FFF_FFF7
+    return bytes
+} Volume.fat_block
+
+/// The entries of the first FAT of the clusters before `past`, in `bytes`, read from the FAT's byte `start`.
+struct Entries {
+    start: u64
+    past: u32
+    bytes: mem::Bytes
+} Entries
+
+/// The entries of the first FAT from that of data cluster `cluster`, as many as `RUN_BYTES` hold.
+fn Volume.entries_from[D: Storage](self, disk: D, cluster: u32, alloc: mem::Alloc) -> Entries fails Failure uses wait {
+    let block_bytes = u64.widen(self.geometry.block_bytes)
+    let block = self.entry_place(cluster, fat_index: 0).block
+    let count = min_u64(RUN_BYTES / block_bytes, b: self.geometry.fat_start + self.geometry.fat_blocks - block)
+    let raw = try await disk.read(block, count: u32.truncate(count), alloc)
+    let bytes = admitted(raw.view(), alloc)
+    let start = (block - self.geometry.fat_start) * block_bytes
+    let past = min_u64(u64.widen(self.geometry.clusters) + 2, b: (start + u64.widen(bytes.len())) * 8 / self.geometry.entry_bits())
+    if past <= u64.widen(cluster) {
+        fail devices::FatError.Io
     }
-    if raw == 0 {
-        return 0
-    }
-    if raw >= last or not self.geometry.holds(raw) {
-        return END
-    }
-    return raw
-} Volume.next
+    return Entries(start: start, past: u32.truncate(past), bytes: take bytes)
+} Volume.entries_from
+
+/// The stored entry of `cluster`, one of those held.
+fn Entries.of(self, geometry: Geometry, cluster: u32) -> u32 {
+    let offset = usize.widen(u64.widen(cluster) * geometry.entry_bits() / 8 - self.start)
+    return geometry.raw_entry(self.bytes.view(), offset, cluster)
+} Entries.of
 
 /// What the first FAT holds: how many clusters are free, and the used ones a bitmap of reached clusters does not mark.
 pub closed struct Census {
@@ -256,41 +293,21 @@ pub closed struct Census {
     pub unreached: mem::List[u32]
 } Census
 
-/// The census of the first FAT, read in runs of at most `SCAN_BYTES`: its free clusters, and, when `reached` marks clusters, the used ones it does not mark, clusters marked bad staying used.
+/// The census of the first FAT: its free clusters, and, when `reached` marks clusters, the used ones it does not mark, clusters marked bad staying used.
 pub fn Volume.census[D: Storage](self, disk: D, reached: Slice[u8], alloc: mem::Alloc) -> Census fails Failure uses wait {
     var found = Census(free: 0, unreached: mem::List.empty(alloc))
-    let geometry = self.geometry
-    let block_bytes = u64.widen(geometry.block_bytes)
-    let bits = geometry.entry_bits()
-    let entries = u64.widen(geometry.clusters) + 2
-    let needed = ((entries * bits + 7) / 8 + 1 + block_bytes - 1) / block_bytes
-    let run = match geometry.kind {
-        Variant.Fat12 => needed
-        else => SCAN_BYTES / block_bytes
-    }
-    var block: u64 = 0
-    while block < needed and block < geometry.fat_blocks {
-        let count = min_u64(run, b: min_u64(needed, b: geometry.fat_blocks) - block)
-        let raw = try await disk.read(geometry.fat_start + block, count: u32.truncate(count), alloc)
-        let bytes = admitted(raw.view(), alloc)
-        let start = block * block_bytes
-        let past = min_u64(entries, b: (start + u64.widen(bytes.len())) * 8 / bits)
-        var cluster = start * 8 / bits
-        if cluster < 2 {
-            cluster = 2
-        }
-        while cluster < past {
-            let index = u32.truncate(cluster)
-            let offset = usize.widen(cluster * bits / 8 - start)
-            let value = geometry.raw_entry(bytes.view(), offset, cluster: index)
+    var cluster: u32 = 2
+    while self.geometry.holds(cluster) {
+        let entries = try await self.entries_from(disk, cluster, alloc)
+        while cluster < entries.past {
+            let value = entries.of(self.geometry, cluster)
             if value == 0 {
                 found.free += 1
-            } else if reached.len() > 0 and value != geometry.bad() and not is_reached(reached, cluster: index) {
-                mut found.unreached.push(index)
+            } else if reached.len() > 0 and value != self.geometry.bad() and not is_reached(reached, cluster) {
+                mut found.unreached.push(cluster)
             }
             cluster += 1
         }
-        block += count
     }
     return found
 } Volume.census
@@ -353,7 +370,7 @@ pub closed struct Link derives Copy {
     pub next: u32
 } Link
 
-/// The FAT block entries are set in, `None` before the first.
+/// The FAT block whose entries are being followed or set, `None` before the first.
 struct Held {
     block: Option[u64]
     bytes: mem::Bytes
@@ -442,10 +459,15 @@ fn fat12_high(old: u8, cluster: u32, stored: u32) -> u8 {
 /// The clusters of the chain from `start`, in order, at most the volume's count.
 pub fn Volume.chain[D: Storage](mut self, disk: D, start: u32, alloc: mem::Alloc) -> mem::List[u32] fails Failure uses wait {
     var clusters = mem::List[u32].empty(alloc)
+    var held = Held(block: None, bytes: mem::Bytes.empty(alloc))
     var cluster = start
     while self.geometry.holds(cluster) and clusters.len() <= usize.widen(self.geometry.clusters) {
         mut clusters.push(cluster)
-        cluster = try await mut self.next(disk, cluster, alloc)
+        let place = self.entry_place(cluster, fat_index: 0)
+        if held.block != Some(place.block) {
+            held = Held(block: Some(place.block), bytes: try await mut self.fat_block(disk, block: place.block, alloc))
+        }
+        cluster = self.geometry.raw_entry(held.bytes.view(), offset: place.offset, cluster)
     }
     return clusters
 } Volume.chain
@@ -470,16 +492,15 @@ pub fn Volume.take_clusters[D: Storage](
     var taken = mem::List[u32].empty(alloc)
     var cluster: u32 = 2
     while taken.len() < usize.widen(count) and self.geometry.holds(cluster) {
-        let unused = try await mut self.next(disk, cluster, alloc) == 0
-        if unused {
-            if contiguous and taken.len() > 0 and taken[taken.len() - 1] + 1 != cluster {
+        let entries = try await self.entries_from(disk, cluster, alloc)
+        while taken.len() < usize.widen(count) and cluster < entries.past {
+            if entries.of(self.geometry, cluster) == 0 {
+                mut taken.push(cluster)
+            } else if contiguous {
                 mut taken.truncate(0)
             }
-            mut taken.push(cluster)
-        } else if contiguous {
-            mut taken.truncate(0)
+            cluster += 1
         }
-        cluster += 1
     }
     if taken.len() < usize.widen(count) {
         fail devices::FatError.NoSpace

@@ -60,9 +60,22 @@ fn Store.put_value[D: disk::Device, K: Secrets](
         }
     }
     try check_numbered_name(parent, name: place.name.view())
-    let entry = try await mut self.value_entry(device, value, parent, existing, writing, mut staged, secrets, alloc)
+    if holds_types(segments) {
+        match value {
+            Value.Record(type: _, bytes: types, secret: _) => try await mut self.learn(device, types: types.view(), mut staged, alloc)
+            Value.Blob(_) => {
+            }
+        }
+    }
+    let holder = resolution.found[segments.len() - 2].place.copied(alloc)
+    let entry = try await mut self.value_entry(device, value, holder, parent, existing, writing, mut staged, secrets, alloc)
     try await mut self.place_entry(device, place, take entry, existing, resolution, writing, mut staged, alloc)
 } Store.put_value
+
+/// Whether `segments` name the record of the types a bundle declares, `/sys/code/<hash>/types`.
+fn holds_types(segments: Slice[mem::Bytes]) -> bool {
+    return segments.len() == 4 and segments[0].view() == b"sys" and segments[1].view() == b"code" and segments[3].view() == b"types"
+} holds_types
 
 /// Writes `entry` at `place` over `existing`, noting a write conflict and the ancestors whose subtree versions change.
 fn Store.place_entry[D: disk::Device](
@@ -95,11 +108,12 @@ fn Store.place_entry[D: disk::Device](
     mut staged.touch(resolution.found.view(), count: ancestors, children_changed: added, alloc)
 } Store.place_entry
 
-/// The entry a `Put` or `Add` of `value` writes over `existing`, below a dir of declaration `parent`: a secret record when the value, its dir or the record it replaces is secret, sealed through `secrets`; a blob below a `secret` dir fails with `store.kind`.
+/// The entry a `Put` or `Add` of `value` writes over `existing`, below the dir at `holder` of declaration `parent`: a secret record when the value, its dir or the record it replaces is secret, sealed through `secrets`; a blob below a `secret` dir fails with `store.kind`.
 pkg fn Store.value_entry[D: disk::Device, K: Secrets](
     mut self,
     device: D,
     value: Value,
+    holder: Place,
     parent: Option[DirDecl],
     existing: Option[NodeEntry],
     writing: Writing,
@@ -130,7 +144,7 @@ pkg fn Store.value_entry[D: disk::Device, K: Secrets](
         None => false
     }
     return match value {
-        Value.Record(type: type, bytes: bytes, secret: flagged) => try await mut self.record_entry(device, type, bytes: bytes.view(), parent, existing, sealing: flagged or secret_dir or replaces_secret, writing, mut staged, secrets, alloc)
+        Value.Record(type: type, bytes: bytes, secret: flagged) => try await mut self.record_entry(device, type, bytes: bytes.view(), holder, parent, existing, sealing: flagged or secret_dir or replaces_secret, writing, mut staged, secrets, alloc)
         Value.Blob(id) => {
             if secret_dir {
                 fail StoreError.Kind
@@ -140,12 +154,13 @@ pkg fn Store.value_entry[D: disk::Device, K: Secrets](
     }
 } Store.value_entry
 
-/// The entry of a record of `type` and wire bytes `bytes`, checked against its declared type: its dir's element type, else the node's own, else `type`.
+/// The entry of a record of `type` and wire bytes `bytes`, checked against its declared type: its dir's element type, else the node's own, else `type`. A declared type `type` evolves from becomes `type`, in the declaration of the dir at `holder` where that gives it; one whose tree accepts that of `type` stays declared.
 fn Store.record_entry[D: disk::Device, K: Secrets](
     mut self,
     device: D,
     type: TypeRef,
     bytes: Slice[u8],
+    holder: Place,
     parent: Option[DirDecl],
     existing: Option[NodeEntry],
     sealing: bool,
@@ -155,16 +170,22 @@ fn Store.record_entry[D: disk::Device, K: Secrets](
     alloc: mem::Alloc,
     ) -> NodeEntry fails StoreError uses wait {
     let declared = try await mut self.declared_type(device, parent, existing, alloc)
+    var declared_id: u32 = 0
     match declared {
-        Some(held) => {
-            discard try self.schemas.fit(declared: held, written: type, alloc)
+        Some(held) => match try await mut self.fit(device, declared: held, written: type, alloc) {
+            Fit.Same => {
+            }
+            Fit.Takes => try await mut self.raise_element(device, holder, parent, type, writing, mut staged, alloc)
+            Fit.Accepted => {
+                declared_id = try await mut self.type_id(device, type: held, mut staged, alloc)
+            }
         }
         None => {
         }
     }
     var record = copied_bytes(bytes, alloc)
     if not writing.typed {
-        let canonical = try self.schemas.decode(type.schema, raw: Untrusted.of(record.view()), alloc)
+        let canonical = try await mut self.canonical(device, schema: type.schema, raw: Untrusted.of(record.view()), alloc)
         record = accepted_bytes(canonical.view(), alloc)
     }
     if record.len() > MOST_RECORD_BYTES {
@@ -192,8 +213,49 @@ fn Store.record_entry[D: disk::Device, K: Secrets](
         Some(old) => old.held
         None => false
     }
-    return NodeEntry(kind: NodeKind.Record.code(), version: writing.number, subtree: 0, origins: writing.origins, type: type_id, declared: 0, secret: secret, expires: 0, hash: None, held: held, content: take content)
+    return NodeEntry(kind: NodeKind.Record.code(), version: writing.number, subtree: 0, origins: writing.origins, type: type_id, declared: declared_id, secret: secret, expires: 0, hash: None, held: held, content: take content)
 } Store.record_entry
+
+/// Has the dir at `holder`, of declaration `parent`, declare its children of `type` where it gives them a type.
+fn Store.raise_element[D: disk::Device](
+    mut self,
+    device: D,
+    holder: Place,
+    parent: Option[DirDecl],
+    type: TypeRef,
+    writing: Writing,
+    mut staged: Staged,
+    alloc: mem::Alloc,
+    ) fails StoreError uses wait {
+    let Some(declaration) = parent else {
+        return
+    }
+    let Some(element) = declaration.element else {
+        return
+    }
+    if element.type.is_none() {
+        return
+    }
+    let key = entry_key(holder.dir, name: holder.name.view(), alloc)
+    let Some(bytes) = try await mut self.tree_get(device, root: self.root_at(holder.head, tree: holder.tree), key: key.view(), alloc) else {
+        return
+    }
+    let raised = DirDecl(element: Some(Element(kind: element.kind, type: Some(type.copied(alloc)))), ephemeral: declaration.ephemeral, secret: declaration.secret, numbered: declaration.numbered, keep: declaration.keep)
+    var entry = try NodeEntry.decode_from(bytes.view(), alloc)
+    entry.content = redeclared(take entry.content, declaration: wire_of(Declaration.Dir(take raised), alloc))
+    entry.version = writing.number
+    entry.subtree = writing.number
+    entry.hash = None
+    discard try await mut self.set_entry(device, place: holder.copied(alloc), entry: Some(take entry), mut staged, alloc)
+} Store.raise_element
+
+/// The content of a dir declared as the wire bytes `declaration`.
+fn redeclared(take content: Content, take declaration: mem::Bytes) -> Content {
+    return match content {
+        Content.Dir(id: id, declaration: _, digest: _, next: next) => Content.Dir(id: id, declaration: take declaration, digest: None, next: next)
+        else => content
+    }
+} redeclared
 
 /// What holds a record's bytes: the entry itself up to 1 KiB, else, and always for an agent's or child principal's, a value record naming a new item.
 pkg fn Store.record_content(
@@ -294,7 +356,7 @@ fn Store.make_node[D: disk::Device](
     try await mut self.place_entry(device, place, take entry, existing, resolution, writing, mut staged, alloc)
 } Store.make_node
 
-/// The entry `declaration` makes over `existing`: a new dir or stream, or the existing one with its element or retention changed, its fixed fields kept.
+/// The entry `declaration` makes over `existing`: a new dir or stream, or the existing one with its element or retention changed, its fixed fields kept; a stream takes a type that evolves from its own, and keeps its own where that one's tree accepts the other's.
 fn Store.declared_entry[D: disk::Device](
     mut self,
     device: D,
@@ -305,10 +367,10 @@ fn Store.declared_entry[D: disk::Device](
     mut staged: Staged,
     alloc: mem::Alloc,
     ) -> NodeEntry fails StoreError uses wait {
-    let bytes = wire_of(declaration, alloc)
     match declaration {
         Declaration.Dir(dir) => {
             try check_keep(dir, tree)
+            let bytes = wire_of(declaration, alloc)
             let content = match existing {
                 Some(old) => try changed_dir(old, dir, bytes: bytes.view(), alloc)
                 None => mut self.new_dir_content(bytes: bytes.view(), alloc)
@@ -316,9 +378,21 @@ fn Store.declared_entry[D: disk::Device](
             return NodeEntry(kind: NodeKind.Dir.code(), version: writing.number, subtree: writing.number, origins: writing.origins, type: 0, declared: 0, secret: 0, expires: 0, hash: None, held: false, content: take content)
         }
         Declaration.Stream(stream) => {
-            let type_id = try await mut self.type_id(device, type: stream.type, mut staged, alloc)
+            var type = stream.type.copied(alloc)
+            match existing {
+                Some(old) => {
+                    let held = try stream_declaration(old, alloc)
+                    if (try await mut self.fit(device, declared: held.type, written: stream.type, alloc)) == Fit.Accepted {
+                        type = held.type
+                    }
+                }
+                None => {
+                }
+            }
+            let bytes = wire_of(Declaration.Stream(StreamDecl(type: type.copied(alloc), max_age_s: stream.max_age_s, max_bytes: stream.max_bytes)), alloc)
+            let type_id = try await mut self.type_id(device, type, mut staged, alloc)
             let content = match existing {
-                Some(old) => try changed_stream(old, stream, bytes: bytes.view(), alloc)
+                Some(old) => try changed_stream(old, bytes: bytes.view(), alloc)
                 None => mut self.new_stream_content(bytes: bytes.view(), alloc)
             }
             let origins = match existing {
@@ -460,19 +534,24 @@ fn changed_dir(old: NodeEntry, dir: DirDecl, bytes: Slice[u8], alloc: mem::Alloc
     return Content.Dir(id: id, declaration: copied_bytes(bytes, alloc), digest: None, next: next)
 } changed_dir
 
-/// A changed stream's content: its entries kept, `schema.mismatch` when its type's name would change.
-fn changed_stream(old: NodeEntry, stream: StreamDecl, bytes: Slice[u8], alloc: mem::Alloc) -> Content fails StoreError {
-    let Content.Stream(id: id, declaration: held, next: next, entries: entries, bytes: size) = old.content else {
+/// The content of the stream of `old` declared as `bytes`, its entries kept.
+fn changed_stream(old: NodeEntry, bytes: Slice[u8], alloc: mem::Alloc) -> Content fails StoreError {
+    let Content.Stream(id: id, declaration: _, next: next, entries: entries, bytes: size) = old.content else {
         fail StoreError.Kind
-    }
-    let Declaration.Stream(previous) = try decode_declaration(held.view(), alloc) else {
-        fail StoreError.Corrupt
-    }
-    if previous.type.name != stream.type.name {
-        fail StoreError.SchemaMismatch
     }
     return Content.Stream(id: id, declaration: copied_bytes(bytes, alloc), next: next, entries: entries, bytes: size)
 } changed_stream
+
+/// The declaration of the stream of `entry`.
+fn stream_declaration(entry: NodeEntry, alloc: mem::Alloc) -> StreamDecl fails StoreError {
+    let Content.Stream(id: _, declaration: bytes, next: _, entries: _, bytes: _) = entry.content else {
+        fail StoreError.Kind
+    }
+    let Declaration.Stream(declaration) = try decode_declaration(bytes.view(), alloc) else {
+        fail StoreError.Corrupt
+    }
+    return declaration
+} stream_declaration
 
 /// The content of a new dir of declaration bytes `bytes`, under a new dir id.
 fn Store.new_dir_content(mut self, bytes: Slice[u8], alloc: mem::Alloc) -> Content {

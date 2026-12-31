@@ -188,6 +188,7 @@ Entries fill the node from its end downwards. A leaf entry is a key length (2 by
 | 14 machine | empty | the machine tree's top node, a pointer |
 | 15 type lookup | schema hash (33) ‖ name | the type id (4) |
 | 16 origin lookup | hash of the set's wire bytes (33) | the origin set id (4) |
+| 17 schema | schema hash (33) ‖ part (2) | up to 3,072 bytes of the wire encoding of the schema tree, whose last part alone is shorter; kept for good |
 
 A commit entry keeps `record`, the commit record, while the commit is retained without a tree of its own, and `tree`, the versioned tree's top node, for a flush commit. The `Branch`, `CommitMeta` and `Pin` records are those of [11-store.md](11-store.md).
 

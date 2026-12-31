@@ -109,13 +109,15 @@ It states that `builder` checked the closure of code hash `code` with `toolchain
 11. **Contributions.** Each contribution to a registry of the kernel image is admitted as [registries](#registries) states (requires [N48](22-nan.md#n48), [N49](22-nan.md#n49)).
 12. **Provenance and placement.** Admission computes the provenance class and the `shared` field ([provenance](09-authority.md#provenance), [placement](09-authority.md#placement)); a step starting an instance whose placement the machine cannot give is refused with its `place` code.
 13. **Lowering.** Admission takes a trusted image of the machine's level whose `support` is the running kernel's; else, with the `nan` job, the image the bundle build of step 4 lowered against the running kernel (requires [N6](22-nan.md#n6), [N52](22-nan.md#n52)); else such a trusted image of the highest lower level; else it fails with `code.no-image`, whose `expected:` line gives `Machine.level` and `LiveBoot.support`.
-14. **Record.** The apply writes the [admission record](#admission-record), the bundle blob and the image in the plan's commit, and emits `code.admitted`.
+14. **Record.** The apply writes the [admission record](#admission-record), the bundle's types, the bundle blob and the image in the plan's commit, and emits `code.admitted`.
 
 Admitting a code hash already admitted runs steps 7 to 12 only. Admission is charged to the session's [account](08-scheduling.md#accounting), and results of verify mode and lowering are reused across previews of one bundle.
 
 ## Admission record
 
-`/sys/code/<hash>` is a dir holding `admission`, the admission record, `bundle`, the bundle blob, and `image`, the image the machine loads. Only admission writes it; the base bundle's record comes from the genesis record ([genesis](13-tree.md#genesis)).
+`/sys/code/<hash>` is a dir holding `admission`, the admission record, `types`, the bundle's types, `bundle`, the bundle blob, and `image`, the image the machine loads. Only admission writes it; the base bundle's record and types come from the genesis record ([genesis](13-tree.md#genesis)).
+
+`types` is the record `store::BundleTypes { types: mem::List[BundleType] }`, `BundleType { name: text::String, tree: mem::Bytes }`: the canonical path and the wire encoding of the schema tree of each type the code roots of the closure's packages outside std record ([NaN 29 §Encode class](https://github.com/nan-language/nan/blob/main/docs/spec/29-identity-versioning.md#encode-class)), component states included. The store learns the bundle's types from it ([11-store.md](11-store.md#declared-types-and-validity)), and admission and the [generation switch](#generation-switch) compare state schemas by it.
 
 ```nan
 pub closed struct Admission derives Encode {
