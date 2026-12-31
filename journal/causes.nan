@@ -1,20 +1,15 @@
 //! Causes: those opened in a boot with the principals of the latest, and the capability through which an instance opens one.
 
-/// The causes the table of principals holds, the latest opened.
-const HELD_PRINCIPALS: usize = 256
+/// The causes the table of principals holds, each at the place its bits give.
+const HELD_PRINCIPALS: u64 = 2_048
 
-/// The causes opened in a boot: the boot, how many they are, and the principals of the latest, which `journal` reads.
+/// The causes opened in a boot: the boot, how many they are, the principals of the latest, which `journal` reads, and which requests are traced.
 pub open struct Causes derives Send {
     boot: u64
     count: mem::Shared[core::atomic::AtomicU64]
-    recent: mem::Shared[hw::SpinLock[Recent]]
+    recent: mem::Shared[hw::SpinLock[mem::List[Opened]]]
+    tracing: mem::Shared[hw::SpinLock[Tracing]]
 } Causes
-
-/// The latest causes opened, `HELD_PRINCIPALS` of them, `next` the entry the next one takes.
-struct Recent {
-    entries: mem::List[Opened]
-    next: usize
-} Recent
 
 /// A cause opened and the text of its principal.
 struct Opened derives Copy {
@@ -22,37 +17,87 @@ struct Opened derives Copy {
     principal: text::Fixed[64]
 } Opened
 
-/// The causes of the boot of counter `boot`, its system cause alone opened.
+/// Which requests are traced: every `every`th, none for 0, `untraced` of them opened since the last one, and those of `sessions`.
+struct Tracing {
+    every: u32
+    untraced: u32
+    sessions: Option[mem::List[TracedSession]]
+} Tracing
+
+/// The causes of the boot of counter `boot`, its system cause alone opened, no request being traced.
 pub fn Causes.of(boot: u64, alloc: mem::Alloc) -> Causes {
     var entries = mem::List[Opened].empty(alloc)
     for _ in 0..<HELD_PRINCIPALS {
         mut entries.push(Opened(cause: ident::Cause(bits: 0), principal: text::Fixed[64].empty()))
     }
-    return Causes(boot: boot, count: mem::Shared.of(core::atomic::AtomicU64.of(1), alloc), recent: mem::Shared.of(hw::SpinLock.of(Recent(entries: take entries, next: 0)), alloc))
+    let tracing = Tracing(every: 0, untraced: 0, sessions: None)
+    return Causes(boot: boot, count: mem::Shared.of(core::atomic::AtomicU64.of(1), alloc), recent: mem::Shared.of(hw::SpinLock.of(take entries), alloc), tracing: mem::Shared.of(hw::SpinLock.of(take tracing), alloc))
 } Causes.of
 
 pub fn Causes.share(self) -> Causes {
-    return Causes(boot: self.boot, count: self.count.share(), recent: self.recent.share())
+    return Causes(boot: self.boot, count: self.count.share(), recent: self.recent.share(), tracing: self.tracing.share())
 } Causes.share
 
-/// Opens the next cause of the boot, which acts for `principal`, noted in place of the oldest cause noted when the table is full.
+/// Opens the next cause of the boot, which acts for `principal`.
 pub fn Causes.open(self, principal: ident::Principal) -> ident::Cause {
     let cause = ident::Cause.counted(self.boot, count: self.count.contents().fetch_add(1).value_or(0) + 1)
+    self.note(cause, principal)
+    return cause
+} Causes.open
+
+/// Notes that the cause `cause` acts for `principal`, in place of the cause noted `HELD_PRINCIPALS` before it.
+fn Causes.note(self, cause: ident::Cause, principal: ident::Principal) {
     let recent = self.recent.share()
+    let at = usize.widen(cause.bits % HELD_PRINCIPALS)
     hw::without_irqs(fn(t: hw::IrqsDisabled) limits notrap, terminates {
-        recent.contents().with(t, body: fn(mut held: Recent) limits notrap, terminates, noalloc {
-            var at = held.next
-            if at >= held.entries.len() {
-                at = 0
-            }
-            if at < held.entries.len() {
-                held.entries[at] = Opened(cause: cause, principal: principal.text)
-                held.next = at + 1
+        recent.contents().with(t, body: fn(mut held: mem::List[Opened]) limits notrap, terminates, noalloc {
+            if at < held.len() {
+                held[at] = Opened(cause: cause, principal: principal.text)
             }
         })
     })
-    return cause
-} Causes.open
+} Causes.note
+
+/// Has every `every`th request opened from now on be traced, none for 0, and each one of the sessions `sessions` names until it expires.
+pub fn Causes.trace(self, every: u32, take sessions: mem::List[TracedSession]) {
+    let tracing = self.tracing.share()
+    var given = Some(take sessions)
+    discard hw::without_irqs(fn[mut given](t: hw::IrqsDisabled) -> Option[mem::List[TracedSession]] limits notrap, terminates {
+        return tracing.contents().with(t, body: fn[mut given](mut held: Tracing) -> Option[mem::List[TracedSession]] limits notrap, terminates, noalloc {
+            let former = mut held.sessions.extract()
+            held.sessions = mut given.extract()
+            held.every = every
+            held.untraced = 0
+            return former
+        })
+    })
+} Causes.trace
+
+/// Whether the cause of the request opened now, at the UTC time `now_utc`, in `session` is traced.
+fn Causes.traces(self, session: Option[ident::SessionId], now_utc: i64) -> bool {
+    let tracing = self.tracing.share()
+    return hw::without_irqs(fn(t: hw::IrqsDisabled) -> bool limits notrap, terminates {
+        return tracing.contents().with(t, body: fn(mut held: Tracing) -> bool limits notrap, terminates, noalloc {
+            match held.sessions {
+                Some(sessions) => {
+                    for traced in sessions {
+                        if session == Some(traced.session) and now_utc < traced.expires.utc_ns {
+                            return true
+                        }
+                    }
+                }
+                None => {
+                }
+            }
+            held.untraced = held.untraced.saturating_add(1)
+            if held.every == 0 or held.untraced < held.every {
+                return false
+            }
+            held.untraced = 0
+            return true
+        })
+    })
+} Causes.traces
 
 /// The principal the cause `cause` acts for: `system` for the system cause `system` and for a cause the table does not hold.
 pub fn Causes.principal(self, cause: ident::Cause, system: ident::Cause) -> ident::Principal {
@@ -60,12 +105,11 @@ pub fn Causes.principal(self, cause: ident::Cause, system: ident::Cause) -> iden
         return ident::Principal(text: text::Fixed[64].of("system"))
     }
     let recent = self.recent.share()
+    let at = usize.widen(cause.bits % HELD_PRINCIPALS)
     let found = hw::without_irqs(fn(t: hw::IrqsDisabled) -> Option[text::Fixed[64]] limits notrap, terminates {
-        return recent.contents().with(t, body: fn(mut held: Recent) -> Option[text::Fixed[64]] limits notrap, terminates, noalloc {
-            for entry in held.entries {
-                if entry.cause == cause {
-                    return Some(entry.principal)
-                }
+        return recent.contents().with(t, body: fn(mut held: mem::List[Opened]) -> Option[text::Fixed[64]] limits notrap, terminates, noalloc {
+            if at < held.len() and held[at].cause == cause {
+                return Some(held[at].principal)
             }
             return None
         })
@@ -79,27 +123,26 @@ pub fn Causes.principal(self, cause: ident::Cause, system: ident::Cause) -> iden
     return ident::Principal(text: text)
 } Causes.principal
 
-/// A capability opening causes as one instance.
+/// A capability opening causes.
 pub open struct Opener {
 } Opener
 
 impl Opener: sys::Kind[Opens, u8]
 
-/// What an opener reaches: the causes of the boot, the backlog holding their records for `journal`, and the principal of those it opens.
+/// What an opener reaches: the causes of the boot and the backlog holding their records for `journal`.
 struct Opens {
     causes: Causes
     backlog: Backlog
-    principal: ident::Principal
 } Opens
 
-/// The root entry of the openers of one instance, revoked when it closes.
+/// The root entry of openers, revoked when it closes.
 pub open linear struct MintedOpener derives Send {
     minter: sys::Minter[Opener, Opens, u8]
 } MintedOpener
 
-/// A root entry of openers of the causes `causes`, whose records `backlog` holds, which act for `principal`.
-pub fn MintedOpener.of(backlog: Backlog, causes: Causes, take principal: ident::Principal, alloc: mem::Alloc) -> MintedOpener {
-    return MintedOpener(minter: sys::Minter[Opener, Opens, u8].of(Opens(causes: causes.share(), backlog: backlog.share(), principal: take principal), alloc))
+/// A root entry of openers of the causes `causes`, whose records `backlog` holds.
+pub fn MintedOpener.of(backlog: Backlog, causes: Causes, alloc: mem::Alloc) -> MintedOpener {
+    return MintedOpener(minter: sys::Minter[Opener, Opens, u8].of(Opens(causes: causes.share(), backlog: backlog.share()), alloc))
 } MintedOpener.of
 
 pub fn MintedOpener.mint(self) -> Opener {
@@ -112,23 +155,35 @@ pub fn MintedOpener.close(take self) {
     take minter.close()
 } MintedOpener.close
 
-/// Opens a cause; `None` once the opener is stale.
-pub fn Opener.open(self) -> Option[ident::Cause] {
-    return sys::reach(self, body: fn(state: Opens, record: u8) => state.causes.open(state.principal))
+/// Opens a cause under the running work's, as `open_under` does.
+pub fn Opener.open(self, principal: ident::Principal) -> Option[u64] {
+    return self.open_under(os::Header.current(), principal)
 } Opener.open
 
-/// Has `journal` record that the cause `cause` this opener opened is of `kind`, of the subject `subject`, opened at `time`, and has no parent; nothing once the opener is stale.
-pub fn Opener.record(
-    self,
-    cause: ident::Cause,
-    kind: CauseKind,
-    take subject: text::String,
-    time: ident::WallTime,
-    ) fails task::Cancelled uses wait {
-    let Some(Opens(causes: _, backlog: backlog, principal: principal)) = sys::reach(self, body: fn(state: Opens, record: u8) => Opens(causes: state.causes.share(), backlog: state.backlog.share(), principal: ident::Principal(text: state.principal.text))) else {
+/// Opens a cause under that of the work `work`, which acts for `principal`, giving it as a header holds it; `None` once the opener is stale.
+pub fn Opener.open_under(self, work: os::Header, principal: ident::Principal) -> Option[u64] {
+    return sys::reach(self, body: fn(state: Opens, record: u8) => work.child(state.causes.open(principal)))
+} Opener.open_under
+
+/// Opens the cause of a request received at the UTC time `now_utc` from `principal` in `session`, giving it as a header holds it, traced as `Causes.trace` says; `None` once the opener is stale.
+pub fn Opener.open_request(self, principal: ident::Principal, session: Option[ident::SessionId], now_utc: i64) -> Option[u64] {
+    return sys::reach(self, body: fn(state: Opens, record: u8) => os::Header.marked(state.causes.open(principal), traced: state.causes.traces(session, now_utc)))
+} Opener.open_request
+
+/// Notes that the cause `cause`, opened before, acts for `principal`; nothing once the opener is stale.
+pub fn Opener.renew(self, cause: ident::Cause, principal: ident::Principal) {
+    discard sys::reach(self, body: fn(state: Opens, record: u8) -> bool {
+        state.causes.note(cause, principal)
+        return true
+    })
+} Opener.renew
+
+/// Has `journal` record the cause `opened` this opener opened; nothing once the opener is stale.
+pub fn Opener.record(self, take opened: CauseRecord) fails task::Cancelled uses wait {
+    let Some(backlog) = sys::reach(self, body: fn(state: Opens, record: u8) => state.backlog.share()) else {
         return
     }
-    try await backlog.hold_cause(CauseRecord(cause: cause, kind: kind, parent: None, session: None, principal: take principal, subject: take subject, time: time))
+    try await backlog.hold_cause(take opened)
 } Opener.record
 
 test openers_open_causes_the_journal_records for Opener.open {
@@ -137,16 +192,17 @@ test openers_open_causes_the_journal_records for Opener.open {
     let task::Channel(sender: keeping, receiver: kept) = task::Channel[Keeping].bounded(1, alloc)
     let backlog = Backlog.of(keeping)
     let causes = Causes.of(boot: 3, alloc)
-    let minted = MintedOpener.of(backlog, causes, principal: ident::Principal(text: text::Fixed[64].of("inst.net")), alloc)
+    let accepting = ident::Principal(text: text::Fixed[64].of("inst.net"))
+    let minted = MintedOpener.of(backlog, causes, alloc)
     let opener = minted.mint()
-    let earlier = opener.open()
-    let later = opener.open()
+    let earlier = opener.open(accepting)
+    let later = opener.open(accepting)
     take minted.close()
-    let stale = opener.open()
-    let again = MintedOpener.of(backlog, causes, principal: ident::Principal(text: text::Fixed[64].of("inst.net")), alloc)
+    let stale = opener.open(accepting)
+    let again = MintedOpener.of(backlog, causes, alloc)
     defer take again.close()
     let opened = ident::Cause.of(boot: 3, number: 3)
-    try await again.mint().record(opened, kind: CauseKind.Connection, subject: text::String.of("10.0.2.2:40000", alloc), time: ident::WallTime(utc_ns: 7, uncertainty_ns: 0))
+    try await again.mint().record(CauseRecord(cause: opened, kind: CauseKind.Connection, parent: None, session: None, principal: ident::Principal(text: accepting.text), subject: text::String.of("10.0.2.2:40000", alloc), time: ident::WallTime(utc_ns: 7, uncertainty_ns: 0)))
     var receiver = kept
     let Some(Keeping.Cause(told)) = try await mut receiver.receive() else {
         expect false
@@ -155,7 +211,24 @@ test openers_open_causes_the_journal_records for Opener.open {
     let system = ident::Cause.of(boot: 3, number: 1)
     let acting = causes.principal(opened, system)
     let first_acting = causes.principal(system, system)
-    expect earlier == Some(ident::Cause.of(boot: 3, number: 2)) and later == Some(opened) and stale.is_none()
+    expect earlier == Some(ident::Cause.of(boot: 3, number: 2).bits) and later == Some(opened.bits) and stale.is_none()
     expect acting.text.as_str() == "inst.net" and first_acting.text.as_str() == "system"
     expect told.cause == opened and told.principal.text.as_str() == "inst.net" and told.subject.as_str() == "10.0.2.2:40000"
 } openers_open_causes_the_journal_records
+
+test requests_are_traced_one_in_every_and_by_their_session for Causes.traces {
+    let alloc = testing::world().alloc
+    let causes = Causes.of(boot: 3, alloc)
+    let session = ident::SessionId(boot: 3, number: 1)
+    let before = causes.traces(Some(session), now_utc: 5)
+    var sessions = mem::List[TracedSession].empty(alloc)
+    mut sessions.push(TracedSession(session: session, expires: ident::WallTime(utc_ns: 10, uncertainty_ns: 0)))
+    causes.trace(every: 2, take sessions)
+    let named = causes.traces(Some(session), now_utc: 5)
+    let skipped = causes.traces(None, now_utc: 5)
+    let counted = causes.traces(None, now_utc: 5)
+    let expired = causes.traces(Some(session), now_utc: 10)
+    causes.trace(every: 0, sessions: mem::List.empty(alloc))
+    let untraced = causes.traces(None, now_utc: 11)
+    expect not before and named and not skipped and counted and not expired and not untraced
+} requests_are_traced_one_in_every_and_by_their_session

@@ -94,6 +94,7 @@ The **system definition** is the content of `/sys` on the running branch. `/sys/
 | `labels` | record: the instance's ingress labels ([19-oversight.md](19-oversight.md#origin-sets)) |
 | `recording` | blob: the instance's last flight recording ([17-observability.md](17-observability.md#flight-recorders)) |
 | `principals/<principal>` | of `link`, a record per principal: what its sessions received, extracted and spent ([19-oversight.md](19-oversight.md#growth-and-sharing)) |
+| `plans/<hash>` | of `link`, a record per plan that awaits its approval or its time ([14-changes.md](14-changes.md#plan-lifecycle)) |
 | `spending` | of `store`, a record: the bytes written through each budgeted `Tree` grant on the current UTC day ([09-authority.md](09-authority.md#caveats)) |
 | `grants` | of `store`, a record: the highest number a grant had ([09-authority.md](09-authority.md#grants)) |
 

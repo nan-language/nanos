@@ -1,0 +1,160 @@
+//! Plans the link keeps no more, an hour after they ended or since it restarted, known again by the request key their span commits carry and by their events in the journal.
+
+/// The stream a plan's events are appended to.
+const EVENTS_PATH: Str = "/journal/events"
+
+/// How many events one read of the journal gives.
+const EVENTS_READ: u64 = 256
+
+/// How a plan ended: its state, and its code unless it applied.
+struct Ending {
+    state: PlanState
+    code: Option[text::String]
+} Ending
+
+/// The final block of `request`, an `apply` by `reader` under the request key its flag `--key` holds of the plan `named`, which the link does not keep: what the commits of its spans carrying that key and its events tell, `request.unknown-name` when none carries it.
+fn recalled(
+    request: Request,
+    named: Str,
+    tree: store::service::View,
+    reader: ident::Principal,
+    alloc: mem::Alloc,
+    ) -> Block fails task::Cancelled uses wait {
+    var block = Block.of(Verdict.Failed, id: request.id.as_str(), verb: request.verb.as_str(), operand: named, alloc)
+    let Some(key) = request.flag("key") else {
+        return take block.failing(unkept_plan(named, alloc), alloc)
+    }
+    let spans = try await spans_keyed(tree, principal: reader, key, alloc)
+    let Some(earliest) = spans.get(0) else {
+        return take block.failing(unkept_plan(named, alloc), alloc)
+    }
+    let Some(hash) = earliest.plan else {
+        return take block.failing(unkept_plan(named, alloc), alloc)
+    }
+    let ours = match ident::HashText.parse(named) {
+        Some(text) => text.names(hash)
+        None => false
+    }
+    if not ours {
+        return take block.failing(Failure.of("request.key-reused", subject: key, alloc), alloc)
+    }
+    match try await node_at(tree, path: waiting_path(hash, alloc).text.as_str(), alloc) {
+        Ok(Some(_)) => return take block.failing(Failure.of("plan.busy", subject: named, alloc), alloc)
+        else => {
+        }
+    }
+    let Ending(state: state, code: code) = try await ending_of(hash, since: spans[spans.len() - 1].time, tree, alloc)
+    if state == PlanState.Applied {
+        block.verdict = Verdict.Ok
+    }
+    var commits = mem::List[ident::CommitId].empty(alloc)
+    for span in spans {
+        mut commits.push(span.number)
+    }
+    block.records = ending_records(hash, state, code, commits, ended: try await entries_ended(hash, tree, alloc), alloc)
+    return block
+} recalled
+
+/// The commits of the spans of the plan `principal` applied under the request key `key`, in order.
+fn spans_keyed(tree: store::service::View, principal: ident::Principal, key: Str, alloc: mem::Alloc) -> mem::List[store::CommitMeta] fails task::Cancelled uses wait {
+    var spans = mem::List[store::CommitMeta].empty(alloc)
+    loop {
+        var spanned = text::String.of(key, alloc)
+        mut spanned.push('.')
+        mut spanned.write(Dyn[Render].view(spans.len() + 1), budget: 12)
+        let made = match first attempt await tree.keyed(ident::Principal(text: principal.text), key: take spanned, alloc) {
+            Ok(Some(commit)) => commit.number
+            Err(store::service::ViewError.Cancelled(cancelled)) => fail cancelled
+            else => return spans
+        }
+        let Some(meta) = try await commit_meta(tree, commit: made, alloc) else {
+            return spans
+        }
+        mut spans.push(take meta)
+    }
+} spans_keyed
+
+/// How the plan `hash`, whose last span committed at `since`, ended by its events: `failed` with `plan.interrupted` when none tells an end, with `journal.not-retained` when the journal no longer holds those of that time.
+fn ending_of(hash: ident::HashValue, since: ident::WallTime, tree: store::service::View, alloc: mem::Alloc) -> Ending fails task::Cancelled uses wait {
+    let node = match first attempt await tree.get(ident::Path(text: text::String.of(EVENTS_PATH, alloc)), at: None, alloc) {
+        Ok(found) => found
+        Err(store::service::ViewError.Cancelled(cancelled)) => fail cancelled
+        Err(_) => return Ending(state: PlanState.Failed, code: Some(text::String.of("journal.not-retained", alloc)))
+    }
+    let kept_from = node.next.saturating_sub(node.size)
+    let start = try await event_since(tree, from: kept_from, until: node.next, since, alloc)
+    var at = start
+    loop {
+        let page = try await entries_from(tree, path: EVENTS_PATH, from: at, limit: EVENTS_READ, alloc)
+        if page.len() == 0 {
+            break
+        }
+        for entry in page {
+            match first plan_event(entry, hash, alloc) {
+                Some(event) if event.entry.is_none() and event.state.ended() => return Ending(state: event.state, code: take event.code)
+                else => {
+                }
+            }
+            at = entry.seq + 1
+        }
+    }
+    let code = match start == kept_from and kept_from > 1 {
+        true => "journal.not-retained"
+        false => "plan.interrupted"
+    }
+    return Ending(state: PlanState.Failed, code: Some(text::String.of(code, alloc)))
+} ending_of
+
+/// The sequence number, from `from` on and at most `until`, of the earliest event appended at `since` or later.
+fn event_since(
+    tree: store::service::View,
+    from: u64,
+    until: u64,
+    since: ident::WallTime,
+    alloc: mem::Alloc,
+    ) -> u64 fails task::Cancelled uses wait {
+    var low = from
+    var high = until
+    while low < high {
+        let middle = low + (high - low) / 2
+        let read = try await entries_from(tree, path: EVENTS_PATH, from: middle, limit: 1, alloc)
+        let earlier = match read.get(0) {
+            Some(entry) => entry.time.utc_ns < since.utc_ns
+            None => false
+        }
+        if earlier {
+            low = middle + 1
+        } else {
+            high = middle
+        }
+    }
+    return low
+} event_since
+
+/// The event `entry` holds when it is one of the plan `hash`.
+fn plan_event(entry: store::StreamEntry, hash: ident::HashValue, alloc: mem::Alloc) -> Option[PlanEvent] {
+    let Ok(event) = attempt mem::wire::Codec[journal::Event].decode(Untrusted.of(entry.value.view()), alloc) else {
+        return None
+    }
+    if not event.kind.as_str().starts_with("plan.") {
+        return None
+    }
+    let Ok(told_of) = attempt mem::wire::Codec[PlanEvent].decode(Untrusted.of(event.payload.bytes.view()), alloc) else {
+        return None
+    }
+    if told_of.plan != hash {
+        return None
+    }
+    return Some(take told_of)
+} plan_event
+
+/// The outbox entries of the plan `hash` that `tree` holds and the status of each.
+fn entries_ended(hash: ident::HashValue, tree: store::service::View, alloc: mem::Alloc) -> mem::List[EndedEntry] fails task::Cancelled uses wait {
+    var ended = mem::List[EndedEntry].empty(alloc)
+    for held in try await stored_entries(tree, alloc) {
+        if held.entry.plan == hash {
+            mut ended.push(EndedEntry(entry: text::String.of(held.id.as_str(), alloc), status: held.entry.status))
+        }
+    }
+    return ended
+} entries_ended

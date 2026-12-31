@@ -262,7 +262,7 @@ pub closed struct Costs derives Encode {
 
 - `steps`: each step's span, class and basis: `Observed` when a forked run or a tree step produced the class, `Declared` when it comes from a declaration; `reply` renders as a value of the operation's reply type.
 - `delta`: every record and blob the plan writes or removes, and every dir or stream it makes or removes with no other change below it, in path order; a change prints `before` and `after` as `-` and `+` lines of the fields that differ, or of the blob ids.
-- `activations`: each [instance](06-execution.md#instances) a step activates, its kind being the reconciliation effect of the change ([instance specifications](06-execution.md#instance-specifications)), `Rebuild` for an Env rebuild, `Restart` for a `restore-checkpoint` step and `Reboot` for a `generation` step, with the migration class of an update ([admission](10-code.md#admission)), the expected pause, and the CPU the [reservation](08-scheduling.md#shares-and-reservations) of an instance it starts or restarts gets.
+- `activations`: each [instance](06-execution.md#instances) a step activates, its kind being the reconciliation effect of the change ([instance specifications](06-execution.md#instance-specifications)), `Rebuild` for an Env rebuild or a change of its configuration record that the instance applies itself, `Restart` for a `restore-checkpoint` step and `Reboot` for a `generation` step, with the migration class of an update ([admission](10-code.md#admission)), the expected pause, and the CPU the [reservation](08-scheduling.md#shares-and-reservations) of an instance it starts or restarts gets.
 - `widenings`: authority a holder gains: a [grant](09-authority.md#grants) beyond what the holder held at the base, an admission whose authority summary exceeds the previous [bundle](10-code.md#artefacts-and-bundles)'s, or a revert restoring a revoked grant, with the CPU the [reservation](08-scheduling.md#shares-and-reservations) of a `Session` grant gets.
 - `deliveries`: held outputs and held spawns of class above `none`, and requests to instances holding resources. Those of irreversible class are the plan's outbox entries.
 - `faults`: traps, `Unhealthy` replies and `opaque` results of forked runs, the report giving the trap kind and site or the reason.
@@ -344,7 +344,9 @@ The **plan hash** is the hash of kind `plan` ([hashes](02-identifiers.md#hashes)
 
 ## Apply
 
-`apply <plan>` applies a previewed plan by its hash, under the authority of the [principal](09-authority.md#principals) that previewed it; another principal's `apply` fails with `plan.foreign`, and an `apply` of a plan applying under another request key with `plan.busy`. A plan applies at most once: an `apply` of a plan whose lifecycle has ended returns its final records under the request key it applied with, and fails with `plan.ended` under another.
+`apply <plan>` applies a previewed plan by its hash, under the authority of the [principal](09-authority.md#principals) that previewed it; another principal's `apply` fails with `plan.foreign`, and an `apply` of a plan applying under another request key with `plan.busy`. A plan applies at most once: an `apply` of a plan whose lifecycle has ended returns its final records under the request key it applied with, and fails with `plan.ended` under another. A preview giving the hash of a plan that ended, which then committed nothing, starts its lifecycle again.
+
+An apply runs on the [account](08-scheduling.md#accounting) of the [session](18-link.md#connections-and-sessions) that asked for it. Once that session has ended, or at the time of a [timed plan](#timed-plans), it runs on an account of its own under the plan's principal.
 
 ### Spans
 
@@ -354,7 +356,7 @@ A **point of no return** is an irreversible step of a plan. A **span** is a maxi
 
 Apply runs these steps for each span in order:
 
-1. Authorize: the principal's [grants](09-authority.md#grants) still cover every step, and `policy` allows the plan with the approvals present. A missing approval moves the plan to `awaiting-approval` ([plan lifecycle](#plan-lifecycle)); a `Deny` decision fails with `policy.denied` ([evaluation](19-oversight.md#evaluation)), and a lost grant with its authority code.
+1. Authorize: each [grant](09-authority.md#grants) the preview used is live, has the same holder and covers at least what it covered then, otherwise the plan fails with `auth.denied`; and `policy` allows the plan with the approvals present. A missing approval moves the plan to `awaiting-approval` ([plan lifecycle](#plan-lifecycle)); a `Deny` decision fails with `policy.denied` ([evaluation](19-oversight.md#evaluation)).
 2. Validate: each node of the read set is at its recorded commit or at the commit of an earlier span of this plan, and each `/live` read hashes as recorded; otherwise the plan fails with `plan.stale`.
 3. Pause the intakes of the span's targets, the [instances](06-execution.md#instances) it activates and those its `call` and `redeliver` steps name, in [moniker](02-identifiers.md#monikers) order, waiting for running handlers to return, within 1 s in total (`PlanConfig.activation_ms`); otherwise the paused intakes resume and the plan fails with `plan.activation-timeout`.
 4. Replay each `call` and `redeliver` step of the span on its real target, its nondeterministic inputs served from the recording. Its store writes, held outputs, held spawns and reply must equal the preview's byte for byte; otherwise the intakes resume and the plan fails with `plan.diverged`. Steps targeting instances that hold resources are not replayed.
@@ -363,7 +365,7 @@ Apply runs these steps for each span in order:
 7. Run the span's health window, then wait for its confirmation when it is provisional.
 8. Set the span's outbox entries `Delivering` in one commit, then deliver them in order ([the outbox](#the-outbox)); the next span starts once they are delivered.
 
-A failure in steps 1 to 4 commits nothing of the span; earlier spans stay committed. When `link` restarts or the machine reboots during apply, the plan fails with `plan.interrupted`. When `link` starts again, it sets `Cancelled` the outbox entries of each committed span of the plan whose entries are all still `Held`, reverts each span commit of the plan that awaits its confirmation ([provisional commits](#provisional-commits)) as revert by blame does, and still delivers the plan's `Delivering` entries. A plan with a `generation` step is `applied` when its activation starts the reboot; the [health gate](03-boot.md#health-gate) decides the new generation.
+A failure in steps 1 to 4 commits nothing of the span; earlier spans stay committed. When `link` restarts or the machine reboots during apply, the plan fails with `plan.interrupted`. When `link` starts again, it emits the `plan.failed` of each plan it was applying, sets `Cancelled` the outbox entries of each committed span of the plan whose entries are all still `Held`, reverts each span commit of the plan that awaits its confirmation ([provisional commits](#provisional-commits)) as revert by blame does, and still delivers the plan's `Delivering` entries. A plan with a `generation` step is `applied` when its activation starts the reboot; the [health gate](03-boot.md#health-gate) decides the new generation.
 
 Effects that held outputs cause after their release are commits and deliveries of their receivers, carrying the plan's [cause](17-observability.md#causes), outside the previewed delta and bounded by the receiving operations' declared classes.
 
@@ -425,7 +427,7 @@ pub closed enum DeliveryStatus derives Copy, Eq, Encode {
 | `awaiting-approval` | the approval denies | `denied` | failure `policy.approval-denied` |
 | `awaiting-approval` | the approval expires | `expired` | failure `policy.approval-expired` |
 | `awaiting-approval`, `scheduled` | a commit changes a node of the read set | `failed` | `plan.stale`; a pending approval lapses |
-| `awaiting-approval`, `scheduled` | `cancel <plan>`, or `freeze agents` for a plan of a principal of an agent's [family](19-oversight.md#enrollment) | `failed` | `plan.cancelled` |
+| `awaiting-approval`, `scheduled` | `cancel <plan>`, the deletion of its record at `/sys/plans` or `/sys/schedule`, or `freeze agents` for a plan of a principal of an agent's [family](19-oversight.md#enrollment) | `failed` | `plan.cancelled` |
 | `scheduled` | its time arrives | `applying` | — |
 | `scheduled` | the time passed beyond the grace while the machine was off | `expired` | `plan.late` |
 | `applying` | a span commits | `health-window` | activations |
@@ -442,6 +444,8 @@ pub closed enum DeliveryStatus derives Copy, Eq, Encode {
 
 Each transition emits the event `plan.<state>` of its next state. `apply` answers `pending` until the plan ends, then gives its final response ([responses](18-link.md#responses)). `/live/plans/<hash>` holds a `LivePlan` for each plan the link holds, until 1 h after it ends. `/sys/plans/<hash>` holds the `Plan` record of a plan while it is `awaiting-approval` or `scheduled`, or while a span commit of it awaits its confirmation; the commit that ends that state deletes it.
 
+A plan that awaits its approval or its time goes on waiting over a restart of `link` or a reboot: `link` keeps it at `/state/link/plans/<hash>` ([/state](13-tree.md#state)) while it waits. A plan writing a [secret](11-store.md#secret-records) record is not kept there, and a restart fails it as it does an applying one; the record of such a plan at `/sys/plans` is secret too.
+
 ```nan
 pub closed struct PlanEvent derives Encode {
     pub plan: HashValue
@@ -454,6 +458,7 @@ pub closed struct PlanEvent derives Encode {
 } PlanEvent
 
 pub closed struct LivePlan derives Encode {
+    pub plan: HashValue
     pub state: PlanState
     pub span: u32
     pub commits: mem::List[CommitId]
@@ -504,9 +509,9 @@ A step can **cut** a session when it activates, other than by `Start`, an [insta
 
 A **request key** names a mutating request: `apply`, `call`, `confirm`, `cancel`, `put`, `extract`, `delegate`, `approve` and `freeze`. It is the request's `--key <key>`, of 1 to 64 characters of `[A-Za-z0-9_.-]`, by default the session in its `s<b>.<n>` form, `.` and the request id (`s12.3.7`).
 
-- `link` keeps the result of the last 1,024 mutating requests of each [session](18-link.md#connections-and-sessions) (`PlanConfig.key_results`), with each request's identity: its verb, operands and flags other than `--session`, `--budget`, `--skip`, `--json` and `--fields`. The kept result of a `delegate` omits the `seed` of its `credential` record, so a repeated `delegate` prints that record without it, also while the earlier one is pending.
+- `link` keeps the result of the last 1,024 mutating requests of each [session](18-link.md#connections-and-sessions) (`PlanConfig.key_results`) until the session ends, with each request's identity: its verb, operands and flags other than `--session`, `--budget`, `--skip`, `--json` and `--fields`. The kept result of a `delegate` omits the `seed` of its `credential` record, so a repeated `delegate` prints that record without it, also while the earlier one is pending.
 - A request whose key a kept result of the [principal](09-authority.md#principals)'s sessions holds gets that result when its identity is equal; when the earlier request is still pending, it gets that request's state, and the final response follows, or `request.cancelled` once that request is cancelled or ends with its session. A different identity fails with `request.key-reused` ([codes](18-link.md#codes)).
-- The key of a span [commit](11-store.md#transactions) is `<key>.<span>`. An `apply` whose key a span commit carries returns the plan's state and commits nothing.
+- The key of a span [commit](11-store.md#transactions) is `<key>.<span>`. An `apply` whose key a span commit carries returns the plan's state and commits nothing. When `link` keeps the plan no longer, that state is the one its last event tells, `failed` with `plan.interrupted` when none tells its end, or with `journal.not-retained` when `/journal/events` no longer holds the events of that time.
 
 ## Concurrency
 
@@ -526,9 +531,9 @@ pub closed struct TimedPlan derives Encode {
 ```
 
 - `/sys/schedule/<id>` holds a `TimedPlan`, `<id>` being the plan's short hash.
-- When the wall clock less its uncertainty reaches `at` ([clocks](08-scheduling.md#clocks)), `link` applies the plan as previewed under its [principal](09-authority.md#principals)'s [grants](09-authority.md#grants) at that moment, with the key `key`.
+- When the wall clock less its uncertainty reaches `at` ([clocks](08-scheduling.md#clocks)), `link` applies the plan as previewed under its [principal](09-authority.md#principals)'s [grants](09-authority.md#grants) at that moment, with the key `key` and a [cause](17-observability.md#causes) of its own.
 - A time that passed while the machine was off applies at the next boot when it passed at most 1 h before (`PlanConfig.grace_s`); otherwise the plan ends `expired` with `plan.late`.
-- `cancel <plan>` deletes the entry, and so does reverting the [commit](11-store.md#transactions) that wrote it.
+- `cancel <plan>` deletes the entry, and so does reverting the [commit](11-store.md#transactions) that wrote it, which cancels the plan ([plan lifecycle](#plan-lifecycle)).
 
 ## Events
 

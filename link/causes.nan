@@ -1,0 +1,441 @@
+//! Causes: `why`, the chain from a subject back through the commits, plans, faults and starts before it to the request, the connection or the boot that caused it.
+
+/// The most records `why` gives.
+const CHAIN_LINKS: usize = 32
+
+/// The entries of `/journal/traces` read at once where the record of a cause may be, and where any record of a cause tells on which side it is.
+const TRACES_READ: u64 = 4_096
+
+const TRACES_GLANCED: u64 = 128
+
+/// The most commits after a cause was opened read for the plan it applied.
+const CAUSED_COMMITS: u64 = 256
+
+/// The records of `why` so far, and the plans they tell of.
+struct Chain {
+    records: mem::List[Record]
+    plans: mem::List[ident::HashValue]
+} Chain
+
+/// What `/journal/traces` keeps, from its earliest entry to the next, and the records of causes read from it so far.
+struct Traces {
+    earliest: u64
+    next: u64
+    held: mem::List[journal::CauseRecord]
+} Traces
+
+/// `why <path|commit|event|fault|cause>`: a `because` record per link from the subject back to the request, connection or boot that caused it, or to a cause whose record the journal no longer keeps.
+fn why(
+    request: Request,
+    subject: Str,
+    tree: store::service::View,
+    reader: ident::Principal,
+    alloc: mem::Alloc,
+    ) -> Block fails task::Cancelled uses wait {
+    let id = request.id.as_str()
+    let verb = request.verb.as_str()
+    var chain = Chain(records: mem::List.empty(alloc), plans: mem::List.empty(alloc))
+    let Some(start) = try await cause_of(subject, tree, mut chain, reader, alloc) else {
+        return failed_block(id, verb, operand: subject, failure: Failure.of("request.unknown-name", subject, alloc).expecting("a path, a commit, an event, a fault or a cause", found: subject, alloc), alloc)
+    }
+    var traces = try await Traces.of(tree, alloc)
+    var next = Some(start)
+    while chain.records.len() < CHAIN_LINKS {
+        let Some(cause) = next else {
+            break
+        }
+        let Some(at) = try await mut traces.find(cause, tree, alloc) else {
+            var record = caused_by("unrecorded", alloc)
+            mut record.field("subject", value: Dyn[Render].view(cause))
+            mut chain.records.push(take record)
+            break
+        }
+        let found = traces.held[at]
+        if found.kind == journal::CauseKind.Request or found.kind == journal::CauseKind.Schedule {
+            try await applied_by(found, tree, mut chain, reader, alloc)
+        }
+        mut chain.records.push(opened_record(found, alloc))
+        next = match found.kind {
+            journal::CauseKind.Request or journal::CauseKind.System => None
+            else => found.parent
+        }
+    }
+    var block = Block.of(Verdict.Ok, id, verb, operand: subject, alloc)
+    mut chain.records.truncate(CHAIN_LINKS)
+    for record in take chain.records {
+        mut block.records.push(take record)
+    }
+    return block
+} why
+
+/// A `because` record of role `role`.
+fn caused_by(role: Str, alloc: mem::Alloc) -> Record {
+    var record = Record.of("because", alloc)
+    mut record.words(role)
+    return record
+} caused_by
+
+/// The `because` record of the cause `opened` recorded: its role, what opened it, when, for which session and principal, and its id.
+fn opened_record(opened: journal::CauseRecord, alloc: mem::Alloc) -> Record {
+    var record = caused_by(role_of(opened.kind).as_str(), alloc)
+    mut record.text("subject", value: opened.subject.as_str(), alloc)
+    mut record.field("time", value: Dyn[Render].view(opened.time))
+    match opened.session {
+        Some(session) => mut record.field("session", value: Dyn[Render].view(session))
+        None => {
+        }
+    }
+    mut record.field("principal", value: Dyn[Render].view(opened.principal))
+    mut record.field("cause", value: Dyn[Render].view(opened.cause))
+    return record
+} opened_record
+
+/// The role of a link of the chain by what opened its cause.
+fn role_of(kind: journal::CauseKind) -> text::Fixed[16] {
+    return text::Fixed[16].of(match kind {
+        journal::CauseKind.Request => "requested"
+        journal::CauseKind.Schedule => "scheduled"
+        journal::CauseKind.Start => "started"
+        journal::CauseKind.Connection => "connected"
+        journal::CauseKind.System => "booted"
+    })
+} role_of
+
+/// The cause the subject `subject` names or holds, once `chain` tells of the commit or the fault it is.
+fn cause_of(
+    subject: Str,
+    tree: store::service::View,
+    mut chain: Chain,
+    reader: ident::Principal,
+    alloc: mem::Alloc,
+    ) -> Option[ident::Cause] fails task::Cancelled uses wait {
+    match ident::Cause.of_text(subject) {
+        Some(cause) => return Some(cause)
+        None => {
+        }
+    }
+    match ident::Cursor.of_text(subject) {
+        Some(cursor) => {
+            let Some(event) = try await event_at(tree, cursor, alloc) else {
+                return None
+            }
+            return Some(event.cause)
+        }
+        None => {
+        }
+    }
+    match fault_number_of(subject) {
+        Some(seq) => {
+            let Some(fault) = try await fault_at(tree, seq, alloc) else {
+                return None
+            }
+            try await trapped_by(fault, name: subject, tree, mut chain, alloc)
+            return Some(fault.record.cause)
+        }
+        None => {
+        }
+    }
+    let commit = match ident::CommitId.of_text(subject) {
+        Some(named) => named
+        None => match try await latest_commit(tree, subject, alloc) {
+            Some(latest) => latest
+            None => return None
+        }
+    }
+    let Some(meta) = try await commit_meta(tree, commit, alloc) else {
+        return None
+    }
+    var record = caused_by("written", alloc)
+    mut record.field("subject", value: Dyn[Render].view(meta.number))
+    mut record.field("time", value: Dyn[Render].view(meta.time))
+    mut record.field("principal", value: Dyn[Render].view(meta.principal))
+    mut record.field("cause", value: Dyn[Render].view(meta.cause))
+    mut chain.records.push(take record)
+    try await planned_by(meta, tree, mut chain, reader, alloc)
+    return Some(meta.cause)
+} cause_of
+
+/// Has `chain` tell of the plan the commit `meta` is of, unless it does already: the plan with its intent, then each decision allowing it.
+fn planned_by(
+    meta: store::CommitMeta,
+    tree: store::service::View,
+    mut chain: Chain,
+    reader: ident::Principal,
+    alloc: mem::Alloc,
+    ) fails task::Cancelled uses wait {
+    let Some(plan) = meta.plan else {
+        return
+    }
+    if chain.plans.position(fn(each: ident::HashValue) => each == plan).is_some() {
+        return
+    }
+    mut chain.plans.push(plan)
+    var record = caused_by("planned", alloc)
+    mut record.hash("subject", value: plan)
+    mut record.field("principal", value: Dyn[Render].view(meta.principal))
+    match meta.intent {
+        Some(intent) => mut record.envelope("intent", labels: marking(meta.origins, reader, alloc), content: intent.as_str(), alloc)
+        None => {
+        }
+    }
+    mut chain.records.push(take record)
+    for name in try await names_below(tree, path: "/sys/approvals", alloc) {
+        var path = text::String.of("/sys/approvals/", alloc)
+        mut path.append(name.as_str())
+        let Some(approval) = try await Records[policy::Approval].at(tree, path: path.as_str(), alloc) else {
+            continue
+        }
+        if approval.plan != plan {
+            continue
+        }
+        for decision in approval.decisions {
+            if not decision.allow {
+                continue
+            }
+            var approved = caused_by("approved", alloc)
+            mut approved.field("subject", value: Dyn[Render].view(ident::ApprovalId(number: approval.number)))
+            mut approved.field("time", value: Dyn[Render].view(decision.time))
+            mut approved.field("principal", value: Dyn[Render].view(decision.principal))
+            mut chain.records.push(take approved)
+        }
+    }
+} planned_by
+
+/// Has `chain` tell of the plan applied under the cause `opened` recorded, as the commits since then name it.
+fn applied_by(
+    opened: journal::CauseRecord,
+    tree: store::service::View,
+    mut chain: Chain,
+    reader: ident::Principal,
+    alloc: mem::Alloc,
+    ) fails task::Cancelled uses wait {
+    let earliest = try await commit_since(tree, utc_ns: opened.time.utc_ns, alloc)
+    let last = ident::CommitId(number: earliest.saturating_add(CAUSED_COMMITS))
+    let commits = match first attempt await tree.history(ident::Path(text: text::String.of("/", alloc)), before: Some(last), limit: u32.saturate(CAUSED_COMMITS), alloc) {
+        Ok(found) => found
+        Err(store::service::ViewError.Cancelled(cancelled)) => fail cancelled
+        Err(_) => return
+    }
+    for meta in commits {
+        if meta.cause == opened.cause and meta.plan.is_some() {
+            try await planned_by(meta, tree, mut chain, reader, alloc)
+            return
+        }
+    }
+} applied_by
+
+/// The number of the earliest commit made at the UTC time `utc_ns` or later, the next one to come when none was.
+fn commit_since(tree: store::service::View, utc_ns: i64, alloc: mem::Alloc) -> u64 fails task::Cancelled uses wait {
+    let Some(live) = try await Records[store::service::LiveStore].at(tree, path: "/live/store", alloc) else {
+        return 1
+    }
+    var from: u64 = 1
+    var until = live.head.saturating_add(1)
+    while from < until {
+        let middle = from + (until - from) / 2
+        let earlier = match try await commit_meta(tree, commit: ident::CommitId(number: middle), alloc) {
+            Some(meta) => meta.time.utc_ns < utc_ns
+            None => true
+        }
+        if earlier {
+            from = middle + 1
+        } else {
+            until = middle
+        }
+    }
+    return from
+} commit_since
+
+/// The latest commit writing at or below the path `subject`, `None` when `subject` is no path or none did.
+fn latest_commit(tree: store::service::View, subject: Str, alloc: mem::Alloc) -> Option[ident::CommitId] fails task::Cancelled uses wait {
+    let Some(path) = path_of(subject, alloc) else {
+        return None
+    }
+    let latest = match first attempt await tree.history(take path, before: None, limit: 1, alloc) {
+        Ok(found) => found
+        Err(store::service::ViewError.Cancelled(cancelled)) => fail cancelled
+        Err(_) => return None
+    }
+    return match latest.get(0) {
+        Some(meta) => Some(meta.number)
+        None => None
+    }
+} latest_commit
+
+/// The entries of the stream at `path` from the sequence number `from` on, at most `limit`, none when they cannot be read.
+fn entries_from(
+    tree: store::service::View,
+    path: Str,
+    from: u64,
+    limit: u64,
+    alloc: mem::Alloc,
+    ) -> mem::List[store::StreamEntry] fails task::Cancelled uses wait {
+    return match first attempt await tree.read_stream(ident::Path(text: text::String.of(path, alloc)), from, limit: u32.saturate(limit), alloc) {
+        Ok(found) => found.entries
+        Err(store::service::ViewError.Cancelled(cancelled)) => fail cancelled
+        Err(_) => mem::List.empty(alloc)
+    }
+} entries_from
+
+/// The event of `/journal/events` at `cursor`.
+fn event_at(tree: store::service::View, cursor: ident::Cursor, alloc: mem::Alloc) -> Option[journal::Event] fails task::Cancelled uses wait {
+    let read = try await entries_from(tree, path: "/journal/events", from: cursor.seq, limit: 1, alloc)
+    let Some(entry) = read.get(0) else {
+        return None
+    }
+    if entry.seq != cursor.seq {
+        return None
+    }
+    return match attempt mem::wire::Codec[journal::Event].decode(Untrusted.of(entry.value.view()), alloc) {
+        Ok(event) => Some(take event)
+        Err(_) => None
+    }
+} event_at
+
+/// The sequence number of the fault `text` names as `f<n>`.
+fn fault_number_of(text: Str) -> Option[u64] {
+    if not text.starts_with("f") {
+        return None
+    }
+    let Some(rest) = text.slice_bytes(1, end: text.byte_len()) else {
+        return None
+    }
+    return number_of(rest)
+} fault_number_of
+
+/// A fault record of `/journal/faults` and when it was written.
+struct Faulted {
+    record: journal::FaultRecord
+    time: ident::WallTime
+} Faulted
+
+/// The fault of `/journal/faults` of sequence number `seq`.
+fn fault_at(tree: store::service::View, seq: u64, alloc: mem::Alloc) -> Option[Faulted] fails task::Cancelled uses wait {
+    let read = try await entries_from(tree, path: "/journal/faults", from: seq, limit: 1, alloc)
+    let Some(entry) = read.get(0) else {
+        return None
+    }
+    if entry.seq != seq {
+        return None
+    }
+    return match attempt mem::wire::Codec[journal::FaultRecord].decode(Untrusted.of(entry.value.view()), alloc) {
+        Ok(record) => Some(Faulted(record: take record, time: entry.time))
+        Err(_) => None
+    }
+} fault_at
+
+/// Has `chain` tell of the fault `fault` named `name`, and of the instance that sent the message its handler call was handling, when its dead letter names one.
+fn trapped_by(
+    fault: Faulted,
+    name: Str,
+    tree: store::service::View,
+    mut chain: Chain,
+    alloc: mem::Alloc,
+    ) fails task::Cancelled uses wait {
+    var record = caused_by("trapped", alloc)
+    mut record.text("subject", value: name, alloc)
+    mut record.field("time", value: Dyn[Render].view(fault.time))
+    mut record.field("moniker", value: Dyn[Render].view(fault.record.moniker))
+    var letter: Option[os::DeadLetter] = None
+    match fault.record.dead_letter {
+        Some(seq) => {
+            var path = text::String.of("/state/", alloc)
+            mut path.append(fault.record.moniker.text.as_str())
+            mut path.append("/dead/")
+            mut path.write(Dyn[Render].view(seq), budget: 24)
+            letter = try await Records[os::DeadLetter].at(tree, path: path.as_str(), alloc)
+            mut record.field("dead_letter", value: Dyn[Render].view(seq))
+        }
+        None => {
+        }
+    }
+    let Some(handled) = letter else {
+        mut chain.records.push(take record)
+        return
+    }
+    mut record.text("operation", value: handled.operation.as_str(), alloc)
+    mut chain.records.push(take record)
+    let Some(sender) = handled.sender else {
+        return
+    }
+    var sent = caused_by("sent", alloc)
+    mut sent.field("subject", value: Dyn[Render].view(sender))
+    mut sent.field("time", value: Dyn[Render].view(handled.time))
+    mut chain.records.push(take sent)
+} trapped_by
+
+/// What `/journal/traces` keeps now.
+fn Traces.of(tree: store::service::View, alloc: mem::Alloc) -> Traces fails task::Cancelled uses wait {
+    return match first attempt await tree.get(ident::Path(text: text::String.of("/journal/traces", alloc)), at: None, alloc) {
+        Ok(node) => Traces(earliest: node.next.saturating_sub(node.size), next: node.next, held: mem::List.empty(alloc))
+        Err(store::service::ViewError.Cancelled(cancelled)) => fail cancelled
+        Err(_) => Traces(earliest: 0, next: 0, held: mem::List.empty(alloc))
+    }
+} Traces.of
+
+/// Where the record of the cause `cause` is among those held, once read from the stream, which holds the causes nearly in the order they were opened; `None` when the stream does not keep it.
+fn Traces.find(mut self, cause: ident::Cause, tree: store::service::View, alloc: mem::Alloc) -> Option[usize] fails task::Cancelled uses wait {
+    let known = self.held.position(fn(each: journal::CauseRecord) => each.cause == cause)
+    if known.is_some() {
+        return known
+    }
+    var from = self.earliest
+    var until = self.next
+    while until - from > TRACES_READ {
+        let middle = from + (until - from) / 2
+        match first try await cause_from(tree, from: middle, until, alloc) {
+            Some(near) if near.bits <= cause.bits => {
+                from = middle
+            }
+            else => {
+                until = middle
+            }
+        }
+    }
+    let start = from.saturating_sub(TRACES_READ).max(self.earliest)
+    for page in 0..<3u64 {
+        for entry in try await entries_from(tree, path: "/journal/traces", from: start + page * TRACES_READ, limit: TRACES_READ, alloc) {
+            match cause_in(entry, alloc) {
+                Some(record) => mut self.held.push(take record)
+                None => {
+                }
+            }
+        }
+    }
+    return self.held.position(fn(each: journal::CauseRecord) => each.cause == cause)
+} Traces.find
+
+/// The cause of the first record of a cause `/journal/traces` holds from the sequence number `from` on and before `until`.
+fn cause_from(tree: store::service::View, from: u64, until: u64, alloc: mem::Alloc) -> Option[ident::Cause] fails task::Cancelled uses wait {
+    var at = from
+    while at < until {
+        let entries = try await entries_from(tree, path: "/journal/traces", from: at, limit: TRACES_GLANCED, alloc)
+        if entries.len() == 0 {
+            return None
+        }
+        for entry in entries {
+            match cause_in(entry, alloc) {
+                Some(record) => return Some(record.cause)
+                None => {
+                }
+            }
+            at = entry.seq + 1
+        }
+    }
+    return None
+} cause_from
+
+/// The record of a cause `entry` of `/journal/traces` holds, `None` for a span.
+fn cause_in(entry: store::StreamEntry, alloc: mem::Alloc) -> Option[journal::CauseRecord] {
+    return match attempt mem::wire::Codec[journal::TraceRecord].decode(Untrusted.of(entry.value.view()), alloc) {
+        Ok(journal::TraceRecord.Cause(record)) => Some(take record)
+        else => None
+    }
+} cause_in
+
+test a_link_tells_what_opened_its_cause for opened_record {
+    let alloc = testing::world().alloc
+    let request = journal::CauseRecord(cause: ident::Cause.of(boot: 3, number: 9), kind: journal::CauseKind.Request, parent: None, session: Some(ident::SessionId(boot: 3, number: 2)), principal: ident::Principal(text: text::Fixed[64].of("human.ann")), subject: text::String.of("7", alloc), time: ident::WallTime(utc_ns: 0, uncertainty_ns: 0))
+    let record = opened_record(request, alloc)
+    expect record.header.as_str() == " requested, subject: \"7\", time: 1970-01-01T00:00:00.000Z~0ms, session: s3.2, principal: human.ann, cause: c3.9"
+} a_link_tells_what_opened_its_cause

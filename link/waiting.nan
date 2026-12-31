@@ -1,0 +1,807 @@
+//! Waiting plans: a plan that awaits an approval or its time is kept in the store, so that it goes on after a restart of the link, and ends when a commit changes what its preview read, when its records go, when it is cancelled, when it comes past its grace, or when its principal holds nothing any more; and what a restart leaves of the plans it interrupted.
+
+/// The dir of the plans that wait, a record per plan by its short hash.
+const PLANS_STATE: Str = "/state/link/plans"
+
+/// A branch whose changes the link is told of while plans of it wait, and the subscriptions telling it, none until the store gave them.
+pub closed struct Overseen derives Encode {
+    pub branch: text::String
+    pub subscriptions: mem::List[u64]
+} Overseen
+
+/// What a restart of the link left of its plans: the events of those it interrupted, and those that go on waiting.
+pub closed struct Recovered derives Encode {
+    pub events: mem::List[PlanEvent]
+    /// The plans `/live/plans` showed that the link no longer keeps.
+    pub gone: mem::List[ident::HashValue]
+    pub waiting: mem::List[KeptPlan]
+} Recovered
+
+/// Whether the plan awaits its approval or its time.
+fn KeptPlan.waits(self) -> bool = self.state == PlanState.AwaitingApproval or self.state == PlanState.Scheduled
+
+/// Has the plan kept at `plan_at`, which starts to wait, kept in the store by a keyed task, unless it writes a secret record, which then waits for the time of a scheduled one, and has it looked at when its approval, its records or what it read change.
+fn Linker.wait(mut self, plan_at: usize, mut env: Env, mut cx: sys::Cx[LinkSession]) {
+    let alloc = env.alloc
+    let number = self.plans[plan_at].number
+    let due = match self.plans[plan_at].state == PlanState.Scheduled {
+        true => self.plans[plan_at].timed
+        false => None
+    }
+    var writes = mem::List[store::Write].empty(alloc)
+    if not self.plans[plan_at].writes_secret() {
+        var bytes = mem::Bytes.empty(alloc)
+        mem::wire::Codec[KeptPlan].encode(self.plans[plan_at], out: mut bytes)
+        mut writes.push(store::Write.Put(path: waiting_path(self.plans[plan_at].hash, alloc), value: store::Value.Record(type: store::TypeRef.of("link::KeptPlan", schema: mem::wire::Codec[KeptPlan].schema_hash(), alloc), bytes: take bytes, secret: false)))
+    }
+    let tree = env.tree
+    let clocks = Clocks(clock: env.clock, wall: env.wall)
+    mut cx.spawn(key: APPLYING_PLAN + number, run: fn[take writes](out: sys::Outbox[LinkSession]) fails task::Cancelled uses wait limits stack 32_768 {
+        if writes.len() > 0 {
+            discard try await commit_writes(None, take writes, view: tree, alloc)
+        }
+        let Some(at) = due else {
+            return
+        }
+        try await clocks.reach(at)
+        discard attempt await out.plan_due(number)
+    })
+    mut self.oversee(plan_at, mut env, mut cx)
+    mut self.read_approvals(mut env, mut cx)
+} Linker.wait
+
+/// Applies the plan numbered `number`, whose time came, under a cause of its own that its `apply`'s caused, or ends it when its time passed more than `PlanConfig.grace_s` before.
+fn Linker.plan_due(mut self, take number: u64, mut env: Env, mut cx: sys::Cx[LinkSession]) {
+    let Some(plan_at) = self.plans.position(fn(each: KeptPlan) => each.number == number and each.state == PlanState.Scheduled) else {
+        return
+    }
+    let now = env.wall.now(env.clock)
+    let at = self.plans[plan_at].timed.value_or(now)
+    let late_ns = now.utc_ns.saturating_sub(i64.saturate(now.uncertainty_ns)).saturating_sub(at.utc_ns)
+    if late_ns > i64.widen(self.config.plans.grace_s) * 1_000_000_000 {
+        mut self.end_waiting(plan_at, state: PlanState.Expired, code: "plan.late", lapsed: false, cancelling: None, mut env, mut cx)
+        return
+    }
+    let principal = ident::Principal(text: self.plans[plan_at].plan.principal.text)
+    let apply_work = os::Header.own(self.plans[plan_at].cause)
+    let cause = env.causes.open_under(apply_work, principal).value_or(apply_work.cause)
+    let subject = text::String.of(self.plans[plan_at].hash.short_form().as_str(), alloc: env.alloc)
+    let opened = journal::CauseRecord(cause: os::Header.own(cause).named_cause(), kind: journal::CauseKind.Schedule, parent: Some(apply_work.named_cause()), session: None, principal: take principal, subject: take subject, time: now)
+    self.plans[plan_at].cause = cause
+    self.plans[plan_at].due = true
+    mut self.start_applying(plan_at, opened: Some(take opened), mut env, mut cx)
+} Linker.plan_due
+
+/// Ends the plan at `plan_at`, which waits, in `state` with `code`, its approval then withdrawn, or lapsed when `lapsed`, and its records deleted, which answers the `cancel` numbered `cancelling`; an `apply` waiting for it gets its final block.
+fn Linker.end_waiting(
+    mut self,
+    plan_at: usize,
+    state: PlanState,
+    code: Str,
+    lapsed: bool,
+    cancelling: Option[u64],
+    mut env: Env,
+    mut cx: sys::Cx[LinkSession],
+    ) {
+    self.plans[plan_at].state = state
+    self.plans[plan_at].code = Some(text::String.of(code, alloc: env.alloc))
+    self.plans[plan_at].ended_ns = Some(now_ns(env.clock))
+    self.plans[plan_at].until = None
+    self.plans[plan_at].crossing = None
+    mut self.leave_account(plan_at, mut env, mut cx)
+    mut self.announce(plan_at, mut env, mut cx)
+    mut self.delete_records(plan_at, lapsed, cancelling, mut env, mut cx)
+    mut self.oversee_waiting(mut env, mut cx)
+    mut self.answer_applying(plan_at, mut env, mut cx)
+} Linker.end_waiting
+
+/// Gives the request waiting for the end of the plan at `plan_at`, which ended, its final block.
+fn Linker.answer_applying(mut self, plan_at: usize, mut env: Env, mut cx: sys::Cx[LinkSession]) {
+    let Some(number) = self.plans[plan_at].applying else {
+        return
+    }
+    self.plans[plan_at].applying = None
+    let Some(at) = self.running.position(fn(each: Running) => each.number == number) else {
+        return
+    }
+    let block = self.final_block(plan_at, at, alloc: env.alloc)
+    if self.plans[plan_at].plan.effects.changes_authority() and self.plans[plan_at].commits.len() > 0 {
+        mut self.respond_regranted(at, take block, mut env, mut cx)
+    } else {
+        mut self.respond(at, take block, mut env, mut cx)
+    }
+} Linker.answer_applying
+
+/// Has a keyed task withdraw the approval of the plan at `plan_at`, which ended, lapsed when `lapsed`, delete the records telling that it waited and the one the link kept of it, and answer the `cancel` numbered `cancelling`.
+fn Linker.delete_records(
+    mut self,
+    plan_at: usize,
+    lapsed: bool,
+    cancelling: Option[u64],
+    mut env: Env,
+    mut cx: sys::Cx[LinkSession],
+    ) {
+    let alloc = env.alloc
+    mut self.plans[plan_at].records.truncate(0)
+    let held = self.plans[plan_at]
+    let number = held.number
+    let hash = held.hash
+    let approval = held.approval
+    let session = held.session
+    let principal = ident::Principal(text: held.plan.principal.text)
+    let origins = labels_of(held.plan.effects.taint, alloc)
+    let branch = text::String.of(held.plan.effects.branch.as_str(), alloc)
+    let reply = match cancelling {
+        Some(asking) => match self.running.position(fn(each: Running) => each.number == asking) {
+            Some(at) => Some(self.running[at].block(Verdict.Ok, alloc))
+            None => None
+        }
+        None => None
+    }
+    let tree = env.tree
+    let oversight = env.oversight
+    mut cx.spawn(key: APPLYING_PLAN + number, run: fn[take principal, take origins, take branch, take reply](out: sys::Outbox[LinkSession]) fails task::Cancelled uses wait limits stack 32_768 {
+        match approval {
+            Some(asked) => try await withdrawn(asked, lapsed, oversight, alloc)
+            None => {
+            }
+        }
+        let failed = try await records_deleted(hash, branch: branch.as_str(), take principal, session, take origins, tree, alloc)
+        let Some(block) = reply else {
+            return
+        }
+        var answered = block
+        match failed {
+            Some(code) => {
+                answered.verdict = Verdict.Failed
+                mut answered.records.push(Failure.of(code.as_str(), subject: "cancel", alloc).record(alloc))
+            }
+            None => {
+                var record = Record.of("cancelled", alloc)
+                mut record.words(answered.operand.as_str())
+                mut answered.records.push(take record)
+            }
+        }
+        discard attempt await out.responded(number: cancelling.value_or(0), block: take answered)
+    })
+} Linker.delete_records
+
+/// Deletes the records of the plan `hash` at `/sys/schedule` and `/sys/plans` of its branch `branch` through a View acting for `principal` in `session` with the origin labels `origins`, then the one the link kept through `tree`; the store's code when that fails.
+fn records_deleted(
+    hash: ident::HashValue,
+    branch: Str,
+    take principal: ident::Principal,
+    session: ident::SessionId,
+    take origins: mem::List[ident::OriginLabel],
+    tree: store::service::View,
+    alloc: mem::Alloc,
+    ) -> Option[text::String] fails task::Cancelled uses wait {
+    let acting = match first attempt await acting_on(tree, branch, take principal, session, take origins, alloc) {
+        Ok(view) => view
+        Err(store::service::ViewError.Cancelled(cancelled)) => fail cancelled
+        Err(failed) => return Some(text::String.of(failed.code().as_str(), alloc))
+    }
+    let failed = try await nodes_deleted(scheduling_paths(hash, alloc), plan: Some(hash), view: acting, alloc)
+    try await unkeep(hash, tree, alloc)
+    return failed
+} records_deleted
+
+/// Deletes through `tree` what the link kept of the plan `hash` while it waited.
+fn unkeep(hash: ident::HashValue, tree: store::service::View, alloc: mem::Alloc) fails task::Cancelled uses wait {
+    var paths = mem::List[ident::Path].empty(alloc)
+    mut paths.push(waiting_path(hash, alloc))
+    discard try await nodes_deleted(take paths, plan: None, view: tree, alloc)
+} unkeep
+
+/// Commits through `view` the deletion of the nodes there are at `paths`, for the plan `plan`; the store's code when that fails.
+fn nodes_deleted(take paths: mem::List[ident::Path], plan: Option[ident::HashValue], view: store::service::View, alloc: mem::Alloc) -> Option[text::String] fails task::Cancelled uses wait {
+    var writes = mem::List[store::Write].empty(alloc)
+    for path in take paths {
+        match try await node_at(view, path: path.text.as_str(), alloc) {
+            Ok(Some(_)) => mut writes.push(store::Write.Delete(path: take path))
+            else => {
+            }
+        }
+    }
+    if writes.len() == 0 {
+        return None
+    }
+    return try await commit_writes(plan, take writes, view, alloc)
+} nodes_deleted
+
+/// Answers the `cancel` running at `at` when `named` names a plan the link keeps: a plan of the session's principal that waits ends `failed` with `plan.cancelled`; `false` when it names none.
+fn Linker.cancel_plan(
+    mut self,
+    named: Str,
+    at: usize,
+    mut env: Env,
+    mut cx: sys::Cx[LinkSession],
+    ) -> bool {
+    let alloc = env.alloc
+    let Ok(plan_at) = self.plan_named(named, alloc) else {
+        return false
+    }
+    mut self.cancel_waiting(plan_at, number: self.running[at].number, mut env, mut cx)
+    return true
+} Linker.cancel_plan
+
+/// Answers the `cancel` numbered `number`, which names the plan kept at `plan_at`: a plan of the session's principal that waits ends `failed` with `plan.cancelled`; no other plan is cancelled.
+fn Linker.cancel_waiting(
+    mut self,
+    plan_at: usize,
+    number: u64,
+    mut env: Env,
+    mut cx: sys::Cx[LinkSession],
+    ) {
+    let alloc = env.alloc
+    let Some(at) = self.running.position(fn(each: Running) => each.number == number) else {
+        return
+    }
+    let owned = self.principal_of_session(self.running[at].session) == self.plans[plan_at].plan.principal
+    if owned and self.plans[plan_at].waits() {
+        mut self.end_waiting(plan_at, state: PlanState.Failed, code: "plan.cancelled", lapsed: false, cancelling: Some(number), mut env, mut cx)
+        return
+    }
+    let named = text::String.of(self.running[at].operand.as_str(), alloc)
+    let block = self.running[at].failed(Failure.of("request.not-cancellable", subject: named.as_str(), alloc).expecting("a plan of the session's principal awaiting approval or scheduled", found: named.as_str(), alloc), alloc)
+    mut self.respond(at, take block, mut env, mut cx)
+} Linker.cancel_waiting
+
+/// Cancels each plan that waits whose principal holds no grant any more.
+fn Linker.end_ungranted(mut self, mut env: Env, mut cx: sys::Cx[LinkSession]) {
+    loop {
+        let Some(plan_at) = self.plans.position(fn(each: KeptPlan) => each.waits() and self.holds_nothing(each.plan.principal)) else {
+            return
+        }
+        mut self.end_waiting(plan_at, state: PlanState.Failed, code: "plan.cancelled", lapsed: false, cancelling: None, mut env, mut cx)
+    }
+} Linker.end_ungranted
+
+/// Whether what `principal` holds was read and is no grant.
+fn Linker.holds_nothing(self, principal: ident::Principal) -> bool {
+    return self.holdings.position(fn(each: Holding) => each.principal == principal and each.grants.len() == 0).is_some()
+} Linker.holds_nothing
+
+/// Has the store tell the link of the changes below `/sys` and `/data` of the branch of the plan at `plan_at`, which waits, and has the plan looked at.
+fn Linker.oversee(mut self, plan_at: usize, mut env: Env, mut cx: sys::Cx[LinkSession]) {
+    let alloc = env.alloc
+    let branch = text::String.of(self.plans[plan_at].plan.effects.branch.as_str(), alloc)
+    if self.overseen.position(fn(each: Overseen) => each.branch.as_str() == branch.as_str()).is_some() {
+        mut self.look_again(plan_at, mut env, mut cx)
+        return
+    }
+    mut self.overseen.push(Overseen(branch: text::String.of(branch.as_str(), alloc), subscriptions: mem::List.empty(alloc)))
+    let tree = env.tree
+    let own = env.own
+    mut cx.spawn(key: OVERSEEING + self.plans[plan_at].number, run: fn[take branch](out: sys::Outbox[LinkSession]) fails task::Cancelled uses wait limits stack 32_768 {
+        var subscriptions = mem::List[u64].empty(alloc)
+        match first attempt await reached_branch(tree, branch: branch.as_str(), alloc) {
+            Ok(view) => {
+                for at in 0..<2u32 {
+                    let subtree = match at {
+                        0 => "/sys"
+                        else => "/data"
+                    }
+                    match try await subscribed(view, own, path: subtree, alloc) {
+                        Some(subscription) => mut subscriptions.push(subscription)
+                        None => {
+                        }
+                    }
+                }
+            }
+            Err(store::service::ViewError.Cancelled(cancelled)) => fail cancelled
+            Err(_) => {
+            }
+        }
+        discard attempt await out.overseeing(take branch, take subscriptions)
+    })
+} Linker.oversee
+
+/// The View of the branch `branch` with the subtree and rights of `tree`.
+fn reached_branch(tree: store::service::View, branch: Str, alloc: mem::Alloc) -> store::service::View fails store::service::ViewError uses wait {
+    if branch == RUNNING_BRANCH {
+        return tree
+    }
+    return (try await tree.on_branch(text::String.of(branch, alloc), alloc)).view
+} reached_branch
+
+/// Notes the subscriptions `subscriptions` telling of the changes of `branch`, none when the store refused them, and has each plan of it that waits looked at, or ends them when none does any more.
+fn Linker.overseeing(
+    mut self,
+    take branch: text::String,
+    take subscriptions: mem::List[u64],
+    mut env: Env,
+    mut cx: sys::Cx[LinkSession],
+    ) {
+    mut self.overseen.retain(fn(each: Overseen) => each.branch.as_str() != branch.as_str())
+    if subscriptions.len() > 0 {
+        mut self.overseen.push(Overseen(branch: text::String.of(branch.as_str(), alloc: env.alloc), subscriptions: take subscriptions))
+    }
+    mut self.look_at_waiting(branch.as_str(), paths: None, mut env, mut cx)
+    mut self.oversee_waiting(mut env, mut cx)
+} Linker.overseeing
+
+/// Ends the subscriptions telling of each branch no plan of which waits any more.
+fn Linker.oversee_waiting(mut self, mut env: Env, mut cx: sys::Cx[LinkSession]) {
+    let alloc = env.alloc
+    let tree = env.tree
+    loop {
+        let Some(at) = self.overseen.position(fn(each: Overseen) => each.subscriptions.len() > 0 and self.plans.position(fn(held: KeptPlan) => held.waits() and held.plan.effects.branch.as_str() == each.branch.as_str()).is_none()) else {
+            return
+        }
+        let Overseen(branch: _, subscriptions: subscriptions) = mut self.overseen.remove(at)
+        mut cx.spawn(key: ENDING_OVERSIGHT + subscriptions[0], run: fn[take subscriptions](out: sys::Outbox[LinkSession]) fails task::Cancelled uses wait limits stack 16_384 {
+            for subscription in subscriptions {
+                match attempt await tree.unsubscribe(subscription, alloc) {
+                    Err(store::service::ViewError.Cancelled(cancelled)) => fail cancelled
+                    else => {
+                    }
+                }
+            }
+        })
+    }
+} Linker.oversee_waiting
+
+/// Whether the subscription `subscription` tells of a branch of plans that wait, those of it that a change of `paths` may touch, all of them for `None`, then being looked at.
+fn Linker.overseen_changed(
+    mut self,
+    subscription: u64,
+    paths: Option[mem::List[ident::Path]],
+    mut env: Env,
+    mut cx: sys::Cx[LinkSession],
+    ) -> bool {
+    let Some(at) = self.overseen.position(fn(each: Overseen) => each.subscriptions.position(fn(number: u64) => number == subscription).is_some()) else {
+        return false
+    }
+    let branch = text::String.of(self.overseen[at].branch.as_str(), alloc: env.alloc)
+    mut self.look_at_waiting(branch.as_str(), paths, mut env, mut cx)
+    return true
+} Linker.overseen_changed
+
+/// Has each plan of `branch` that waits and that a change of `paths` may touch, all of them for `None`, looked at.
+fn Linker.look_at_waiting(
+    mut self,
+    branch: Str,
+    paths: Option[mem::List[ident::Path]],
+    mut env: Env,
+    mut cx: sys::Cx[LinkSession],
+    ) {
+    for plan_at in 0..<self.plans.len() {
+        let held = self.plans[plan_at]
+        if not held.waits() or held.plan.effects.branch.as_str() != branch {
+            continue
+        }
+        let touched = match paths {
+            Some(changed) => held.touched_by(changed)
+            None => true
+        }
+        if touched {
+            mut self.look_again(plan_at, mut env, mut cx)
+        }
+    }
+} Linker.look_at_waiting
+
+/// Whether one of `paths` is a node the plan read or the record of its wait, or a dir above one.
+fn KeptPlan.touched_by(self, paths: mem::List[ident::Path]) -> bool {
+    for path in paths {
+        let changed = path.text.as_str()
+        if self.records.position(fn(each: ident::Path) => path_below(each.text.as_str(), prefix: changed)).is_some() {
+            return true
+        }
+        if self.plan.inputs.reads.position(fn(read: NodeRead) => path_below(read.path.text.as_str(), prefix: changed)).is_some() {
+            return true
+        }
+    }
+    return false
+} KeptPlan.touched_by
+
+/// Has a keyed task tell whether the plan at `plan_at`, which waits, can go on: its records are there and what its preview read stands.
+fn Linker.look_again(mut self, plan_at: usize, mut env: Env, mut cx: sys::Cx[LinkSession]) {
+    let alloc = env.alloc
+    let held = self.plans[plan_at]
+    let number = held.number
+    let reads = held.awaited_reads(alloc)
+    var records = mem::List[ident::Path].empty(alloc)
+    for path in held.records {
+        mut records.push(ident::Path(text: text::String.of(path.text.as_str(), alloc)))
+    }
+    let branch = text::String.of(held.plan.effects.branch.as_str(), alloc)
+    let tree = env.tree
+    mut cx.spawn(key: LOOKING_AGAIN + number, run: fn[take reads, take records, take branch](out: sys::Outbox[LinkSession]) fails task::Cancelled uses wait limits stack 32_768 {
+        let view = match first attempt await reached_branch(tree, branch: branch.as_str(), alloc) {
+            Ok(found) => found
+            Err(store::service::ViewError.Cancelled(cancelled)) => fail cancelled
+            Err(_) => return
+        }
+        for path in records {
+            match try await node_at(view, path: path.text.as_str(), alloc) {
+                Ok(None) => {
+                    discard attempt await out.plan_spoilt(number, code: text::String.of("plan.cancelled", alloc))
+                    return
+                }
+                else => {
+                }
+            }
+        }
+        match first try await stale_read(reads, view, alloc) {
+            Some(code) if code.as_str() == "plan.stale" => {
+                discard attempt await out.plan_spoilt(number, take code)
+            }
+            else => {
+            }
+        }
+    })
+} Linker.look_again
+
+/// Ends the plan numbered `number` with `code` when it still waits: a commit changed what its preview read, or its records went.
+fn Linker.plan_spoilt(
+    mut self,
+    take number: u64,
+    take code: text::String,
+    mut env: Env,
+    mut cx: sys::Cx[LinkSession],
+    ) {
+    let Some(plan_at) = self.plans.position(fn(each: KeptPlan) => each.number == number and each.waits()) else {
+        return
+    }
+    mut self.end_waiting(plan_at, state: PlanState.Failed, code: code.as_str(), lapsed: code.as_str() == "plan.stale", cancelling: None, mut env, mut cx)
+} Linker.plan_spoilt
+
+/// Takes back what a restart left of the plans, as `recovered` tells: emits the events of those it interrupted, and has those that wait go on.
+fn Linker.recovered(mut self, take recovered: Recovered, mut env: Env, mut cx: sys::Cx[LinkSession]) {
+    let Recovered(events: events, gone: gone, waiting: waiting) = recovered
+    for hash in gone {
+        mut self.notify(Notice.PlanWithdrawn(plan: hash), mut env, mut cx)
+    }
+    for event in take events {
+        let kind = match event.entry.is_some() {
+            true => text::Fixed[32].of("plan.delivered")
+            false => PlanState.Failed.event_kind()
+        }
+        mut self.notify(Notice.Plan(kind: kind, event: take event), mut env, mut cx)
+    }
+    for held in take waiting {
+        mut self.plans.retain(fn(each: KeptPlan) => each.hash != held.hash)
+        mut self.plans.push(take held)
+        let plan_at = self.plans.len() - 1
+        self.plans[plan_at].number = mut self.numbered_plan()
+        self.plans[plan_at].previewed_ns = now_ns(env.clock)
+        self.plans[plan_at].applying = None
+        self.plans[plan_at].account = None
+        mut self.show_plan(plan_at, mut env, mut cx)
+        mut self.wait(plan_at, mut env, mut cx)
+    }
+    mut self.regrant(mut env, mut cx)
+} Linker.recovered
+
+/// Takes the number of the next plan kept.
+fn Linker.numbered_plan(mut self) -> u64 {
+    let number = self.next_plan
+    self.next_plan += 1
+    return number
+} Linker.numbered_plan
+
+/// What a restart left of the plans on the running branch through `tree` and on each other branch but preview and job branches: a plan of a record at `/sys/plans` that the link kept goes on waiting; the commit that wrote any other, a span commit awaiting its confirmation or the wait of a plan the link did not keep, is reverted as revert by blame does, the plan failed with `plan.interrupted`.
+pub fn recover_plans(tree: store::service::View, alloc: mem::Alloc) -> Recovered fails task::Cancelled uses wait {
+    var recovered = Recovered(events: mem::List.empty(alloc), gone: mem::List.empty(alloc), waiting: mem::List.empty(alloc))
+    var unclaimed = try await kept_plans(tree, alloc)
+    var branches = try await other_branches(tree, alloc)
+    mut branches.push(text::String.of(RUNNING_BRANCH, alloc))
+    for name in take branches {
+        match first attempt await reached_branch(tree, branch: name.as_str(), alloc) {
+            Ok(view) => try await recovered_on(view, branch: name.as_str(), mut unclaimed, mut recovered, alloc)
+            Err(store::service::ViewError.Cancelled(cancelled)) => fail cancelled
+            Err(_) => {
+            }
+        }
+    }
+    var unrecorded = mem::List[ident::Path].empty(alloc)
+    for held in unclaimed {
+        mut unrecorded.push(waiting_path(held.hash, alloc))
+    }
+    discard try await nodes_deleted(take unrecorded, plan: None, view: tree, alloc)
+    for shown in try await shown_plans(tree, alloc) {
+        mut recovered.lose(shown, alloc)
+    }
+    return recovered
+} recover_plans
+
+/// The records `/live/plans` holds, those of the link before its restart.
+fn shown_plans(tree: store::service::View, alloc: mem::Alloc) -> mem::List[LivePlan] fails task::Cancelled uses wait {
+    var shown = mem::List[LivePlan].empty(alloc)
+    for name in try await names_below(tree, path: "/live/plans", alloc) {
+        var path = text::String.of("/live/plans/", alloc)
+        mut path.append(name.as_str())
+        match try await Records[LivePlan].at(tree, path: path.as_str(), alloc) {
+            Some(record) => mut shown.push(take record)
+            None => {
+            }
+        }
+    }
+    return shown
+} shown_plans
+
+/// Notes that the plan `shown` tells of is gone, unless it waits, and that the restart interrupted it when it was being applied.
+fn Recovered.lose(mut self, shown: LivePlan, alloc: mem::Alloc) {
+    if self.waiting.position(fn(each: KeptPlan) => each.hash == shown.plan).is_some() {
+        return
+    }
+    mut self.gone.push(shown.plan)
+    let applying = shown.state == PlanState.Applying or shown.state == PlanState.HealthWindow
+    if not applying or self.events.position(fn(event: PlanEvent) => event.plan == shown.plan).is_some() {
+        return
+    }
+    var commit: Option[ident::CommitId] = None
+    for each in shown.commits {
+        commit = Some(each)
+    }
+    mut self.events.push(PlanEvent(plan: shown.plan, state: PlanState.Failed, span: shown.span, commit: commit, entry: None, code: Some(text::String.of("plan.interrupted", alloc))))
+} Recovered.lose
+
+/// The plans the link kept below `/state/link/plans`.
+fn kept_plans(tree: store::service::View, alloc: mem::Alloc) -> mem::List[KeptPlan] fails task::Cancelled uses wait {
+    var unclaimed = mem::List[KeptPlan].empty(alloc)
+    for name in try await names_below(tree, path: PLANS_STATE, alloc) {
+        var path = text::String.of(PLANS_STATE, alloc)
+        mut path.push('/')
+        mut path.append(name.as_str())
+        match try await Records[KeptPlan].at(tree, path: path.as_str(), alloc) {
+            Some(held) => mut unclaimed.push(take held)
+            None => {
+            }
+        }
+    }
+    return unclaimed
+} kept_plans
+
+/// The names of the branches `/history/branches` lists through `tree`, but the running branch and preview and job branches.
+fn other_branches(tree: store::service::View, alloc: mem::Alloc) -> mem::List[text::String] fails task::Cancelled uses wait {
+    var names = mem::List[text::String].empty(alloc)
+    var prefixes = mem::List[text::String].empty(alloc)
+    mut prefixes.push(text::String.empty(alloc))
+    while prefixes.len() > 0 {
+        let prefix = mut prefixes.remove(0)
+        var path = text::String.of("/history/branches", alloc)
+        if prefix.byte_len() > 0 {
+            mut path.push('/')
+            mut path.append(prefix.as_str())
+        }
+        let listing = match first attempt await tree.list(ident::Path(text: take path), after: None, limit: 256, alloc) {
+            Ok(found) => found
+            Err(store::service::ViewError.Cancelled(cancelled)) => fail cancelled
+            Err(_) => continue
+        }
+        for entry in listing.entries {
+            var name = text::String.of(prefix.as_str(), alloc)
+            if name.byte_len() > 0 {
+                mut name.push('/')
+            }
+            mut name.append(entry.name.as_str())
+            match entry.kind {
+                store::NodeKind.Dir => {
+                    if name.as_str() != "preview" and name.as_str() != "job" {
+                        mut prefixes.push(take name)
+                    }
+                }
+                else => {
+                    if name.as_str() != RUNNING_BRANCH {
+                        mut names.push(take name)
+                    }
+                }
+            }
+        }
+    }
+    return names
+} other_branches
+
+/// Moves to `recovered` each plan of `unclaimed` with a record at `/sys/plans` of its branch `branch`, which `view` reaches, and reverts the commit that last wrote each other record there, adding the event of that plan's failure.
+fn recovered_on(
+    view: store::service::View,
+    branch: Str,
+    mut unclaimed: mem::List[KeptPlan],
+    mut recovered: Recovered,
+    alloc: mem::Alloc,
+    ) fails task::Cancelled uses wait {
+    for name in try await names_below(view, path: "/sys/plans", alloc) {
+        match unclaimed.position(fn(each: KeptPlan) => each.hash.short_form().as_str() == name.as_str() and each.plan.effects.branch.as_str() == branch) {
+            Some(at) => {
+                mut recovered.waiting.push(mut unclaimed.remove(at))
+                continue
+            }
+            None => {
+            }
+        }
+        var path = text::String.of("/sys/plans/", alloc)
+        mut path.append(name.as_str())
+        let writers = match first attempt await view.history(ident::Path(text: take path), before: None, limit: 1, alloc) {
+            Ok(found) => found
+            Err(store::service::ViewError.Cancelled(cancelled)) => fail cancelled
+            Err(_) => continue
+        }
+        let Some(written) = writers.get(0) else {
+            continue
+        }
+        let Some(plan) = written.plan else {
+            continue
+        }
+        match attempt await view.revert(written.number, dry_run: false, alloc) {
+            Err(store::service::ViewError.Cancelled(cancelled)) => fail cancelled
+            else => {
+            }
+        }
+        mut recovered.events.push(PlanEvent(plan: plan, state: PlanState.Failed, span: span_of_key(written.key), commit: Some(written.number), entry: None, code: Some(text::String.of("plan.interrupted", alloc))))
+    }
+} recovered_on
+
+/// The span a commit of a plan's apply commits under the request key `<key>.<span>`, 0 for none.
+fn span_of_key(key: Option[text::String]) -> u32 {
+    let Some(written) = key else {
+        return 0
+    }
+    let text = written.as_str()
+    var cut: usize = 0
+    for at in 0..<text.byte_len() {
+        if text.as_bytes()[at] == b'.' {
+            cut = at + 1
+        }
+    }
+    let Some(last) = text.slice_bytes(cut, end: text.byte_len()) else {
+        return 0
+    }
+    return u32.saturate(number_of(last).value_or(0))
+} span_of_key
+
+/// Where the link keeps the plan `hash` while it waits.
+fn waiting_path(hash: ident::HashValue, alloc: mem::Alloc) -> ident::Path {
+    var path = text::String.of(PLANS_STATE, alloc)
+    mut path.push('/')
+    mut path.append(hash.short_form().as_str())
+    return ident::Path(text: take path)
+} waiting_path
+
+/// `/sys/plans/<short hash>`, where a plan that waits, or whose span commit awaits its confirmation, keeps its record.
+pub fn plan_path(hash: ident::HashValue, alloc: mem::Alloc) -> ident::Path {
+    var path = text::String.of("/sys/plans/", alloc)
+    mut path.append(hash.short_form().as_str())
+    return ident::Path(text: take path)
+} plan_path
+
+/// `/sys/schedule/<short hash>` and `/sys/plans/<short hash>`, where a timed plan keeps its schedule and its record until it applies.
+pub fn scheduling_paths(hash: ident::HashValue, alloc: mem::Alloc) -> mem::List[ident::Path] {
+    var paths = mem::List[ident::Path].empty(alloc)
+    var scheduled = text::String.of("/sys/schedule/", alloc)
+    mut scheduled.append(hash.short_form().as_str())
+    mut paths.push(ident::Path(text: take scheduled))
+    mut paths.push(plan_path(hash, alloc))
+    return paths
+} scheduling_paths
+
+/// Commits, under its request key, the schedule of the plan `applying` and its record through `acting`, giving the store's code when that fails.
+fn schedule(applying: Applying, acting: store::service::View, alloc: mem::Alloc) -> Option[text::String] fails task::Cancelled uses wait {
+    let at = applying.kept.timed.value_or(ident::WallTime(utc_ns: 0, uncertainty_ns: 0))
+    var timed = mem::Bytes.empty(alloc)
+    mem::wire::Codec[TimedPlan].encode(TimedPlan(plan: applying.kept.hash, principal: ident::Principal(text: applying.kept.plan.principal.text), at: at, key: applying.kept.request_key(alloc)), out: mut timed)
+    var paths = scheduling_paths(applying.kept.hash, alloc)
+    var writes = mem::List[store::Write].empty(alloc)
+    mut writes.push(store::Write.Put(path: mut paths.remove(0), value: store::Value.Record(type: store::TypeRef.of("link::TimedPlan", schema: mem::wire::Codec[TimedPlan].schema_hash(), alloc), bytes: take timed, secret: false)))
+    mut writes.push(applying.kept.record_write(alloc))
+    var key = applying.kept.request_key(alloc)
+    mut key.append(".0")
+    let transaction = store::Transaction(base: None, reads: mem::List.empty(alloc), expects: mem::List.empty(alloc), writes: take writes, key: Some(take key), plan: Some(applying.kept.hash), intent: None)
+    return match first attempt await acting.commit(take transaction, typed: true, alloc) {
+        Ok(_) => None
+        Err(store::service::ViewError.Cancelled(cancelled)) => fail cancelled
+        Err(failed) => Some(text::String.of(failed.code().as_str(), alloc))
+    }
+} schedule
+
+/// The wall time `--when` writes: RFC 3339 UTC, or `+<n>s` from `now`.
+fn scheduled_time(written: Str, now: ident::WallTime) -> Option[ident::WallTime] {
+    if written.starts_with("+") and written.ends_with("s") and written.byte_len() > 2 {
+        let Some(amount) = written.slice_bytes(1, end: written.byte_len() - 1) else {
+            return None
+        }
+        let Some(seconds) = number_of(amount) else {
+            return None
+        }
+        let Some(delay) = i64.checked_fit(seconds) else {
+            return None
+        }
+        return Some(ident::WallTime(utc_ns: now.utc_ns.saturating_add(delay.saturating_mul(1_000_000_000)), uncertainty_ns: now.uncertainty_ns))
+    }
+    return ident::WallTime.of_text(written)
+} scheduled_time
+
+test timed_plans_take_utc_times_or_seconds_from_now for scheduled_time {
+    let now = ident::WallTime(utc_ns: 1_000_000_000_000, uncertainty_ns: 5)
+    let later = scheduled_time("+30s", now)
+    let utc = scheduled_time("2026-10-29T12:00:00Z", now)
+    let wrong = scheduled_time("+30m", now)
+    expect later == Some(ident::WallTime(utc_ns: 1_030_000_000_000, uncertainty_ns: 5))
+    expect utc.is_some() and wrong.is_none()
+} timed_plans_take_utc_times_or_seconds_from_now
+
+/// The path `text`.
+fn path_named(text: Str, alloc: mem::Alloc) -> ident::Path {
+    return ident::Path(text: text::String.of(text, alloc))
+} path_named
+
+/// The plan numbered `number` of the owner on `main`, whose preview read `/data/read` at `#4`, and `/data/written`, which its first span writes, a secret when `secret`, at `#5`, and found no `/data/none`.
+fn plan_reading(number: u64, secret: bool, alloc: mem::Alloc) -> KeptPlan {
+    var reads = mem::List[NodeRead].empty(alloc)
+    mut reads.push(NodeRead(path: path_named("/data/read", alloc), commit: ident::CommitId(number: 4)))
+    mut reads.push(NodeRead(path: path_named("/data/written", alloc), commit: ident::CommitId(number: 5)))
+    mut reads.push(NodeRead(path: path_named("/data/none", alloc), commit: ident::CommitId(number: 0)))
+    let effects = EffectSet(base: ident::CommitId(number: 9), branch: text::String.of(RUNNING_BRANCH, alloc), steps: mem::List.empty(alloc), delta: mem::List.empty(alloc), activations: mem::List.empty(alloc), widenings: mem::List.empty(alloc), deliveries: mem::List.empty(alloc), faults: mem::List.empty(alloc), approvals: mem::List.empty(alloc), cuts: mem::List.empty(alloc), taint: mem::List.empty(alloc), costs: Costs(cpu_ns: 0, memory_bytes: 0, store_bytes: 0, energy_mj: 0))
+    let plan = Plan(principal: ident::Principal(text: text::Fixed[64].of("owner")), steps: mem::List.empty(alloc), options: PlanOptions(intent: None, confirm_within_s: None, health_s: 30), effects: take effects, inputs: RecordedInputs(reads: take reads, live: mem::List.empty(alloc), values: mem::List.empty(alloc)))
+    var writes = mem::List[store::Write].empty(alloc)
+    mut writes.push(store::Write.Put(path: path_named("/data/written", alloc), value: store::Value.Record(type: store::TypeRef.of("mem::Bytes", schema: mem::wire::Codec[mem::Bytes].schema_hash(), alloc), bytes: mem::Bytes.empty(alloc), secret: secret)))
+    var steps = mem::List[StepWrites].empty(alloc)
+    mut steps.push(StepWrites(step: 1, writes: take writes, origins: mem::List.empty(alloc)))
+    var spans = mem::List[SpanWork].empty(alloc)
+    mut spans.push(SpanWork(span: 1, steps: take steps, reads: mem::List.empty(alloc), activations: mem::List.empty(alloc), commands: mem::List.empty(alloc), takes: Taking.none(alloc)))
+    return KeptPlan(number: number, hash: ident::HashValue.of_content("plan".as_bytes()), plan: take plan, spans: take spans, subjects: mem::List.empty(alloc), facts: mem::List.empty(alloc), received: mem::List.empty(alloc), grants: mem::List.empty(alloc), session: ident::SessionId(boot: 1, number: 1), cause: 0, account: None, state: PlanState.Previewed, span: 0, commits: mem::List.empty(alloc), replies: mem::List.empty(alloc), ended: mem::List.empty(alloc), until: None, key: None, applying: None, code: None, previewed_ns: 0, ended_ns: None, approval: None, timed: None, due: false, records: mem::List.empty(alloc), spend: Spent.none(), crossing: None)
+} plan_reading
+
+test a_waiting_plan_reads_what_its_committed_spans_left for KeptPlan.awaited_reads {
+    let alloc = testing::world().alloc
+    var held = plan_reading(1, secret: false, alloc)
+    let before = held.awaited_reads(alloc)
+    mut held.commits.push(ident::CommitId(number: 10))
+    let after = held.awaited_reads(alloc)
+    expect before[1].version == store::Version.Commit(ident::CommitId(number: 5)) and after[1].version == store::Version.Commit(ident::CommitId(number: 10))
+    expect after[0].version == store::Version.Commit(ident::CommitId(number: 4)) and after[2].version == store::Version.Absent
+} a_waiting_plan_reads_what_its_committed_spans_left
+
+test changes_touch_the_plans_that_read_them_or_whose_records_they_are for KeptPlan.touched_by {
+    let alloc = testing::world().alloc
+    var held = plan_reading(1, secret: false, alloc)
+    held.records = scheduling_paths(held.hash, alloc)
+    for touching in split_outside("/data/read /data /sys/schedule /sys/plans", separator: b' ', alloc) {
+        var paths = mem::List[ident::Path].empty(alloc)
+        mut paths.push(path_named(touching.as_str(), alloc))
+        expect held.touched_by(paths)
+    }
+    var others = mem::List[ident::Path].empty(alloc)
+    mut others.push(path_named("/data/read/below", alloc))
+    mut others.push(path_named("/data/reader", alloc))
+    mut others.push(path_named("/sys/plans/another", alloc))
+    expect not held.touched_by(others)
+} changes_touch_the_plans_that_read_them_or_whose_records_they_are
+
+test a_restart_interrupts_the_plans_shown_being_applied for Recovered.lose {
+    let alloc = testing::world().alloc
+    var recovered = Recovered(events: mem::List.empty(alloc), gone: mem::List.empty(alloc), waiting: mem::List.empty(alloc))
+    mut recovered.waiting.push(plan_reading(1, secret: false, alloc))
+    let waiting = recovered.waiting[0].hash
+    let interrupted = ident::HashValue.of_content("interrupted".as_bytes())
+    let done = ident::HashValue.of_content("done".as_bytes())
+    mut recovered.lose(shown_plan(waiting, state: PlanState.Scheduled, alloc), alloc)
+    mut recovered.lose(shown_plan(interrupted, state: PlanState.HealthWindow, alloc), alloc)
+    mut recovered.lose(shown_plan(done, state: PlanState.Applied, alloc), alloc)
+    expect recovered.gone.len() == 2 and recovered.gone[0] == interrupted and recovered.gone[1] == done
+    expect recovered.events.len() == 1
+    expect recovered.events[0].plan == interrupted and recovered.events[0].commit == Some(ident::CommitId(number: 12))
+} a_restart_interrupts_the_plans_shown_being_applied
+
+/// The record of the plan `plan` in `state`, whose first span committed as `#12`.
+fn shown_plan(plan: ident::HashValue, state: PlanState, alloc: mem::Alloc) -> LivePlan {
+    var commits = mem::List[ident::CommitId].empty(alloc)
+    mut commits.push(ident::CommitId(number: 12))
+    return LivePlan(plan: plan, state: state, span: 1, commits: take commits, until: None, deliveries: mem::List.empty(alloc), as_of: 0)
+} shown_plan
+
+test the_record_of_a_plan_writing_a_secret_is_secret for KeptPlan.record_write {
+    let alloc = testing::world().alloc
+    let plain = plan_reading(1, secret: false, alloc).record_write(alloc)
+    let hidden = plan_reading(1, secret: true, alloc).record_write(alloc)
+    expect not is_secret(plain) and is_secret(hidden)
+} the_record_of_a_plan_writing_a_secret_is_secret
+
+/// Whether `write` writes a secret record.
+fn is_secret(write: store::Write) -> bool {
+    return match write {
+        store::Write.Put(path: _, value: store::Value.Record(type: _, bytes: _, secret: secret)) => secret
+        else => false
+    }
+} is_secret

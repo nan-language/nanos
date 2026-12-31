@@ -138,8 +138,8 @@ A **cause** names the request or event that started a chain of work ([identifier
 
 | Opened by | Kind | Subject |
 | --- | --- | --- |
-| each request `link` receives | `request` | the request id; with the session and principal |
-| each firing of a [timed plan](14-changes.md#timed-plans) | `schedule` | the schedule id; parent: the cause of the plan's `apply` |
+| each request `link` starts ([framing](18-link.md#framing)) | `request` | the request id; with the session and principal, `inst.link` without a session |
+| each firing of a [timed plan](14-changes.md#timed-plans) | `schedule` | the plan's short hash; parent: the cause of the plan's `apply` |
 | each start, restore, revival and update of an instance | `start` | the moniker and incarnation |
 | each connection `net` accepts ([ingress](16-network.md#ingress)) | `connection` | the peer address |
 | each boot, as its first cause `c<b>.1` | `system` | the generation |
@@ -149,20 +149,20 @@ The principal of a cause is the session's for `request`, the scheduling principa
 Every other piece of work carries the cause of what caused it:
 
 - a message, a keyed task and a job, as [the message header](07-communication.md#headers) states; an `after` message, the cause of the handler call that scheduled it; a reply, the cause of its request;
-- a commit, the cause of the handler call or task that requested it; a plan's commits and deliveries, the cause of its `apply` ([apply](14-changes.md#apply));
+- a commit, the cause of the handler call or task that requested it; a plan's commits and deliveries, the cause of its `apply` ([apply](14-changes.md#apply)); the messages telling subscribers of a commit ([the Store protocol](11-store.md#the-store-protocol)), the cause of the commit;
 - a device's completion, the cause of the request that submitted it; its unsolicited input, the `start` cause of its driver;
 - a flow's packets, the cause that opened the flow;
 - the core's own work and the runner's epochs and checkpoints, the system cause.
 
 `why <subject>` ([reading verbs](18-link.md#reading-verbs)) walks from its subject to a request, at most 32 steps:
 
-1. A path resolves to the commit that last wrote it (role `written`), an event and a fault to their cause, and a fault also to its input (role `trapped`), whose flight-recorder header names the sender (role `sent`).
+1. A path resolves to the commit that last wrote at or below it, a commit gives its number, time, principal and cause (role `written`), an event leads to its cause, and a fault, with the instance and the operation that trapped (role `trapped`), to the sender its dead letter names (role `sent`) and to its cause.
 2. When the faulting instance's recorder was armed, the store reads of the handler call give the commits it read (role `read`).
-3. Each cause leads to its `CauseRecord`, a `start` cause to the cause of the step or event that started the instance, and a `schedule` cause to its parent (role `scheduled`).
-4. A commit or cause of a plan gives the plan with its intent (role `planned`) and its approvals (role `approved`).
-5. A `request` cause gives its session, principal and request id (role `requested`) and ends the walk; so does the system cause.
+3. Each cause leads to its `CauseRecord`, which gives its subject, time, session and principal, and to its parent: a `schedule` cause (role `scheduled`) to the `apply` of its plan, a `start` cause (role `started`) to the step or event that started the instance, and a `connection` cause (role `connected`) to none.
+4. A commit or cause of a plan gives the plan with its intent (role `planned`) and the decisions that allowed it (role `approved`).
+5. A `request` cause gives its session, principal and request id (role `requested`) and ends the walk; so does the system cause (role `booted`).
 
-A cause whose record the stream no longer keeps ends the walk with that cause.
+A cause whose record the stream no longer keeps ends the walk with that cause (role `unrecorded`).
 
 ## Traces
 

@@ -52,7 +52,7 @@ A plan that writes a `bundle` that is not admitted is refused with `store.not-fo
 | `stopped` | a start or a stop |
 | `lazy` | applied at the next start |
 
-An **Env rebuild** pauses the intake at quiescence, cancels the keyed tasks with acknowledgement ([NaN 17 §Acknowledged cancellation](https://github.com/nan-language/nan/blob/main/docs/spec/17-suspension-io.md#acknowledged-cancellation)), builds a new Env, calls `Resume` with reason `Rewired`, and resumes the intake. An instance holding a device restarts instead, as do the base instances whose keyed tasks do work their state does not describe ([common rules](20-base.md#common-rules)). A **paused** intake receives messages and delivers none.
+An **Env rebuild** pauses the intake at quiescence, cancels the keyed tasks with acknowledgement ([NaN 17 §Acknowledged cancellation](https://github.com/nan-language/nan/blob/main/docs/spec/17-suspension-io.md#acknowledged-cancellation)), builds a new Env, calls `Resume` with reason `Rewired`, and resumes the intake. An instance holding a device restarts instead, as do the base instances whose keyed tasks do work their state does not describe ([common rules](20-base.md#common-rules)); `net` and `supervisor` apply a change of their configuration record themselves, without an Env rebuild. A **paused** intake receives messages and delivers none.
 
 ## Runner
 

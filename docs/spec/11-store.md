@@ -197,7 +197,7 @@ For an instance, each `write_all`, `remove` and release of a writing `File` is o
 
 ## The Store protocol
 
-`store` serves the `Store` protocol (requires [N4](22-nan.md#n4)). Each operation arrives through a [`View`](09-authority.md#capability-kinds), whose subtree, branch, rights and as-of apply to every path. Reads need `read` rights; `commit`, `append`, drafts, `revert` and `erase` need `write`; `branch`, `delete_branch`, `keep_branch`, `merge`, `pin`, `unpin`, `scrub` and `gc` need `admin`, `keyring_seed` a View covering `/state/keys`, which only `keys` holds, `take_trial`, `drop_trials` and `upgrade_format` a View writing `/sys/boot`, which only `boot` holds and whose `pin` and `unpin` need no `admin` and concern pins of reason `Generation`, and `encrypt` a View with admin rights over the whole tree, which `console` holds for the [claim](19-oversight.md#claim); a missing right fails with `store.denied`, and a revoked View fails as [revocation](09-authority.md#revocation) states. A read or a `subscribe` that a stop of `store` ends is made once more, which waits for its next start; another operation then fails with `port.server-stopped`.
+`store` serves the `Store` protocol (requires [N4](22-nan.md#n4)). Each operation arrives through a [`View`](09-authority.md#capability-kinds), whose subtree, branch, rights and as-of apply to every path. Reads need `read` rights; `commit`, `append`, drafts, `revert` and `erase` need `write`; `branch`, `preview`, `on_branch`, `delete_branch`, `keep_branch`, `merge`, `pin`, `unpin`, `scrub` and `gc` need `admin`, `commit_drawing`, `drawn`, `keyed` and `acting` a View writing the nodes their owning operations write, which only base instances hold, `keyring_seed` a View covering `/state/keys`, which only `keys` holds, `take_trial`, `drop_trials` and `upgrade_format` a View writing `/sys/boot`, which only `boot` holds and whose `pin` and `unpin` need no `admin` and concern pins of reason `Generation`, and `encrypt` a View with admin rights over the whole tree, which `console` holds for the [claim](19-oversight.md#claim); a missing right fails with `store.denied`, and a revoked View fails as [revocation](09-authority.md#revocation) states. A read or a `subscribe` that a stop of `store` ends is made once more, which waits for its next start; another operation then fails with `port.server-stopped`.
 
 | Operation | Arguments | Result | Failures | Reversibility |
 | --- | --- | --- | --- | --- |
@@ -211,6 +211,9 @@ For an instance, each `write_all`, `remove` and release of a writing `File` is o
 | `draft_append` | draft, bytes | — | `store.not-found`, `store.full`, `store.too-large` | `none` |
 | `draft_close` | draft, expected: `Option[HashValue]` | blob id and size | `store.not-found`, `store.hash-mismatch` | `none` |
 | `commit` | `Transaction` | `Committed` | those of the [commit procedure](#commit-procedure) | `recorded`; `none` for unversioned writes |
+| `commit_drawing` | `Transaction`, draws: `mem::List[Draw]` | `Committed`; each `Draw { paying: Paying { grant: u64, budget: u64 }, bytes: u64 }` counts its bytes against the budget of a `Tree` grant ([caveats](09-authority.md#caveats)) | as `commit`, `auth.budget-spent` | `recorded` |
+| `drawn` | — | the `mem::List[Draw]` of the commits on the View's preview branch | `store.denied` | `none` |
+| `keyed` | principal: `Principal`, key: `text::String` | the `Committed` of that principal's commit under that [request key](14-changes.md#request-keys), if any | `store.denied` | `none` |
 | `append` | path, entries | the sequence number of the earliest new entry | `store.kind`, `store.too-large`, `store.full`, `schema.*` | `none` |
 | `read_stream` | path, from: `u64`, limit | entries and `lost` | `store.not-found`, `store.kind` | `none` |
 | `subscribe` | prefix, since: `CommitId`, port | a subscription id | `store.thinned`, `store.full` | `none` |
@@ -218,6 +221,9 @@ For an instance, each `write_all`, `remove` and release of a writing `File` is o
 | `history` | path, before: `Option[CommitId]`, limit | `mem::List[CommitMeta]`, newest to oldest | `store.not-found` | `none` |
 | `diff` | from, to: each a commit or a branch, path | `mem::List[Edit]` | `store.thinned`, `store.not-found` | `none` |
 | `branch` | name, at: `Option[CommitId]` | its `Branch` record and a View of it | `store.branch-exists`, `store.branch-reserved`, `store.thinned` | `recorded` |
+| `preview` | — | the `Branch` record of a new [preview branch](#job-and-preview-branches) of the View's branch, and a View of it | `store.denied` | `recorded` |
+| `on_branch` | name | the `Branch` record of that branch, no job or preview one, and a View of it | `store.not-found`, `store.branch-reserved` | `none` |
+| `acting` | principal: `Principal`, session: `SessionId`, origins: `mem::List[OriginLabel]` | a View of the same subtree, branch and rights, whose commits are made on that principal's authority in that session with those origin labels | `store.denied` | `none` |
 | `delete_branch` | name | — | `store.not-found`, `store.branch-reserved` | `irreversible{erase}` |
 | `keep_branch` | name, until: `WallTime` | — | `store.not-found`, `store.branch-reserved` | `restorable` |
 | `merge` | source: a View of the source branch, take | `Committed` | `conflict.merge`, `store.denied` | `recorded` |

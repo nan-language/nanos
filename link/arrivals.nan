@@ -1,0 +1,209 @@
+//! Arrivals: the lines a connection received wait here for their turn, so that its requests start in order, one at a time and each under a cause of its own, and a client that sends without reading fills no memory.
+
+/// The bytes of lines waiting past which a connection that cannot hold its client back, of serial or of a port, loses the lines it receives.
+const MOST_ARRIVALS_BYTES: usize = 1_048_576
+
+/// The bytes a line waiting counts for beside its own.
+const ARRIVAL_BYTES: usize = 64
+
+/// The lines a connection received that wait for their turn: the latest in the order they came, those before them from the last to the next, the bytes both count for, and how many lines were lost behind them.
+pub closed struct Arrivals derives Encode {
+    pub latest: mem::List[Received]
+    pub upcoming: mem::List[Received]
+    pub bytes: usize
+    pub lost: u64
+} Arrivals
+
+pub fn Arrivals.empty(alloc: mem::Alloc) -> Arrivals = Arrivals(latest: mem::List.empty(alloc), upcoming: mem::List.empty(alloc), bytes: 0, lost: 0)
+
+/// Has `line` wait behind the others. Unless `held_back` says that the client waits for its lines to be taken, it is lost once `MOST_ARRIVALS_BYTES` wait, and so are the lines after it until those that wait are taken.
+pub fn Arrivals.add(mut self, take line: Received, held_back: bool) {
+    if not held_back and (self.lost > 0 or self.bytes >= MOST_ARRIVALS_BYTES) {
+        self.lost = self.lost.saturating_add(1)
+        return
+    }
+    self.bytes += line.weight()
+    mut self.latest.push(take line)
+} Arrivals.add
+
+/// The next line, `None` when none waits.
+pub fn Arrivals.next(mut self) -> Option[Received] {
+    if self.upcoming.len() == 0 {
+        loop {
+            let Some(line) = mut self.latest.pop() else {
+                break
+            }
+            mut self.upcoming.push(take line)
+        }
+    }
+    let Some(line) = mut self.upcoming.pop() else {
+        return None
+    }
+    self.bytes = self.bytes.saturating_sub(line.weight())
+    return Some(take line)
+} Arrivals.next
+
+/// The failure telling of the lines lost since it was last asked for, `None` when none was.
+pub fn Arrivals.overrun(mut self, alloc: mem::Alloc) -> Option[Failure] {
+    if self.lost == 0 {
+        return None
+    }
+    var found = text::String.empty(alloc)
+    mut found.write(Dyn[Render].view(self.lost), budget: 20)
+    mut found.append(" lines lost")
+    self.lost = 0
+    return Some(Failure.of("request.overrun", subject: "-", alloc).expecting("at most 1 MiB of lines waiting", found: found.as_str(), alloc))
+} Arrivals.overrun
+
+/// The bytes a line waiting counts for.
+fn Received.weight(self) -> usize {
+    let held = match self {
+        Received.Request(text) => text.byte_len()
+        Received.Console(text) => text.byte_len()
+        Received.Data(bytes) => bytes.len()
+        Received.Refused(code: _) => 0
+    }
+    return held + ARRIVAL_BYTES
+} Received.weight
+
+/// Has `line`, received on the connection numbered `connection`, wait for its turn, and takes those whose turn has come.
+fn Linker.line_up(
+    mut self,
+    connection: u64,
+    take line: Received,
+    mut env: Env,
+    mut cx: sys::Cx[LinkSession],
+    ) {
+    let Some(at) = self.connections.position(fn(each: Connection) => each.number == connection) else {
+        return
+    }
+    let held_back = self.connections[at].network.is_some()
+    mut self.connections[at].arrivals.add(take line, held_back)
+    mut self.take_lines(connection, mut env, mut cx)
+} Linker.line_up
+
+/// Takes the lines waiting on the connection numbered `connection` while no request of it is still to start and at most `MOST_WAITING_BYTES` of blocks wait for it; once none is left, the reader waiting for that goes on.
+fn Linker.take_lines(mut self, connection: u64, mut env: Env, mut cx: sys::Cx[LinkSession]) {
+    loop {
+        let Some(at) = self.connections.position(fn(each: Connection) => each.number == connection) else {
+            return
+        }
+        if self.starts_one(connection) or bytes_of(self.connections[at].output) > MOST_WAITING_BYTES {
+            return
+        }
+        match mut self.connections[at].arrivals.next() {
+            Some(Received.Request(text)) => mut self.request(connection, text: text.as_str(), mut env, mut cx)
+            Some(Received.Refused(code: code)) => mut self.refuse_line(connection, failure: Failure.of(code.as_str(), subject: "-", alloc: env.alloc), mut env, mut cx)
+            Some(Received.Data(bytes)) => mut env.upload(connection, take bytes)
+            Some(Received.Console(_)) => {
+            }
+            None => {
+                match mut self.connections[at].arrivals.overrun(env.alloc) {
+                    Some(failure) => {
+                        mut self.refuse_line(connection, take failure, mut env, mut cx)
+                        continue
+                    }
+                    None => {
+                    }
+                }
+                if self.connections[at].paused {
+                    self.connections[at].paused = false
+                    env.read_on(connection)
+                }
+                return
+            }
+        }
+    }
+} Linker.take_lines
+
+/// Whether a request received on the connection numbered `connection` is still to start.
+fn Linker.starts_one(self, connection: u64) -> bool = self.running.position(fn(each: Running) => each.connection == connection and each.request.is_some()).is_some()
+
+/// Opens the cause of the request running at `at`, received at `time`, which acts for its session's principal, or for `link` itself without one, and has a keyed task record it and start the request under it.
+fn Linker.cause(
+    mut self,
+    at: usize,
+    time: ident::WallTime,
+    mut env: Env,
+    mut cx: sys::Cx[LinkSession],
+    ) {
+    let number = self.running[at].number
+    let connection = self.running[at].connection
+    var session: Option[ident::SessionId] = None
+    var principal = ident::Principal(text: text::Fixed[64].of(OWN_PRINCIPAL))
+    if self.running[at].session != 0 {
+        session = Some(ident::SessionId(boot: self.boot(), number: self.running[at].session))
+        principal = self.principal_of_session(self.running[at].session)
+    }
+    let causes = env.causes
+    let header = os::Header.own(causes.open_request(principal, session, now_utc: time.utc_ns).value_or(os::Header.current().cause))
+    let opened = journal::CauseRecord(cause: header.named_cause(), kind: journal::CauseKind.Request, parent: None, session: session, principal: take principal, subject: text::String.of(self.running[at].id.as_str(), alloc: env.alloc), time: time)
+    mut cx.spawn(key: OPENING_CAUSE + number, run: fn[take opened](out: sys::Outbox[LinkSession]) fails task::Cancelled uses wait limits stack 16_384 {
+        try await causes.record(take opened)
+        try await sys::run_headed(header.carried(), body: fn() fails task::Cancelled uses wait {
+            discard attempt await out.arrived(connection, number)
+        })
+    })
+} Linker.cause
+
+/// Starts the request numbered `number`, whose cause this work has, then takes the lines that waited for it on the connection numbered `connection`.
+fn Linker.arrived(
+    mut self,
+    take connection: u64,
+    take number: u64,
+    mut env: Env,
+    mut cx: sys::Cx[LinkSession],
+    ) {
+    match self.running.position(fn(each: Running) => each.number == number) {
+        Some(at) => match mut self.running[at].request.extract() {
+            Some(request) => mut self.run(take request, at, mut env, mut cx)
+            None => {
+            }
+        }
+        None => {
+        }
+    }
+    mut self.take_lines(connection, mut env, mut cx)
+} Linker.arrived
+
+/// The line `text`, as a request that has ended.
+fn line_of(text: Str, alloc: mem::Alloc) -> Received {
+    return Received.Request(text::String.of(text, alloc))
+} line_of
+
+/// Whether `line` is the request `text`.
+fn is_line(line: Option[Received], text: Str) -> bool {
+    return match line {
+        Some(Received.Request(held)) => held.as_str() == text
+        else => false
+    }
+} is_line
+
+test lines_wait_in_order_and_those_beyond_the_bound_are_lost for Arrivals.add {
+    let alloc = testing::world().alloc
+    var arrivals = Arrivals.empty(alloc)
+    mut arrivals.add(line_of("1 get /", alloc), held_back: false)
+    mut arrivals.add(line_of("2 get /", alloc), held_back: false)
+    let earliest = mut arrivals.next()
+    mut arrivals.add(Received.Data(mem::Bytes.zeroed(MOST_ARRIVALS_BYTES, alloc)), held_back: false)
+    mut arrivals.add(line_of("3 get /", alloc), held_back: false)
+    let second = mut arrivals.next()
+    let third = mut arrivals.next()
+    mut arrivals.add(line_of("4 get /", alloc), held_back: false)
+    let fourth = mut arrivals.next()
+    let overrun = mut arrivals.overrun(alloc)
+    mut arrivals.add(line_of("5 get /", alloc), held_back: false)
+    let fifth = mut arrivals.next()
+    let nothing = mut arrivals.overrun(alloc)
+    mut arrivals.add(Received.Data(mem::Bytes.zeroed(MOST_ARRIVALS_BYTES, alloc)), held_back: true)
+    mut arrivals.add(line_of("6 get /", alloc), held_back: true)
+    expect is_line(earliest, text: "1 get /") and is_line(second, text: "2 get /") and is_line(fifth, text: "5 get /")
+    expect third.is_some() and fourth.is_none() and nothing.is_none() and arrivals.latest.len() == 2
+    expect match overrun {
+        Some(failure) => failure.code.as_str() == "request.overrun" and match failure.found {
+            Some(lost) => lost.as_str() == "2 lines lost"
+            None => false
+        }
+        None => false
+    }
+} lines_wait_in_order_and_those_beyond_the_bound_are_lost
