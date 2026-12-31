@@ -1,37 +1,147 @@
-//! Scrub: every live record read through its pointer and checked, each piece's key and each blob's id computed again, and both superblocks checked, a damaged copy rewritten from the valid one.
+//! Scrub: the volume verified in steps of little more than 256 KiB, between which the store goes on serving: every record the item table and the catalog name, the key of each piece, the id of each blob, both copies of the superblock and of the keyring, then the paths of the nodes damaged records are read for.
 
-pub closed struct ScrubError derives Eq, Render, Encode {
-    pub address: u64
-    pub kind: u8
-    pub paths: mem::List[ident::Path]
-} ScrubError
+/// The keys of a map read at once.
+const KEYS_AT_ONCE: usize = 1_024
 
+/// The entries of the catalog read at once.
+const ENTRIES_AT_ONCE: usize = 64
+
+/// The keyring blocks of each copy a step reads.
+const COPIES_AT_ONCE: u32 = 32
+
+/// What a scrub found: the records other than pieces, the pieces and the blobs verified, the bytes read, the errors, `more` counting those past the most it lists, and how long it took.
 pub closed struct ScrubReport derives Eq, Render, Encode {
     pub records: u64
     pub pieces: u64
     pub blobs: u64
     pub bytes: u64
     pub errors: mem::List[ScrubError]
+    pub more: u64
     pub duration_ms: u64
 } ScrubReport
 
-/// Verifies the volume: the nodes of every tree, value records, pieces, blobs, stream runs and commit records, and the superblocks.
-pub fn Store.scrub[D: disk::Device](mut self, device: D, alloc: mem::Alloc) -> ScrubReport fails StoreError uses wait {
-    var report = ScrubReport(records: 0, pieces: 0, blobs: 0, bytes: 0, errors: mem::List.empty(alloc), duration_ms: 0)
-    var roots = mem::List[tree::Root].empty(alloc)
-    mut roots.push(self.catalog)
-    mut roots.push(self.machine)
-    for head in self.heads {
-        mut roots.push(head.versioned)
-        mut roots.push(head.unversioned)
+/// What a scrub verifies, in this order.
+enum Stage derives Copy, Eq {
+    Items
+    Pieces
+    Blobs
+    Runs
+    Commits
+    Copies
+    Paths
+} Stage
+
+/// A scrub under way: the stage it is at, the key its walk goes on from there, the item id past those it verifies, the item table's nodes it entered last, the keyring block it goes on from, the blob whose id it computes, the walk naming what it found, what it read in this step and in all, and when it began.
+pkg struct Scrubbing {
+    stage: Stage
+    from: mem::Bytes
+    beyond: u64
+    entered: mem::List[u64]
+    block: u32
+    blob: Option[Rebuilt]
+    naming: Naming
+    damage: Damage
+    read: u64
+    records: u64
+    pieces: u64
+    blobs: u64
+    bytes: u64
+    began_ns: u64
+} Scrubbing
+
+/// A blob whose id a scrub computes from its map: the tree of the keys read so far.
+struct Rebuilt {
+    id: ident::HashValue
+    map: u64
+    size: u64
+    tree: ident::PieceTree
+} Rebuilt
+
+/// Entries of the catalog, and the key the next of their kind lie from, `None` past the last.
+struct Reading {
+    entries: mem::List[tree::Leaf]
+    next: Option[mem::Bytes]
+} Reading
+
+/// Begins a scrub at `clock_ns` of the monotonic clock: an index flush has the item table name every record written until now.
+pkg fn Store.begin_scrub[D: disk::Device](
+    mut self,
+    device: D,
+    clock_ns: u64,
+    now: ident::WallTime,
+    alloc: mem::Alloc,
+    ) -> Scrubbing fails StoreError uses wait {
+    if not self.read_only {
+        try await mut self.index_flush(device, now, alloc)
     }
-    for root in roots {
-        try await mut self.scrub_tree(device, root, mut report, alloc)
+    return Scrubbing(
+        stage: Stage.Items,
+        from: mem::Bytes.empty(alloc),
+        beyond: self.index.next_item,
+        entered: mem::List.empty(alloc),
+        block: 0,
+        blob: None,
+        naming: Naming.of(alloc),
+        damage: Damage.of(alloc),
+        read: 0,
+        records: 0,
+        pieces: 0,
+        blobs: 0,
+        bytes: 0,
+        began_ns: clock_ns,
+    )
+} Store.begin_scrub
+
+/// Goes on with `scrubbing` for a step, and gives its report once nothing is left, telling each error and the report as events.
+pkg fn Store.scrub_step[D: disk::Device](
+    mut self,
+    device: D,
+    mut scrubbing: Scrubbing,
+    clock_ns: u64,
+    alloc: mem::Alloc,
+    ) -> Option[ScrubReport] fails StoreError uses wait {
+    if self.log.has_pending() and not self.read_only {
+        try await mut self.flush_log(device, alloc)
     }
-    try await mut self.scrub_blobs(device, mut report, alloc)
-    try await mut self.scrub_named(device, kind: KIND_STREAM_RUN, mut report, alloc)
-    try await mut self.scrub_named(device, kind: KIND_COMMIT, mut report, alloc)
-    try await mut self.scrub_superblocks(device, alloc)
+    scrubbing.read = 0
+    let whole = match scrubbing.stage {
+        Stage.Items => try await mut self.scrub_items(device, mut scrubbing, alloc)
+        Stage.Pieces => try await mut self.scrub_pieces(device, mut scrubbing, alloc)
+        Stage.Blobs => try await mut self.scrub_blobs(device, mut scrubbing, alloc)
+        Stage.Runs => try await mut self.scrub_runs(device, mut scrubbing, alloc)
+        Stage.Commits => try await mut self.scrub_commits(device, mut scrubbing, alloc)
+        Stage.Copies => try await mut self.scrub_copies(device, mut scrubbing, alloc)
+        Stage.Paths => try await mut self.name_damage(device, naming: mut scrubbing.naming, damage: mut scrubbing.damage, alloc)
+    }
+    scrubbing.bytes += scrubbing.read
+    if not whole {
+        return None
+    }
+    let Some(next) = scrubbing.stage.next() else {
+        return Some(mut self.scrubbed_all(scrubbing, clock_ns, alloc))
+    }
+    scrubbing.stage = next
+    mut scrubbing.from.truncate(0)
+    return None
+} Store.scrub_step
+
+/// The stage after this one, `None` after the last.
+fn Stage.next(self) -> Option[Stage] {
+    return match self {
+        Stage.Items => Some(Stage.Pieces)
+        Stage.Pieces => Some(Stage.Blobs)
+        Stage.Blobs => Some(Stage.Runs)
+        Stage.Runs => Some(Stage.Commits)
+        Stage.Commits => Some(Stage.Copies)
+        Stage.Copies => Some(Stage.Paths)
+        Stage.Paths => None
+    }
+} Stage.next
+
+/// The report of a scrub that ends at `clock_ns`, kept as the latest and told with each of its errors.
+fn Store.scrubbed_all(mut self, scrubbing: Scrubbing, clock_ns: u64, alloc: mem::Alloc) -> ScrubReport {
+    let took_ms = clock_ns.saturating_sub(scrubbing.began_ns) / 1_000_000
+    let report = ScrubReport(records: scrubbing.records, pieces: scrubbing.pieces, blobs: scrubbing.blobs, bytes: scrubbing.bytes, errors: scrubbing.damage.listed(alloc), more: scrubbing.damage.more, duration_ms: took_ms)
     for error in report.errors {
         discard mut self.corrupt.insert(error.address)
         mut self.events.push(Event.Corruption(error.copied(alloc)))
@@ -39,7 +149,7 @@ pub fn Store.scrub[D: disk::Device](mut self, device: D, alloc: mem::Alloc) -> S
     mut self.events.push(Event.Scrubbed(report.copied(alloc)))
     self.scrubbed = Some(report.copied(alloc))
     return report
-} Store.scrub
+} Store.scrubbed_all
 
 /// A copy of the report.
 pub fn ScrubReport.copied(self, alloc: mem::Alloc) -> ScrubReport {
@@ -47,197 +157,306 @@ pub fn ScrubReport.copied(self, alloc: mem::Alloc) -> ScrubReport {
     for error in self.errors {
         mut errors.push(error.copied(alloc))
     }
-    return ScrubReport(records: self.records, pieces: self.pieces, blobs: self.blobs, bytes: self.bytes, errors: take errors, duration_ms: self.duration_ms)
+    return ScrubReport(records: self.records, pieces: self.pieces, blobs: self.blobs, bytes: self.bytes, errors: take errors, more: self.more, duration_ms: self.duration_ms)
 } ScrubReport.copied
 
-/// A copy of the error.
-pub fn ScrubError.copied(self, alloc: mem::Alloc) -> ScrubError {
-    var paths = mem::List[ident::Path].empty(alloc)
-    for path in self.paths {
-        mut paths.push(ident::Path(text: text::String.of(path.text.as_str(), alloc)))
+/// Has the walk of the stage go on from the key `next`, and gives whether the stage ends, there being none.
+fn Scrubbing.go_on(mut self, take next: Option[mem::Bytes]) -> bool {
+    let Some(key) = next else {
+        return true
     }
-    return ScrubError(address: self.address, kind: self.kind, paths: take paths)
-} ScrubError.copied
+    self.from = key
+    return false
+} Scrubbing.go_on
 
-/// Reads every written node of the tree under `root` through its pointer, and every value record its leaves name.
-fn Store.scrub_tree[D: disk::Device](
+/// The record at the address `pointer` names, `None`, counted as damage to `subject`, when it fails its checksum.
+fn Store.verified[D: disk::Device](
+    mut self,
+    device: D,
+    mut scrubbing: Scrubbing,
+    pointer: disk::Pointer,
+    subject: Subject,
+    alloc: mem::Alloc,
+    ) -> Option[disk::Record] fails StoreError uses wait {
+    let read = match attempt await log::read_record(device, address: pointer.target, pointer, volume: self.volume_key, alloc) {
+        Ok(found) => found
+        Err(failure) => fail StoreError.of_log(take failure)
+    }
+    scrubbing.read += u64.widen(pointer.length)
+    if read.is_none() {
+        mut scrubbing.damage.add(address: pointer.target, kind: pointer.kind, subject, alloc)
+    }
+    return read
+} Store.verified
+
+/// Verifies the records of the items one leaf of the item table names, each where that table says it lies, and the table's own nodes on the way to it.
+fn Store.scrub_items[D: disk::Device](mut self, device: D, mut scrubbing: Scrubbing, alloc: mem::Alloc) -> bool fails StoreError uses wait {
+    let way = try await mut self.way_to(device, root: self.index.items, key: scrubbing.from.view(), alloc)
+    var entered = mem::List[u64].empty(alloc)
+    for node in way.nodes {
+        let address = node.pointer.target
+        if node.pointer.is_none() {
+            continue
+        }
+        mut entered.push(address)
+        if scrubbing.entered.position(fn(known: u64) => known == address).is_none() {
+            scrubbing.records += 1
+            discard try await mut self.verified(device, mut scrubbing, pointer: node.pointer, subject: Subject.Structure, alloc)
+        }
+    }
+    scrubbing.entered = entered
+    if way.whole {
+        for leaf in self.index.entries_in(tree::ITEM_TABLE, id: way.nodes[way.nodes.len() - 1].node, from: scrubbing.from.view(), limit: ENTRIES_AT_ONCE, alloc) {
+            let item = leaf.key.view().u64_be(0)
+            if item >= scrubbing.beyond {
+                return true
+            }
+            scrubbing.from = key_after(leaf.key.view(), alloc)
+            let Ok(entry) = attempt mem::wire::Codec[tree::ItemEntry].decode(Untrusted.of(leaf.value.view()), alloc) else {
+                fail StoreError.Corrupt
+            }
+            scrubbing.records += 1
+            let pointer = disk::Pointer(target: entry.address, length: entry.length, kind: entry.kind, by_item: false, checksum: entry.checksum)
+            discard try await mut self.verified(device, mut scrubbing, pointer, subject: Subject.Item(item), alloc)
+            if scrubbing.read >= STEP_BYTES {
+                return false
+            }
+        }
+    }
+    return mut scrubbing.go_on(take way.next)
+} Store.scrub_items
+
+/// The way down the tree under `root` to the leaf where `key` lies.
+pkg fn Store.way_to[D: disk::Device](
     mut self,
     device: D,
     root: tree::Root,
-    mut report: ScrubReport,
+    key: Slice[u8],
     alloc: mem::Alloc,
-    ) fails StoreError uses wait {
-    var pending = mem::List[tree::Root].empty(alloc)
-    mut pending.push(root)
-    loop {
-        let Some(next) = mut pending.pop() else {
-            return
-        }
-        if not next.pointer.is_none() {
-            let address = try await mut self.address_of(device, pointer: next.pointer, alloc)
-            try await mut self.scrub_record(device, address, pointer: next.pointer, mut report, alloc)
-        }
-        match attempt await mut self.index.load(device, tree: next.tree, id: next.node, pointer: next.pointer, alloc) {
-            Ok(_) => {
-            }
-            Err(_) => continue
-        }
-        let Some(node) = self.index.node_at(next.tree, id: next.node) else {
-            continue
-        }
-        let values = try value_pointers(node, alloc)
-        for child in node.children {
-            mut pending.push(tree::Root(tree: next.tree, node: child.node, pointer: child.pointer))
-        }
-        for pointer in values {
-            let address = try await mut self.address_of(device, pointer, alloc)
-            try await mut self.scrub_record(device, address, pointer, mut report, alloc)
-        }
+    ) -> tree::Way fails StoreError uses wait {
+    return match attempt await mut self.index.way_to(device, root, key, alloc) {
+        Ok(found) => found
+        Err(failure) => fail StoreError.of_tree(take failure)
     }
-} Store.scrub_tree
+} Store.way_to
 
-/// The pointers to the value records the leaves of a node of trees 1 to 3 name.
-fn value_pointers(node: tree::Node, alloc: mem::Alloc) -> mem::List[disk::Pointer] fails StoreError {
-    var values = mem::List[disk::Pointer].empty(alloc)
-    if node.tree == TREE_CATALOG {
-        return values
-    }
-    for leaf in node.leaves {
-        let entry = try NodeEntry.decode_from(leaf.value.view(), alloc)
-        let Content.Value(bytes) = entry.content else {
-            continue
-        }
-        match disk::Pointer.of_bytes(bytes.view()) {
-            Some(pointer) => mut values.push(pointer)
-            None => {
-            }
-        }
-    }
-    return values
-} value_pointers
-
-/// Checks every piece of every blob against its key, and every blob of two pieces or more against its id.
-fn Store.scrub_blobs[D: disk::Device](mut self, device: D, mut report: ScrubReport, alloc: mem::Alloc) fails StoreError uses wait {
-    let blobs = try await mut self.catalog_scan(device, kind: KIND_BLOB, from: b"", limit: 0xFFFF_FFFF, alloc)
-    for blob in blobs {
-        let Some(parts) = blob.key.view().split_at(1) else {
-            continue
-        }
-        var digest = Array[u8, 33].filled(0x01)
-        for at in 1..<33usize {
-            digest[at] = parts.tail[at]
-        }
-        let id = ident::HashValue(bytes: digest)
-        let entry = try decode_blob_entry(blob.value.view(), alloc)
-        let count = (entry.size + u64.widen(ident::PIECE_BYTES) - 1) / u64.widen(ident::PIECE_BYTES)
-        var keys = mem::List[Array[u8, 32]].empty(alloc)
-        for index in 0..<count {
-            let piece = attempt await mut self.read_piece(device, id, index, verify: true, alloc)
-            match first piece {
-                Ok(bytes) => {
-                    report.pieces += 1
-                    report.bytes += u64.widen(bytes.byte_len())
-                    mut keys.push(piece_key_of(bytes.view(), index))
-                }
-                Err(StoreError.Cancelled(cancelled)) => fail cancelled
-                Err(_) => mut report.errors.push(ScrubError(address: 0, kind: disk::RecordKind.Piece.code(), paths: mem::List.empty(alloc)))
-            }
-        }
-        if keys.len() >= 2 and ident::HashValue.of_pieces(keys.view(), alloc) != id {
-            mut report.errors.push(ScrubError(address: 0, kind: disk::RecordKind.Blob.code(), paths: mem::List.empty(alloc)))
-        }
-        report.blobs += 1
-    }
-} Store.scrub_blobs
-
-/// Reads every record the catalog entries of `kind` name by their pointer field.
-fn Store.scrub_named[D: disk::Device](
+/// Entries of `kind` of the catalog from the key `from` on, at most `limit` of those one leaf holds, none when it cannot be read.
+fn Store.entries_on[D: disk::Device](
     mut self,
     device: D,
     kind: u8,
-    mut report: ScrubReport,
+    from: Slice[u8],
+    limit: usize,
     alloc: mem::Alloc,
-    ) fails StoreError uses wait {
-    let leaves = try await mut self.catalog_scan(device, kind, from: b"", limit: 0xFFFF_FFFF, alloc)
-    for leaf in leaves {
-        var pointer_bytes: Option[mem::Bytes] = None
-        if kind == KIND_STREAM_RUN {
-            if leaf.key.view().u64_be(9) == 0 {
-                continue
-            }
-            let run = try decode_stream_run(leaf.value.view(), alloc)
-            pointer_bytes = Some(take run.record)
-        } else {
-            let entry = try decode_commit_entry(leaf.value.view(), alloc)
-            pointer_bytes = entry.record
-        }
-        let Some(bytes) = pointer_bytes else {
-            continue
-        }
-        let Some(pointer) = disk::Pointer.of_bytes(bytes.view()) else {
-            continue
-        }
-        try await mut self.scrub_record(device, address: pointer.target, pointer, mut report, alloc)
+    ) -> Reading fails StoreError uses wait {
+    let start = match from.len() == 0 {
+        true => catalog_key(kind, key: b"", alloc)
+        false => copied_bytes(from, alloc)
     }
-} Store.scrub_named
+    let way = try await mut self.way_to(device, root: self.catalog, key: start.view(), alloc)
+    var reading = Reading(entries: mem::List.empty(alloc), next: take way.next)
+    if way.whole {
+        for leaf in take (self.index.entries_in(TREE_CATALOG, id: way.nodes[way.nodes.len() - 1].node, from: start.view(), limit, alloc)) {
+            if leaf.key[0] != kind {
+                reading.next = None
+                return reading
+            }
+            mut reading.entries.push(take leaf)
+        }
+    }
+    let read = reading.entries.len()
+    if read == limit {
+        reading.next = Some(key_after(reading.entries[read - 1].key.view(), alloc))
+    }
+    if not is_of(reading.next, kind) {
+        reading.next = None
+    }
+    return reading
+} Store.entries_on
 
-/// Reads the record at `address` through `pointer`, recording an error when it fails its checksum.
-fn Store.scrub_record[D: disk::Device](
+/// Whether `key` is that of a catalog entry of `kind`.
+fn is_of(key: Option[mem::Bytes], kind: u8) -> bool {
+    return match key {
+        Some(held) => held[0] == kind
+        None => false
+    }
+} is_of
+
+/// Verifies the records of the next pieces, and that the bytes of each give its key.
+fn Store.scrub_pieces[D: disk::Device](mut self, device: D, mut scrubbing: Scrubbing, alloc: mem::Alloc) -> bool fails StoreError uses wait {
+    let reading = try await mut self.entries_on(device, kind: KIND_PIECE, from: scrubbing.from.view(), limit: ENTRIES_AT_ONCE, alloc)
+    for leaf in reading.entries {
+        scrubbing.from = key_after(leaf.key.view(), alloc)
+        let key = disk::array32(leaf.key.view(), at: 1)
+        let entry = try decode_piece_entry(leaf.value.view(), alloc)
+        let Some(pointer) = disk::Pointer.of_bytes(entry.record.view()) else {
+            fail StoreError.Corrupt
+        }
+        scrubbing.pieces += 1
+        match try await mut self.verified(device, mut scrubbing, pointer, subject: Subject.Piece(key), alloc) {
+            Some(record) => {
+                if not piece_holds(record.payload.view(), index: entry.index, key: key.view()) {
+                    mut scrubbing.damage.add(address: pointer.target, kind: pointer.kind, subject: Subject.Piece(key), alloc)
+                }
+            }
+            None => {
+            }
+        }
+        if scrubbing.read >= STEP_BYTES {
+            return false
+        }
+    }
+    return mut scrubbing.go_on(take reading.next)
+} Store.scrub_pieces
+
+/// Verifies the ids of the next blobs, going on with the one under way.
+fn Store.scrub_blobs[D: disk::Device](mut self, device: D, mut scrubbing: Scrubbing, alloc: mem::Alloc) -> bool fails StoreError uses wait {
+    while scrubbing.read < STEP_BYTES {
+        let resumed = mut scrubbing.blob.extract()
+        let next = match resumed {
+            Some(blob) => Some(take blob)
+            None => try await mut self.next_blob(device, mut scrubbing, alloc)
+        }
+        let Some(blob) = next else {
+            return true
+        }
+        scrubbing.blob = try await mut self.rebuild(device, take blob, mut scrubbing, alloc)
+    }
+    return false
+} Store.scrub_blobs
+
+/// The next blob to verify, `None` past the last.
+fn Store.next_blob[D: disk::Device](mut self, device: D, mut scrubbing: Scrubbing, alloc: mem::Alloc) -> Option[Rebuilt] fails StoreError uses wait {
+    loop {
+        let reading = try await mut self.entries_on(device, kind: KIND_BLOB, from: scrubbing.from.view(), limit: 1, alloc)
+        for leaf in reading.entries {
+            let entry = try decode_blob_entry(leaf.value.view(), alloc)
+            scrubbing.from = key_after(leaf.key.view(), alloc)
+            return Some(Rebuilt(id: ident::HashValue.of_digest(disk::array32(leaf.key.view(), at: 2)), map: entry.map, size: entry.size, tree: ident::PieceTree.empty()))
+        }
+        if mut scrubbing.go_on(take reading.next) {
+            return None
+        }
+    }
+} Store.next_blob
+
+/// Adds the next keys of the map of `blob`, unless the store let the blob go meanwhile, and gives it again while keys are left; past the last, counts it as damaged unless they give its id.
+fn Store.rebuild[D: disk::Device](
     mut self,
     device: D,
-    address: u64,
-    pointer: disk::Pointer,
-    mut report: ScrubReport,
+    take blob: Rebuilt,
+    mut scrubbing: Scrubbing,
     alloc: mem::Alloc,
-    ) fails StoreError uses wait {
-    let read = match first attempt await log::read_record(device, address, pointer, volume: self.volume_key, alloc) {
-        Ok(found) => found
-        Err(log::LogFailure.Cancelled(cancelled)) => fail cancelled
-        Err(_) => fail StoreError.Io
+    ) -> Option[Rebuilt] fails StoreError uses wait {
+    var rebuilt = blob
+    let Some(held) = try await mut self.catalog_get(device, key: catalog_key(KIND_BLOB, key: rebuilt.id.bytes.view(), alloc).view(), alloc) else {
+        return None
     }
-    report.records += 1
-    report.bytes += u64.widen(pointer.length)
-    if read.is_none() {
-        mut report.errors.push(ScrubError(address: address, kind: pointer.kind, paths: mem::List.empty(alloc)))
+    if (try decode_blob_entry(held.view(), alloc)).map != rebuilt.map {
+        return None
     }
-} Store.scrub_record
-
-/// The address of the record `pointer` names, by item or by address.
-fn Store.address_of[D: disk::Device](mut self, device: D, pointer: disk::Pointer, alloc: mem::Alloc) -> u64 fails StoreError uses wait {
-    if not pointer.by_item {
-        return pointer.target
-    }
-    return match attempt await mut self.index.item_entry(device, item: pointer.target, alloc) {
-        Ok(Some(entry)) => entry.address
-        Ok(None) => 0
-        Err(failure) => fail StoreError.of_tree(take failure)
-    }
-} Store.address_of
-
-/// Checks both superblocks and rewrites a damaged copy from the valid one.
-fn Store.scrub_superblocks[D: disk::Device](mut self, device: D, alloc: mem::Alloc) fails StoreError uses wait {
-    let copy_a = try await read_blocks(device, block: disk::SUPERBLOCK_A, count: 1, alloc)
-    let copy_b = try await read_blocks(device, block: disk::SUPERBLOCK_B, count: 1, alloc)
-    let found_a = disk::Superblock.read(copy_a.view())
-    let found_b = disk::Superblock.read(copy_b.view())
-    match found_a {
-        disk::Found.Valid(_) => {
+    let subject = Subject.Blob(rebuilt.id)
+    let pieces = try await mut self.mapped(device, map: rebuilt.map, from: rebuilt.tree.count, limit: KEYS_AT_ONCE, alloc)
+    for piece in pieces {
+        if piece.index != rebuilt.tree.count {
+            break
         }
-        else => try await mut self.guarded_write(device, block: disk::SUPERBLOCK_A, data: self.superblock.to_block(alloc), alloc)
+        mut rebuilt.tree.add(piece.key)
+        mut scrubbing.damage.reaches(Subject.Piece(piece.key), whole: subject, alloc)
     }
-    match found_b {
-        disk::Found.Valid(_) => {
-        }
-        else => try await mut self.guarded_write(device, block: disk::SUPERBLOCK_B, data: self.superblock.to_block(alloc), alloc)
+    scrubbing.read += u64.widen(pieces.len()) * 64
+    if pieces.len() == KEYS_AT_ONCE and pieces[KEYS_AT_ONCE - 1].index + 1 == rebuilt.tree.count {
+        return Some(take rebuilt)
     }
-    try await mut self.guarded_flush(device, alloc)
-} Store.scrub_superblocks
+    scrubbing.blobs += 1
+    if scrubbing.damage.tells_of(subject) {
+        return None
+    }
+    if not (try await mut self.gives_id(device, blob: rebuilt, mut scrubbing, alloc)) {
+        mut scrubbing.damage.add(address: 0, kind: disk::RecordKind.Blob.code(), subject, alloc)
+    }
+    return None
+} Store.rebuild
 
-/// The key of piece `index` whose bytes are `raw`.
-validator fn piece_key_of(raw: Untrusted[Slice[u8]], index: u64) -> Array[u8, 32] {
-    let bytes = raw.inspect()
-    if bytes.len() == 0 or bytes.len() > ident::PIECE_BYTES {
-        return Array[u8, 32].filled(0)
+/// Whether the pieces of the map of `blob` give its id and its size: their keys do when it has two or more, else their bytes.
+fn Store.gives_id[D: disk::Device](
+    mut self,
+    device: D,
+    blob: Rebuilt,
+    mut scrubbing: Scrubbing,
+    alloc: mem::Alloc,
+    ) -> bool fails StoreError uses wait {
+    let piece_bytes = u64.widen(ident::PIECE_BYTES)
+    if blob.tree.count != blob.size / piece_bytes + (blob.size % piece_bytes).min(1) {
+        return false
     }
-    return ident::piece_key(bytes, index)
-} piece_key_of
+    if blob.tree.count == 0 {
+        return ident::HashValue.of_content(b"") == blob.id
+    }
+    if blob.tree.count > 1 {
+        return blob.tree.root() == Some(blob.id)
+    }
+    let bytes = try await mut self.read_piece(device, map: blob.map, index: 0, verify: false, alloc)
+    scrubbing.read += blob.size
+    return content_gives(bytes.view(), id: blob.id)
+} Store.gives_id
+
+/// Whether the bytes `raw` have the hash `id`.
+validator fn content_gives(raw: Untrusted[Slice[u8]], id: ident::HashValue) -> bool {
+    return ident::HashValue.of_content(raw.inspect()) == id
+} content_gives
+
+/// Verifies the next records of stream entries.
+fn Store.scrub_runs[D: disk::Device](mut self, device: D, mut scrubbing: Scrubbing, alloc: mem::Alloc) -> bool fails StoreError uses wait {
+    let reading = try await mut self.entries_on(device, kind: KIND_STREAM_RUN, from: scrubbing.from.view(), limit: ENTRIES_AT_ONCE, alloc)
+    for leaf in reading.entries {
+        scrubbing.from = key_after(leaf.key.view(), alloc)
+        if leaf.key.view().u64_be(9) == 0 {
+            continue
+        }
+        let run = try decode_stream_run(leaf.value.view(), alloc)
+        let Some(pointer) = disk::Pointer.of_bytes(run.record.view()) else {
+            fail StoreError.Corrupt
+        }
+        scrubbing.records += 1
+        discard try await mut self.verified(device, mut scrubbing, pointer, subject: Subject.Stream(leaf.key.view().u64_be(1)), alloc)
+        if scrubbing.read >= STEP_BYTES {
+            return false
+        }
+    }
+    return mut scrubbing.go_on(take reading.next)
+} Store.scrub_runs
+
+/// Verifies the records of the next commits.
+fn Store.scrub_commits[D: disk::Device](mut self, device: D, mut scrubbing: Scrubbing, alloc: mem::Alloc) -> bool fails StoreError uses wait {
+    let reading = try await mut self.entries_on(device, kind: KIND_COMMIT, from: scrubbing.from.view(), limit: ENTRIES_AT_ONCE, alloc)
+    for leaf in reading.entries {
+        scrubbing.from = key_after(leaf.key.view(), alloc)
+        let commit = (try decode_commit_entry(leaf.value.view(), alloc)).retained()
+        let Some(pointer) = commit.record else {
+            continue
+        }
+        scrubbing.records += 1
+        discard try await mut self.verified(device, mut scrubbing, pointer, subject: Subject.Commit(leaf.key.view().u64_be(1)), alloc)
+        if scrubbing.read >= STEP_BYTES {
+            return false
+        }
+    }
+    return mut scrubbing.go_on(take reading.next)
+} Store.scrub_commits
+
+/// Verifies both superblocks, then the next blocks of both copies of the keyring, those that do not hold what the engine does being rewritten and counted as damage.
+fn Store.scrub_copies[D: disk::Device](mut self, device: D, mut scrubbing: Scrubbing, alloc: mem::Alloc) -> bool fails StoreError uses wait {
+    if scrubbing.block == 0 {
+        for address in try await mut self.mend_superblocks(device, alloc) {
+            mut scrubbing.damage.add(address, kind: 0, subject: Subject.Structure, alloc)
+        }
+    }
+    let count = (disk::KEYRING_BLOCKS - scrubbing.block).min(COPIES_AT_ONCE)
+    for address in try await mut self.mend_keyring(device, base: scrubbing.block, count, alloc) {
+        mut scrubbing.damage.add(address, kind: 0, subject: Subject.Structure, alloc)
+    }
+    scrubbing.read += u64.widen(count) * 2 * u64.widen(disk::BLOCK_BYTES)
+    scrubbing.block += count
+    return scrubbing.block >= disk::KEYRING_BLOCKS
+} Store.scrub_copies

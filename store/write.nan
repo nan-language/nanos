@@ -1,6 +1,6 @@
 //! Writing node entries: each change recorded with the entry it replaced, for a failed commit to undo, and as a log write, for replay to redo; a dir deleted or replaced takes what it held with it, and the ancestors of what a commit changed take its number as their subtree version.
 
-/// What a commit has done so far: the entries and catalog entries it replaced, its log writes with the path change each makes, its catalog writes, the value records and stream runs to log, the streams it appended to, the ancestors of what it changed, and whether it changed a versioned node or hit a write conflict.
+/// What a commit has done so far: the entries and catalog entries it replaced, its log writes with the path change each makes, its catalog writes, the value records and stream runs to log, the streams it changed, the ancestors of what it changed, and whether it changed a versioned node or hit a write conflict.
 pkg struct Staged {
     pkg undo: mem::List[Undo]
     pkg catalog_undo: mem::List[CatalogWrite]
@@ -9,6 +9,7 @@ pkg struct Staged {
     pkg catalog: mem::List[CatalogWrite]
     pkg values: mem::List[PendingValue]
     pkg runs: mem::List[PendingRun]
+    pkg additions: mem::List[Addition]
     pkg streams: mem::List[Place]
     pkg ancestors: mem::List[Ancestor]
     pkg secrets: mem::List[u64]
@@ -44,7 +45,7 @@ pkg struct Ancestor {
 } Ancestor
 
 pkg fn Staged.empty(alloc: mem::Alloc) -> Staged {
-    return Staged(undo: mem::List.empty(alloc), catalog_undo: mem::List.empty(alloc), writes: mem::List.empty(alloc), changes: mem::List.empty(alloc), catalog: mem::List.empty(alloc), values: mem::List.empty(alloc), runs: mem::List.empty(alloc), streams: mem::List.empty(alloc), ancestors: mem::List.empty(alloc), secrets: mem::List.empty(alloc), recorded: false, conflict: false)
+    return Staged(undo: mem::List.empty(alloc), catalog_undo: mem::List.empty(alloc), writes: mem::List.empty(alloc), changes: mem::List.empty(alloc), catalog: mem::List.empty(alloc), values: mem::List.empty(alloc), runs: mem::List.empty(alloc), additions: mem::List.empty(alloc), streams: mem::List.empty(alloc), ancestors: mem::List.empty(alloc), secrets: mem::List.empty(alloc), recorded: false, conflict: false)
 } Staged.empty
 
 /// Sets the entry at `place`, recording what it replaced and the log write, and gives the entry it replaced; a change to a versioned node makes the commit recorded.
@@ -75,6 +76,8 @@ pkg fn Store.change_entry[D: disk::Device](
     if versioned and place.tree == TREE_VERSIONED {
         staged.recorded = true
     }
+    try await mut self.list_expiry(device, place, former: expiry_of(old), expires: expiry_of(written), mut staged, alloc)
+    mut staged.note_stream(place, entry: written, alloc)
     let held = held_dir(old, tree: place.tree, alloc)
     let kept = held_dir(written, tree: place.tree, alloc)
     let change: u8 = match written {
@@ -91,6 +94,37 @@ pkg fn Store.change_entry[D: disk::Device](
     }
     return old
 } Store.change_entry
+
+/// When a node expires, 0 for never or no node.
+fn expiry_of(entry: Option[NodeEntry]) -> i64 {
+    return match entry {
+        Some(held) => held.expires
+        None => 0
+    }
+} expiry_of
+
+/// Notes the stream a commit writes at `place`, unless it is the one noted last.
+fn Staged.note_stream(mut self, place: Place, entry: Option[NodeEntry], alloc: mem::Alloc) {
+    let Some(written) = entry else {
+        return
+    }
+    let Content.Stream(id: _, declaration: _, next: _, entries: _, bytes: _) = written.content else {
+        return
+    }
+    let count = self.streams.len()
+    if count == 0 or not self.streams[count - 1].same(place) {
+        mut self.streams.push(place.copied(alloc))
+    }
+} Staged.note_stream
+
+/// The entry at `place`, `None` where the tree holds none.
+pkg fn Store.entry_at[D: disk::Device](mut self, device: D, place: Place, alloc: mem::Alloc) -> Option[NodeEntry] fails StoreError uses wait {
+    let key = entry_key(place.dir, name: place.name.view(), alloc)
+    let Some(bytes) = try await mut self.tree_get(device, root: self.root_at(place.head, tree: place.tree), key: key.view(), alloc) else {
+        return None
+    }
+    return Some(try NodeEntry.decode_from(bytes.view(), alloc))
+} Store.entry_at
 
 /// Puts `entry` at `place`, or removes the entry there for `None`, counting the references of both, and gives the entry replaced.
 pkg fn Store.put_entry[D: disk::Device](
@@ -147,10 +181,7 @@ pkg fn Store.delete_held[D: disk::Device](
                 break
             }
             for leaf in leaves {
-                let Some(name) = leaf.key.view().split_at(8) else {
-                    continue
-                }
-                let place = Place(head: head, tree: emptied.tree, dir: emptied.dir, name: copied_bytes(name.tail, alloc))
+                let place = Place(head: head, tree: emptied.tree, dir: emptied.dir, name: child_name(leaf.key.view(), alloc))
                 let old = try await mut self.put_entry(device, place: place.copied(alloc), entry: None, alloc)
                 let held = held_dir(old, tree: emptied.tree, alloc)
                 mut staged.undo.push(Undo(place: take place, entry: take old))
@@ -196,11 +227,28 @@ pkg fn Store.stage_catalog[D: disk::Device](
     mut staged: Staged,
     alloc: mem::Alloc,
     ) fails StoreError uses wait {
-    let old = try await mut self.catalog_get(device, key, alloc)
-    try await mut self.catalog_put(device, key, value, alloc)
-    mut staged.catalog_undo.push(CatalogWrite(key: copied_bytes(key, alloc), value: take old))
+    try await mut self.derive_catalog(device, key, value: Some(copied_bytes(value, alloc)), mut staged, alloc)
     mut staged.catalog.push(CatalogWrite(key: copied_bytes(key, alloc), value: Some(copied_bytes(value, alloc))))
 } Store.stage_catalog
+
+/// Writes, or removes for `None`, a catalog entry that follows from what a commit writes, as replay makes it again, recording what it replaced.
+pkg fn Store.derive_catalog[D: disk::Device](
+    mut self,
+    device: D,
+    key: Slice[u8],
+    take value: Option[mem::Bytes],
+    mut staged: Staged,
+    alloc: mem::Alloc,
+    ) fails StoreError uses wait {
+    let old = try await mut self.catalog_get(device, key, alloc)
+    match value {
+        Some(bytes) => try await mut self.catalog_put(device, key, value: bytes.view(), alloc)
+        None => {
+            discard try await mut self.catalog_remove(device, key, alloc)
+        }
+    }
+    mut staged.catalog_undo.push(CatalogWrite(key: copied_bytes(key, alloc), value: take old))
+} Store.derive_catalog
 
 /// Records the first `count` of `ancestors`, the entries above a node a commit changed in its tree, for their subtree versions to take the commit's number; `children_changed` for the node's parent when the node was added or removed.
 pkg fn Staged.touch(
@@ -244,12 +292,11 @@ pkg fn Store.update_ancestors[D: disk::Device](
         mut touched.push(take ancestor)
     }
     for ancestor in touched {
-        let root = self.root_at(ancestor.place.head, tree: ancestor.place.tree)
-        let key = entry_key(ancestor.place.dir, name: ancestor.place.name.view(), alloc)
-        let Some(bytes) = try await mut self.tree_get(device, root, key: key.view(), alloc) else {
+        let held = try await mut self.entry_at(device, place: ancestor.place, alloc)
+        let Some(current) = held else {
             continue
         }
-        var entry = try NodeEntry.decode_from(bytes.view(), alloc)
+        var entry = current
         entry.subtree = number
         entry.hash = None
         if ancestor.children_changed {

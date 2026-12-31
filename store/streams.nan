@@ -36,12 +36,14 @@ pkg fn Store.append_entries[D: disk::Device](
         mut run.push(StreamEntry(seq: next + u64.widen(run.len()), time: writing.now, value: take bytes))
     }
     let appended = u64.widen(run.len())
+    match ident::Path.of_segments(segments, alloc) {
+        Some(path) => mut staged.additions.push(Addition(path: take path, seq: next))
+        None => fail StoreError.Corrupt
+    }
     mut staged.runs.push(PendingRun(stream: id, earliest: next, entries: take run, agent: writing.agent))
-    mut staged.streams.push(found.place.copied(alloc))
     var entry = try found.entry.copied(alloc)
     entry.origins = try await mut self.joined_origins(device, held: entry.origins, added: writing.origins, mut staged, alloc)
     entry.content = Content.Stream(id: id, declaration: copied_bytes(declared.view(), alloc), next: next + appended, entries: count + appended, bytes: size + added)
-    mut self.tended.push(Tended(place: found.place.copied(alloc), expires: 0))
     discard try await mut self.change_entry(device, place: found.place.copied(alloc), entry: Some(take entry), versioned: false, mut staged, alloc)
 } Store.append_entries
 
@@ -74,11 +76,10 @@ pkg fn Store.trim_stream[D: disk::Device](
     let id = try await mut self.own_stream(device, place: found.place, id: shared, writing, mut staged, alloc)
     var entry = try found.entry.copied(alloc)
     entry.content = Content.Stream(id: id, declaration: copied_bytes(declared.view(), alloc), next: next, entries: count - (cut - earliest), bytes: size.saturating_sub(dropped))
-    mut self.tended.push(Tended(place: found.place.copied(alloc), expires: 0))
     discard try await mut self.change_entry(device, place: found.place.copied(alloc), entry: Some(take entry), versioned: false, mut staged, alloc)
 } Store.trim_stream
 
-/// The entries of the stream at `path` of `branch` from sequence number `from` on, at most `limit`, and the count of those requested already dropped.
+/// The entries of the stream at `path` of `branch` from sequence number `from` on, at most `limit` and `MOST_LISTED`, and none after `PAGE_BYTES` of values, and the count of those requested already dropped.
 pub fn Store.read_stream[D: disk::Device](
     mut self,
     device: D,
@@ -99,24 +100,32 @@ pub fn Store.read_stream[D: disk::Device](
         fail StoreError.Kind
     }
     let earliest = next - count
-    let start = match from > earliest {
-        true => from
-        false => earliest
-    }
-    var read = StreamRead(entries: mem::List.empty(alloc), lost: earliest.saturating_sub(from))
-    let runs = try await mut self.runs_of(device, stream: id, alloc)
-    for run in runs {
-        if run.earliest + u64.widen(run.run.count) <= start {
-            continue
+    let most = page_of(limit)
+    var bytes: u64 = 0
+    var read = StreamRead(entries: mem::List.empty(alloc), lost: earliest.saturating_sub(from), next: None)
+    var start = from.max(earliest)
+    while start < next and read.next.is_none() {
+        let runs = try await mut self.runs_from(device, stream: id, earliest: start, limit: RUNS_AT_ONCE, alloc)
+        if runs.len() == 0 {
+            break
         }
-        let held = try await mut self.run_entries(device, run: run.run, alloc)
-        for entry in take held {
-            if entry.seq >= start and entry.seq < next and read.entries.len() < usize.widen(limit) {
+        for run in runs {
+            let held = try await mut self.run_entries(device, run: run.run, alloc)
+            for entry in take held {
+                if entry.seq < start or entry.seq >= next {
+                    continue
+                }
+                if read.entries.len() >= most or bytes >= PAGE_BYTES {
+                    read.next = Some(entry.seq)
+                    break
+                }
+                bytes += u64.widen(entry.value.len())
                 mut read.entries.push(take entry)
             }
-        }
-        if read.entries.len() >= usize.widen(limit) {
-            break
+            if read.next.is_some() {
+                break
+            }
+            start = run.earliest + u64.widen(run.run.count)
         }
     }
     return read
@@ -143,10 +152,11 @@ pub fn Store.next_seq[D: disk::Device](
     return next
 } Store.next_seq
 
-/// What a stream read gives: entries in sequence order, and how many requested were already dropped.
+/// What a stream read gives: entries in sequence order, how many requested were already dropped, and the sequence number of the first entry after those given, `None` at the stream's end.
 pub closed struct StreamRead derives Render, Encode {
     pub entries: mem::List[StreamEntry]
     pub lost: u64
+    pub next: Option[u64]
 } StreamRead
 
 /// A run of a stream: its earliest sequence number and its catalog entry.
@@ -178,19 +188,76 @@ pkg fn Store.log_run(mut self, run: PendingRun, time: i64, alloc: mem::Alloc) ->
     return CatalogWrite(key: run_key(run.stream, earliest: run.earliest, alloc), value: Some(wire_of(entry, alloc)))
 } Store.log_run
 
-/// The runs of stream `stream` in sequence order.
-pkg fn Store.runs_of[D: disk::Device](mut self, device: D, stream: u64, alloc: mem::Alloc) -> mem::List[Run] fails StoreError uses wait {
-    let start = run_key(stream, earliest: 1, alloc)
+/// The runs of stream `stream` in sequence order, at most `limit`, from the one holding sequence number `earliest` on, or from the first after it when none does.
+pkg fn Store.runs_from[D: disk::Device](
+    mut self,
+    device: D,
+    stream: u64,
+    earliest: u64,
+    limit: usize,
+    alloc: mem::Alloc,
+    ) -> mem::List[Run] fails StoreError uses wait
+    requires earliest > 0
+{
     var prefix = run_key(stream, earliest: 0, alloc)
     mut prefix.truncate(9)
-    let leaves = try await mut self.tree_scan(device, root: self.catalog, prefix: prefix.view(), from: start.view(), limit: 0xFFFF_FFFF, alloc)
+    var start = run_key(stream, earliest, alloc)
+    if earliest > 1 {
+        let before = try await mut self.tree_scan_back(device, root: self.catalog, prefix: prefix.view(), below: run_key(stream, earliest: earliest.saturating_add(1), alloc).view(), limit: 1, alloc)
+        for leaf in before {
+            let held = leaf.key.view().u64_be(9)
+            if held > 0 {
+                let run = try decode_stream_run(leaf.value.view(), alloc)
+                if held + u64.widen(run.count) > earliest {
+                    start = run_key(stream, earliest: held, alloc)
+                }
+            }
+        }
+    }
+    let leaves = try await mut self.tree_scan(device, root: self.catalog, prefix: prefix.view(), from: start.view(), limit, alloc)
     var runs = mem::List[Run].empty(alloc)
     for leaf in leaves {
         let run = try decode_stream_run(leaf.value.view(), alloc)
         mut runs.push(Run(earliest: leaf.key.view().u64_be(9), run: take run))
     }
     return runs
-} Store.runs_of
+} Store.runs_from
+
+/// Drops a run of stream `stream`: its catalog entry, and its record's bytes.
+pkg fn Store.drop_run[D: disk::Device](
+    mut self,
+    device: D,
+    stream: u64,
+    run: Run,
+    alloc: mem::Alloc,
+    ) fails StoreError uses wait {
+    discard try await mut self.catalog_remove(device, key: run_key(stream, earliest: run.earliest, alloc).view(), alloc)
+    if run.run.agent {
+        mut self.count_bytes(history: 0, agents: 0 - i64.widen(run.run.bytes))
+    }
+    let Some(pointer) = disk::Pointer.of_bytes(run.run.record.view()) else {
+        return
+    }
+    mut self.log.release(pointer.target, length: pointer.length)
+} Store.drop_run
+
+/// What sequence number 0 of stream `stream` keeps.
+pkg fn Store.stream_head[D: disk::Device](mut self, device: D, stream: u64, alloc: mem::Alloc) -> StreamHead fails StoreError uses wait {
+    let Some(held) = try await mut self.catalog_get(device, key: run_key(stream, earliest: 0, alloc).view(), alloc) else {
+        return StreamHead(heads: 0, due: 0)
+    }
+    return try decode_stream_head(held.view(), alloc)
+} Store.stream_head
+
+pkg fn Store.put_stream_head[D: disk::Device](
+    mut self,
+    device: D,
+    stream: u64,
+    head: StreamHead,
+    alloc: mem::Alloc,
+    ) fails StoreError uses wait {
+    try await mut self.catalog_put(device, key: run_key(stream, earliest: 0, alloc).view(), value: wire_of(head, alloc).view(), alloc)
+} Store.put_stream_head
 
 /// The entries a run's stream record holds.
 pkg fn Store.run_entries[D: disk::Device](mut self, device: D, run: StreamRun, alloc: mem::Alloc) -> mem::List[StreamEntry] fails StoreError uses wait {
@@ -214,20 +281,27 @@ fn Store.entry_bytes_between[D: disk::Device](
     alloc: mem::Alloc,
     ) -> u64 fails StoreError uses wait {
     var total: u64 = 0
-    let runs = try await mut self.runs_of(device, stream, alloc)
-    for run in runs {
-        let end = run.earliest + u64.widen(run.run.count)
-        if end <= from or run.earliest >= to {
-            continue
+    var at = from
+    while at < to {
+        let runs = try await mut self.runs_from(device, stream, earliest: at, limit: RUNS_AT_ONCE, alloc)
+        if runs.len() == 0 {
+            break
         }
-        if run.earliest >= from and end <= to {
-            total += u64.widen(run.run.bytes)
-            continue
-        }
-        let entries = try await mut self.run_entries(device, run: run.run, alloc)
-        for entry in entries {
-            if entry.seq >= from and entry.seq < to {
-                total += u64.widen(entry.value.len())
+        for run in runs {
+            let end = run.earliest + u64.widen(run.run.count)
+            if run.earliest >= to {
+                return total
+            }
+            at = end
+            if run.earliest >= from and end <= to {
+                total += u64.widen(run.run.bytes)
+                continue
+            }
+            let entries = try await mut self.run_entries(device, run: run.run, alloc)
+            for entry in entries {
+                if entry.seq >= from and entry.seq < to {
+                    total += u64.widen(entry.value.len())
+                }
             }
         }
     }
@@ -295,24 +369,30 @@ fn Store.own_stream[D: disk::Device](
     }
     let copy = self.counters.stream
     self.counters.stream += 1
-    for run in try await mut self.runs_of(device, stream: id, alloc) {
-        let entries = try await mut self.run_entries(device, run: run.run, alloc)
-        mut staged.runs.push(PendingRun(stream: copy, earliest: run.earliest, entries: take entries, agent: run.run.agent))
+    var at: u64 = 1
+    loop {
+        let runs = try await mut self.runs_from(device, stream: id, earliest: at, limit: RUNS_AT_ONCE, alloc)
+        for run in runs {
+            let entries = try await mut self.run_entries(device, run: run.run, alloc)
+            at = run.earliest + u64.widen(entries.len())
+            mut staged.runs.push(PendingRun(stream: copy, earliest: run.earliest, entries: take entries, agent: run.run.agent))
+        }
+        if runs.len() < RUNS_AT_ONCE {
+            return copy
+        }
     }
-    return copy
 } Store.own_stream
 
 /// Frees the runs of stream `id`, which no head reaches any more, and its count of what heads reach.
 pkg fn Store.free_stream[D: disk::Device](mut self, device: D, id: u64, alloc: mem::Alloc) fails StoreError uses wait {
-    for run in try await mut self.runs_of(device, stream: id, alloc) {
-        discard try await mut self.catalog_remove(device, key: run_key(id, earliest: run.earliest, alloc).view(), alloc)
-        if run.run.agent {
-            mut self.count_bytes(history: 0, agents: 0 - i64.widen(run.run.bytes))
+    loop {
+        let runs = try await mut self.runs_from(device, stream: id, earliest: 1, limit: RUNS_AT_ONCE, alloc)
+        for run in runs {
+            try await mut self.drop_run(device, stream: id, run, alloc)
         }
-        let Some(pointer) = disk::Pointer.of_bytes(run.run.record.view()) else {
-            continue
+        if runs.len() < RUNS_AT_ONCE {
+            break
         }
-        mut self.log.release(pointer.target, bytes: u64.widen(disk::record_span(pointer.length)))
     }
     discard try await mut self.catalog_remove(device, key: run_key(id, earliest: 0, alloc).view(), alloc)
 } Store.free_stream

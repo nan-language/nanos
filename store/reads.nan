@@ -1,164 +1,244 @@
-//! Reads at a branch's head: a node, a dir's children in order, their count and bytes from the index's subtree totals, and a range of children with their values.
+//! Reads of nodes at a branch's head or as of a commit of its line: a node, a dir's children in order, their count and bytes from the index's subtree totals, and a range of children with their values.
 
-/// The node at `path` of the head of `branch`.
+/// The most children a listing or a scan gives, and the most entries a read of a stream.
+const MOST_LISTED: usize = 1_024
+
+/// The bytes of values from which a scan gives no further child and a read of a stream no further entry, and the most a read of a blob gives.
+pkg const PAGE_BYTES: u64 = 1_048_576
+
+/// A node a read found: its entry, the tree that holds it and the snapshot it is read through.
+pkg struct Seen {
+    pkg snapshot: Snapshot
+    pkg tree: u8
+    pkg entry: NodeEntry
+} Seen
+
+/// The node at `path` of `branch` at its head, once what is due was visited, or as of the commit `at`: a retained one of its line, or, for a node but a dir, the one that wrote the node the head holds.
+pkg fn Store.seen[D: disk::Device](
+    mut self,
+    device: D,
+    branch: Str,
+    path: ident::Path,
+    at: Option[ident::CommitId],
+    now: ident::WallTime,
+    alloc: mem::Alloc,
+    ) -> Seen fails StoreError uses wait {
+    let head = try self.head_named(branch)
+    let segments = path.segments(alloc)
+    let present = attempt await mut self.present(device, head, segments: segments.view(), now, alloc)
+    let latest = self.heads[head].branch.head
+    let asked = at.value_or(latest)
+    if asked == latest {
+        return match present {
+            Ok(found) => found
+            Err(failure) => fail failure
+        }
+    }
+    match first present {
+        Ok(found) => {
+            if found.entry.version == asked.number and found.entry.kind != NodeKind.Dir.code() {
+                return found
+            }
+        }
+        Err(StoreError.Cancelled(cancelled)) => fail StoreError.Cancelled(take cancelled)
+        Err(_) => {
+        }
+    }
+    let snapshot = try await mut self.snapshot(device, head, at: asked.number, alloc)
+    let Some(entry) = try await mut self.snapshot_resolve(device, snapshot, segments: segments.view(), alloc) else {
+        fail StoreError.NotFound
+    }
+    return Seen(snapshot: take snapshot, tree: TREE_VERSIONED, entry: take entry)
+} Store.seen
+
+/// The node `segments` name at the head of the branch at `head`, once what is due was visited as far as it can be read.
+fn Store.present[D: disk::Device](
+    mut self,
+    device: D,
+    head: usize,
+    segments: Slice[mem::Bytes],
+    now: ident::WallTime,
+    alloc: mem::Alloc,
+    ) -> Seen fails StoreError uses wait {
+    if not self.read_only {
+        match first attempt await mut self.tend(device, now, alloc) {
+            Ok(_) => {
+            }
+            Err(StoreError.Cancelled(cancelled)) => fail StoreError.Cancelled(take cancelled)
+            Err(_) => {
+            }
+        }
+    }
+    var resolution = try await mut self.resolve(device, head, segments, now, alloc)
+    if not resolution.exists() {
+        fail StoreError.NotFound
+    }
+    let Some(found) = mut resolution.found.pop() else {
+        fail StoreError.NotFound
+    }
+    let Found(place: place, entry: entry) = found
+    return Seen(snapshot: self.view_of(head, tree: place.tree, alloc), tree: place.tree, entry: take entry)
+} Store.present
+
+/// The dir the node is, where its children lie; `store.kind` for any other node.
+fn Seen.children(self, alloc: mem::Alloc) -> ChildDir fails StoreError {
+    let children = try child_dir(self.entry, tree: self.tree, alloc)
+    if children.dir == 0 {
+        fail StoreError.Kind
+    }
+    return children
+} Seen.children
+
+/// The window of the children of dir `children` named from `from` on and before `to`, in the dir's order.
+fn window_of(children: ChildDir, from: Option[text::String], to: Option[text::String], alloc: mem::Alloc) -> Window {
+    var window = Window.of(children, alloc)
+    match from {
+        Some(name) => {
+            window.low = entry_key(children.dir, name: name.as_bytes(), alloc)
+        }
+        None => {
+        }
+    }
+    match to {
+        Some(name) => {
+            window.high = entry_key(children.dir, name: name.as_bytes(), alloc)
+        }
+        None => {
+        }
+    }
+    return window
+} window_of
+
+/// The node at `path` of `branch`, at its head or as of the commit `at`; `store.erased` for an erased secret.
 pub fn Store.get[D: disk::Device](
     mut self,
     device: D,
     branch: Str,
     path: ident::Path,
+    at: Option[ident::CommitId],
     now: ident::WallTime,
     alloc: mem::Alloc,
     ) -> Node fails StoreError uses wait {
-    let head = try self.head_named(branch)
-    let segments = path.segments(alloc)
-    let resolution = try await mut self.resolve(device, head, segments: segments.view(), now, alloc)
-    let Some(found) = resolution.node() else {
-        fail StoreError.NotFound
+    let seen = try await mut self.seen(device, branch, path, at, now, alloc)
+    if seen.entry.secret != 0 {
+        discard try self.seed_of(seen.entry.secret)
     }
-    return try await mut self.node_of(device, found, path: ident::Path(text: text::String.of(path.text.as_str(), alloc)), alloc)
+    return try await mut self.node_of(device, snapshot: seen.snapshot, tree: seen.tree, entry: seen.entry, path: copied_path(path, alloc), alloc)
 } Store.get
 
-/// The children of the dir at `path` of the head of `branch`, after the child named `after`, at most `limit`, in byte order of their names or a numbered dir's numeric order.
+/// The children of the dir at `path` of `branch`, at its head or as of the commit `at`, after the child named `after`, in byte order of their names or a numbered dir's numeric order, at most `limit` and `MOST_LISTED`.
 pub fn Store.list[D: disk::Device](
     mut self,
     device: D,
     branch: Str,
     path: ident::Path,
+    at: Option[ident::CommitId],
     after: Option[text::String],
     limit: u32,
     now: ident::WallTime,
     alloc: mem::Alloc,
     ) -> Listing fails StoreError uses wait {
-    let head = try self.head_named(branch)
-    let segments = path.segments(alloc)
-    let resolution = try await mut self.resolve(device, head, segments: segments.view(), now, alloc)
-    let Some(found) = resolution.node() else {
-        fail StoreError.NotFound
+    let seen = try await mut self.seen(device, branch, path, at, now, alloc)
+    let children = try seen.children(alloc)
+    var window = Window.of(children, alloc)
+    match after {
+        Some(name) => {
+            window.low = key_after(entry_key(children.dir, name: name.as_bytes(), alloc).view(), alloc)
+        }
+        None => {
+        }
     }
-    let declaration = try dir_declaration(found.entry, alloc)
-    let children = try child_dir(found.entry, tree: found.place.tree, alloc)
-    let leaves = try await mut self.children_of(device, head, children, numbered: declaration.numbered, after, now, alloc)
+    let most = page_of(limit)
     var listing = Listing(entries: mem::List.empty(alloc), next: None)
-    for leaf in leaves {
-        if listing.entries.len() >= usize.widen(limit) {
-            listing.next = Some(text_of_name(listing.entries[listing.entries.len() - 1].name.as_bytes(), alloc))
+    for child in try await mut self.children_in(device, snapshot: seen.snapshot, window, limit: most + 1, now_ns: now.utc_ns, alloc) {
+        let count = listing.entries.len()
+        if count >= most {
+            listing.next = Some(text::String.of(listing.entries[count - 1].name.as_str(), alloc))
             break
         }
-        let entry = try NodeEntry.decode_from(leaf.value.view(), alloc)
-        let name = leaf.key.view().split_at(8)
-        let Some(parts) = name else {
-            continue
-        }
-        let size = try await mut self.size_of(device, head, tree: children.tree, entry, alloc)
-        let type = try await mut self.type_name(device, entry, alloc)
-        let origins = try await mut self.origin_labels(device, id: entry.origins, alloc)
-        mut listing.entries.push(Entry(name: text_of_name(parts.tail, alloc), kind: NodeKind.of_code(entry.kind).value_or(NodeKind.Record), version: ident::CommitId(number: entry.version), size: size, type: take type, origins: take origins))
+        let size = try await mut self.size_of(device, snapshot: seen.snapshot, tree: children.tree, entry: child.entry, alloc)
+        let type = try await mut self.type_name(device, entry: child.entry, alloc)
+        let origins = try await mut self.origin_labels(device, id: child.entry.origins, alloc)
+        mut listing.entries.push(Entry(name: text_of_name(child.name.view(), alloc), kind: NodeKind.of_code(child.entry.kind).value_or(NodeKind.Record), version: ident::CommitId(number: child.entry.version), size: size, type: take type, origins: take origins))
     }
     return listing
 } Store.list
 
-/// The count and value bytes of the children of the dir at `path` of the head of `branch` whose names lie from `from` on and, unless `to` is empty, below `to`, by the index's subtree totals.
+/// How many children a read limited to `limit` gives at most: one at least, so that reading on gets further.
+pkg fn page_of(limit: u32) -> usize = usize.widen(limit).max(1).min(MOST_LISTED)
+
+/// The count and value bytes of the children of the dir at `path` of `branch`, at its head or as of the commit `at`, named from `from` on and before `to`, by the index's subtree totals.
 pub fn Store.count[D: disk::Device](
     mut self,
     device: D,
     branch: Str,
     path: ident::Path,
-    from: Str,
-    to: Str,
+    at: Option[ident::CommitId],
+    from: Option[text::String],
+    to: Option[text::String],
     now: ident::WallTime,
     alloc: mem::Alloc,
     ) -> Count fails StoreError uses wait {
-    let head = try self.head_named(branch)
-    let segments = path.segments(alloc)
-    let resolution = try await mut self.resolve(device, head, segments: segments.view(), now, alloc)
-    let Some(found) = resolution.node() else {
-        fail StoreError.NotFound
-    }
-    let children = try child_dir(found.entry, tree: found.place.tree, alloc)
-    if children.dir == 0 {
-        fail StoreError.Kind
-    }
-    let low = entry_key(children.dir, name: from.as_bytes(), alloc)
-    let high = match to.byte_len() == 0 {
-        true => dir_prefix(children.dir + 1, alloc)
-        false => entry_key(children.dir, name: to.as_bytes(), alloc)
-    }
-    let totals = try await mut self.tree_count(device, root: self.root_at(head, tree: children.tree), from: low.view(), to: high.view(), alloc)
+    let seen = try await mut self.seen(device, branch, path, at, now, alloc)
+    let window = window_of(try seen.children(alloc), from, to, alloc)
+    let totals = try await mut self.totals_in(device, snapshot: seen.snapshot, window, alloc)
     return Count(children: totals.count, bytes: totals.bytes)
 } Store.count
 
-/// The children of the dir at `path` of the head of `branch` whose names lie from `from` on and, unless `to` is empty, below `to`, at most `limit`, with their values.
+/// The children of the dir at `path` of `branch`, at its head or as of the commit `at`, named from `from` on and before `to`, with their values: at most `limit` and `MOST_LISTED`, and none after `PAGE_BYTES` of values.
 pub fn Store.scan[D: disk::Device](
     mut self,
     device: D,
     branch: Str,
     path: ident::Path,
-    from: Str,
-    to: Str,
+    at: Option[ident::CommitId],
+    from: Option[text::String],
+    to: Option[text::String],
     limit: u32,
     now: ident::WallTime,
     alloc: mem::Alloc,
-    ) -> mem::List[Node] fails StoreError uses wait {
-    let listing = try await mut self.list(device, branch, path, after: None, limit: 0xFFFF_FFFF, now, alloc)
-    var nodes = mem::List[Node].empty(alloc)
-    for entry in listing.entries {
-        let name = entry.name.as_str()
-        if name < from or (to.byte_len() > 0 and name >= to) or nodes.len() >= usize.widen(limit) {
+    ) -> Scanned fails StoreError uses wait {
+    let seen = try await mut self.seen(device, branch, path, at, now, alloc)
+    let children = try seen.children(alloc)
+    let window = window_of(children, from, to, alloc)
+    let most = page_of(limit)
+    var scanned = Scanned(nodes: mem::List.empty(alloc), next: None)
+    var read: u64 = 0
+    for child in try await mut self.children_in(device, snapshot: seen.snapshot, window, limit: most + 1, now_ns: now.utc_ns, alloc) {
+        if scanned.nodes.len() >= most or read >= PAGE_BYTES {
+            scanned.next = Some(text_of_name(child.name.view(), alloc))
+            break
+        }
+        let Some(named) = path.child(child.name.view(), alloc) else {
             continue
         }
-        let Some(child) = path.child(name.as_bytes(), alloc) else {
-            continue
-        }
-        mut nodes.push(try await mut self.get(device, branch, path: child, now, alloc))
+        let node = try await mut self.node_of(device, snapshot: seen.snapshot, tree: children.tree, entry: child.entry, path: take named, alloc)
+        read += bytes_read(node)
+        mut scanned.nodes.push(take node)
     }
-    return nodes
+    return scanned
 } Store.scan
 
-/// The children of a dir as leaves of its tree, after `after`, in byte order or for a numbered dir numeric order, the expired left out.
-fn Store.children_of[D: disk::Device](
-    mut self,
-    device: D,
-    head: usize,
-    children: ChildDir,
-    numbered: bool,
-    after: Option[text::String],
-    now: ident::WallTime,
-    alloc: mem::Alloc,
-    ) -> mem::List[tree::Leaf] fails StoreError uses wait {
-    let prefix = dir_prefix(children.dir, alloc)
-    let leaves = try await mut self.tree_scan(device, root: self.root_at(head, tree: children.tree), prefix: prefix.view(), from: prefix.view(), limit: 0xFFFF_FFFF, alloc)
-    var kept = mem::List[tree::Leaf].empty(alloc)
-    for leaf in take leaves {
-        let entry = try NodeEntry.decode_from(leaf.value.view(), alloc)
-        let Some(parts) = leaf.key.view().split_at(8) else {
-            continue
-        }
-        let visible = entry.expires == 0 or entry.expires > now.utc_ns
-        let past = match after {
-            Some(name) => name_after(parts.tail, after: name.as_bytes(), numbered)
-            None => true
-        }
-        if visible and past {
-            mut kept.push(take leaf)
-        }
+/// How many bytes the value a node was read with has.
+pkg fn bytes_read(node: Node) -> u64 {
+    return match node.value {
+        Some(value) => u64.widen(value.byte_len())
+        None => 0
     }
-    if numbered {
-        mut kept.sort_by(fn(left: tree::Leaf, right: tree::Leaf) => numeric_order(left.key.view(), right: right.key.view()))
-    }
-    return kept
-} Store.children_of
+} bytes_read
 
-/// The node `found` names, with its value when it is a record and its id as its hash when it is a blob.
-pkg fn Store.node_of[D: disk::Device](
+/// The node of `entry`, which lies in `tree`, as `snapshot` shows it: with its value when it is a record that is no secret one, and its id as its hash when it is a blob.
+fn Store.node_of[D: disk::Device](
     mut self,
     device: D,
-    found: Found,
+    snapshot: Snapshot,
+    tree: u8,
+    entry: NodeEntry,
     take path: ident::Path,
     alloc: mem::Alloc,
     ) -> Node fails StoreError uses wait {
-    let entry = found.entry
     let kind = NodeKind.of_code(entry.kind).value_or(NodeKind.Record)
-    let size = try await mut self.size_of(device, head: found.place.head, tree: found.place.tree, entry, alloc)
+    let size = try await mut self.size_of(device, snapshot, tree, entry, alloc)
     var declared: Option[TypeRef] = None
     if entry.type != 0 {
         let id = match entry.declared {
@@ -168,9 +248,6 @@ pkg fn Store.node_of[D: disk::Device](
         declared = Some(try await mut self.type_of(device, id, alloc))
     }
     let secret = entry.secret != 0
-    if secret {
-        discard try self.seed_of(entry.secret)
-    }
     var value: Option[Untrusted[mem::Bytes]] = None
     if kind == NodeKind.Record and not secret {
         value = Some(Untrusted.of(try await mut self.record_bytes(device, entry, alloc)))
@@ -204,11 +281,11 @@ fn plain_size(size: u64, secret: bool) -> u64 {
     return size
 } plain_size
 
-/// The size of the node of `entry`: a record's or blob's bytes, a dir's children or a stream's entries.
+/// The size of the node of `entry`, which lies in `tree`: a record's or blob's bytes, a dir's children as `snapshot` shows them or a stream's entries.
 fn Store.size_of[D: disk::Device](
     mut self,
     device: D,
-    head: usize,
+    snapshot: Snapshot,
     tree: u8,
     entry: NodeEntry,
     alloc: mem::Alloc,
@@ -221,22 +298,24 @@ fn Store.size_of[D: disk::Device](
         }
         Content.Blob(id: _, size: size) => size
         Content.Stream(id: _, declaration: _, next: _, entries: entries, bytes: _) => entries
-        Content.Dir(id: _, declaration: _, digest: _, next: _) => try await mut self.children_count(device, head, tree, entry, alloc)
+        Content.Dir(id: _, declaration: _, digest: _, next: _) => try await mut self.children_count(device, snapshot, tree, entry, alloc)
     }
 } Store.size_of
 
+/// How many children the dir of `entry` has as `snapshot` shows them, 0 for an ephemeral dir as of a past commit.
 fn Store.children_count[D: disk::Device](
     mut self,
     device: D,
-    head: usize,
+    snapshot: Snapshot,
     tree: u8,
     entry: NodeEntry,
     alloc: mem::Alloc,
     ) -> u64 fails StoreError uses wait {
     let children = try child_dir(entry, tree, alloc)
-    let low = dir_prefix(children.dir, alloc)
-    let high = dir_prefix(children.dir + 1, alloc)
-    let totals = try await mut self.tree_count(device, root: self.root_at(head, tree: children.tree), from: low.view(), to: high.view(), alloc)
+    if not snapshot.live and children.tree != TREE_VERSIONED {
+        return 0
+    }
+    let totals = try await mut self.totals_in(device, snapshot, window: Window.of(children, alloc), alloc)
     return totals.count
 } Store.children_count
 
@@ -257,33 +336,6 @@ fn declaration_of(entry: NodeEntry, alloc: mem::Alloc) -> Option[Declaration] fa
         else => None
     }
 } declaration_of
-
-/// Whether the child name `name` comes after `after`, in numeric order in a numbered dir.
-fn name_after(name: Slice[u8], after: Slice[u8], numbered: bool) -> bool {
-    if not numbered {
-        return name > after
-    }
-    return match decimal_value(name) {
-        Some(value) => match decimal_value(after) {
-            Some(bound) => value > bound
-            None => true
-        }
-        None => name > after
-    }
-} name_after
-
-/// The order of two entry keys of a numbered dir by the numbers their names spell.
-fn numeric_order(left: Slice[u8], right: Slice[u8]) -> core::Ordering {
-    return number_of_key(left).cmp(number_of_key(right))
-} numeric_order
-
-/// The number the name of an entry key spells, 0 when it spells none.
-fn number_of_key(key: Slice[u8]) -> u64 {
-    let Some(parts) = key.split_at(8) else {
-        return 0
-    }
-    return decimal_value(parts.tail).value_or(0)
-} number_of_key
 
 /// The text of a child's name.
 fn text_of_name(name: Slice[u8], alloc: mem::Alloc) -> text::String {

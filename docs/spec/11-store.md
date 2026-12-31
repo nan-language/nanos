@@ -38,7 +38,7 @@ Hashes are NaN hash values ([NaN 29 §Hash values](https://github.com/nan-langua
 | stream, ephemeral dir | `stream` or `ephemeral`, LF and the wire bytes of its declaration |
 | other dir | `dir`, LF, the wire bytes of its declaration and its entry digest |
 
-A dir's **entry digest** covers its children in name order. Each child gives an entry hash, of `entry`, LF, its name as wire text, its kind as one byte (1 record, 2 blob, 3 dir, 4 stream) and its hash. A dir without children has the hash of `run` and LF as digest. Otherwise its entry hashes are cut into runs after each hash whose last byte is below 16 and after the last one; each run gives the hash of `run`, LF and its hashes; run hashes are cut the same way, level by level, while more than one remains, and the one left is the digest.
+A dir's **entry digest** covers its children in the order the dir lists them. Each child gives an entry hash, of `entry`, LF, its name as wire text, its kind as one byte (1 record, 2 blob, 3 dir, 4 stream) and its hash. A dir without children has the hash of `run` and LF as digest. Otherwise its entry hashes are cut into runs after each hash whose last byte is below 16 and after the last one; each run gives the hash of `run`, LF and its hashes; run hashes are cut the same way, level by level, while more than one remains, and the one left is the digest.
 
 The **root hash** of a commit is the hash of a dir holding only its `data` and `sys`. The store computes it for branch heads at each [index flush](12-store-format.md#index-flushes) and on request only.
 
@@ -60,8 +60,9 @@ A transaction reads a snapshot, its base, and commits writes atomically to one b
 | `Expire { path, at: Option[WallTime] }` | sets or clears an unversioned node's expiry |
 | `Hold { path, on: bool }` | holds or releases a child of a numbered dir with `keep` |
 | `Trim { path, below: u64 }` | drops a stream's entries below sequence `below` |
+| `Restore { path, from: CommitId }` | brings a node back as the retained commit `from` of the branch's line left it: a secret record under its own key, a dir with all it held, a stream without its entries; a dir or stream the branch still holds takes its former declaration alone |
 
-`Put`, `Make` and `Add` create missing ancestors as dirs with an empty declaration. The store stamps a commit's principal, session or instance, cause, origin set and time from the [`View`](09-authority.md#capability-kinds) and the message header, never from the transaction.
+`Put`, `Make`, `Add` and `Restore` create missing ancestors as dirs with an empty declaration. The store stamps a commit's principal, session or instance, cause, origin set and time from the [`View`](09-authority.md#capability-kinds) and the message header, never from the transaction.
 
 ### Isolation
 
@@ -72,7 +73,7 @@ A transaction reads a snapshot, its base, and commits writes atomically to one b
 
 An `Expect` holds when the node at the head has the version or hash it names, or, for `Absent`, when no node exists; otherwise the commit fails with `conflict.expect`.
 
-A transaction whose request key the store holds for the same principal writes nothing: it returns the commit made under that key when both have the same digest, the hash of `transaction`, LF and the wire encoding of the writes, expectations, plan and intent, and fails with [`request.key-reused`](18-link.md#codes) otherwise. The store keeps, across reboots, the keys that [request keys](14-changes.md#request-keys) keep.
+A transaction whose request key the store holds for the same principal writes nothing: it returns the commit made under that key when both have the same digest, the hash of `transaction`, LF and the wire encoding of the writes, expectations, plan and intent, and fails with [`request.key-reused`](18-link.md#codes) otherwise. The store keeps, across reboots, the keys of the latest 1,024 keyed commits of each session, and of the latest 1,024 each principal makes in no session, for at most 90 days.
 
 ### Limits
 
@@ -108,7 +109,7 @@ For its [origin set](19-oversight.md#origin-sets), `link` supplies a session's t
 
 ## History and retention
 
-A commit is **recorded** when it changes a versioned node: a node below `/sys` or `/data` outside every ephemeral dir. **History** is the retained recorded commits of every branch. A [View](09-authority.md#capability-kinds) reads its branch's versioned nodes as of any retained commit of the branch's [line](#lines); another commit fails with `store.thinned`. An unrecorded commit's metadata goes at the next index flush.
+A commit is **recorded** when it changes a versioned node: a node below `/sys` or `/data` outside every ephemeral dir. **History** is the retained recorded commits of every branch. A [View](09-authority.md#capability-kinds) reads its branch's versioned nodes as of any retained commit of the branch's [line](#lines); another commit fails with `store.thinned`. An unrecorded commit's metadata goes at the next index flush, and while no commit after it was thinned, its number reads as the retained commit before it. A node the head holds, a dir excepted, also reads as of the commit that wrote it, retained or not.
 
 ### Retention
 
@@ -118,13 +119,13 @@ A recorded commit a branch owns is retained when it is a branch head, when a pin
 
 ### Pins
 
-A **pin** holds a commit against thinning: `Pin { commit: CommitId, reason, by: Principal, note: Option[text::String] }`, reason `Generation`, `Approval`, `Plan`, `Branch` or `Explicit`. `boot` pins the commit at which each generation in the boot record was installed ([03-boot.md](03-boot.md#boot-record)); a pending [approval](19-oversight.md#approvals) pins its plan's base, and a running plan its own ([14-changes.md](14-changes.md#preview)); a branch pins its fork commit; principals pin with `pin`. The system removes its pins when their reason ends.
+A **pin** holds a commit against thinning: `Pin { commit: CommitId, reason, by: Principal, note: Option[text::String] }`, reason `Generation`, `Plan { of: CommitId }`, `Branch` or `Explicit`. `boot` pins the commit at which each generation in the boot record was installed ([03-boot.md](03-boot.md#boot-record)); a branch pins its fork commit; principals pin with `pin`. For a [plan](14-changes.md#plan-lifecycle), `link` pins the commit `of`, or the one its number reads as, and the recorded one before it, which a revert restores: the base of the plan's preview while it awaits its approval or its time, and the commit of a span while its window may take it back. The system removes its pins when their reason ends.
 
 ### Thinning
 
-Thinning removes whole commits, with the node versions no retained commit shares, at index flushes and when a write of a principal other than an agent or a child principal needs space, never on a timer. The next retained commit on the branch takes over a thinned commit's changes for diff, revert and history.
+Thinning removes whole commits, with the node versions no retained commit shares, at index flushes and when a write of a principal other than an agent or a child principal needs space, never on a timer. A commit no tier keeps goes once a later flush commit of its branch has reached the same age, and that commit takes over its changes for diff, revert and history.
 
-**Agent bytes** are the bytes added on the authority of [agents and child principals](09-authority.md#principals): the node versions and stream entries their commits write, while a branch head or a retained commit reaches them, and their drafts that no node references. **History bytes** are the live bytes, agent bytes excepted, that only retained commits other than branch heads reach. When history bytes exceed `max_pct` of the capacity, or a write of a principal other than an agent or a child principal needs space the volume lacks, the store thins unpinned commits other than heads, from the oldest, and emits `store.history-thinned`. An agent's or child principal's commit, append or draft append that raises agent bytes above `agent_pct` of the capacity, or needs space the volume lacks, fails with `store.full` and thins nothing. When only pins and heads remain and space still lacks, every commit adding data fails with `store.full` and the store emits `store.writes-refused`; deletes, unpins, erasures and branch deletions still commit.
+**Agent bytes** are the bytes added on the authority of [agents and child principals](09-authority.md#principals): the node versions and stream entries their commits write, while a branch head or a retained commit reaches them, and their drafts that no node references. **History bytes** are the live bytes, agent bytes excepted, that only retained commits other than branch heads reach. When history bytes exceed `max_pct` of the capacity, or a write of a principal other than an agent or a child principal needs space the volume lacks, the store thins the commits other than heads that no pin holds, from the oldest and up to a flush commit at a time, and emits `store.history-thinned`. An agent's or child principal's commit, append or draft append that raises agent bytes above `agent_pct` of the capacity, or needs space the volume lacks, fails with `store.full` and thins nothing. When only pins and heads remain and space still lacks, every commit adding data fails with `store.full` and the store emits `store.writes-refused`; deletes, unpins, erasures and branch deletions still commit.
 
 ## Branches
 
@@ -165,19 +166,19 @@ A merge with conflicts fails with `conflict.merge`, commits nothing, and returns
 
 ## Revert and diff
 
-`revert` writes a commit of kind `Revert` restoring each versioned node a commit changed, inside the [View](09-authority.md#capability-kinds), to its value in the commit's parent on its branch. When a commit after it on the branch changed the same node or field, compared as in a merge, it fails with `conflict.revert` and one `Conflict` per node, writing nothing. Reverting a commit no longer retained fails with `store.thinned`, naming the retained commit holding its changes.
+`revert` writes a commit of kind `Revert` restoring each versioned node a commit changed, inside the [View](09-authority.md#capability-kinds), to its value in the commit's parent on its branch, as `Restore` does for a dir, a stream or a secret record. When a commit after it on the branch changed the same node or field, compared as in a merge, it fails with `conflict.revert` and one `Conflict` per node, writing nothing. Reverting a commit no longer retained fails with `store.thinned`, naming the retained commit holding its changes, as does reverting the oldest one retained; reverting genesis fails with `store.kind`.
 
-`diff` compares a subtree at two points, each a retained commit or a branch head, and returns `Edit { path, change, from: Option[HashValue], to: Option[HashValue], fields: mem::List[FieldEdit] }` in path order: `change` is `Added`, `Removed` or `Changed`, and each `FieldEdit { field: text::String, from: Option[mem::Bytes], to: Option[mem::Bytes] }` holds a differing record field's wire bytes. A dir added, removed or taking the place of a node of another kind gives its own edit, then those of the nodes it holds. It skips every subtree both trees share, so its cost grows with the changes, not the tree.
+`diff` compares a subtree at two points, each a retained commit or a branch head, and returns `Edit { path, change, from: Option[HashValue], to: Option[HashValue], fields: mem::List[FieldEdit] }`: `change` is `Added`, `Removed` or `Changed`, and each `FieldEdit { field: text::String, from: Option[mem::Bytes], to: Option[mem::Bytes] }` holds a differing record field's wire bytes. Edits come in the order dirs list their children. A dir added, removed or taking the place of a node of another kind gives its own edit, then those of the nodes it holds. It skips every subtree both trees share, so its cost grows with the changes, not the tree.
 
 ## Streams
 
-A stream holds entries `StreamEntry { seq: u64, time: WallTime, value: mem::Bytes }`, numbered consecutively from 1, each holding the wire bytes of a value of the stream's type. The store drops entries older than `max_age_s` or beyond `max_bytes`, from the oldest, at appends and index flushes, never on a timer. `read_stream` returns entries from a sequence number on, with `lost` counting requested entries already dropped.
+A stream holds entries `StreamEntry { seq: u64, time: WallTime, value: mem::Bytes }`, numbered consecutively from 1, each holding the wire bytes of a value of the stream's type. The store drops entries older than `max_age_s` or beyond `max_bytes`, from the oldest, at appends, reads and index flushes, never on a timer. `read_stream` returns entries from a sequence number on, with `lost` counting requested entries already dropped.
 
 ## Unversioned nodes
 
 **Unversioned nodes** are the nodes below `/state` ([13-tree.md](13-tree.md#state)), the descendants of an **ephemeral dir**, and the entries of streams. They keep their present value only, survive reboots, and stay out of history, diff, revert, root hashes and every reversibility guarantee: writing one has the reversibility `none` ([14-changes.md](14-changes.md#reversibility)). Reading one at a commit other than its branch's head fails with `store.unversioned`.
 
-A numbered dir with `keep` deletes its lowest-numbered child at each `Add` beyond `count`, and its children older than `age_s`; a held child is neither counted nor deleted. An unversioned node or a branch may carry an **expiry**. A node past its age or expiry is invisible from that moment and removed at the next index flush.
+A numbered dir with `keep` deletes its lowest-numbered child at each `Add` beyond `count`, and its children older than `age_s`; a held child is neither counted nor deleted. An unversioned node or a branch may carry an **expiry**. A node past its age or expiry is invisible from that moment and removed at the next read or index flush.
 
 ## Secret records
 
@@ -197,14 +198,14 @@ For an instance, each `write_all`, `remove` and release of a writing `File` is o
 
 ## The Store protocol
 
-`store` serves the `Store` protocol (requires [N4](22-nan.md#n4)). Each operation arrives through a [`View`](09-authority.md#capability-kinds), whose subtree, branch, rights and as-of apply to every path. Reads need `read` rights; `commit`, `append`, drafts, `revert` and `erase` need `write`; `branch`, `preview`, `on_branch`, `delete_branch`, `keep_branch`, `merge`, `pin`, `unpin`, `scrub` and `gc` need `admin`, `commit_drawing`, `drawn`, `keyed` and `acting` a View writing the nodes their owning operations write, which only base instances hold, `keyring_seed` a View covering `/state/keys`, which only `keys` holds, `take_trial`, `drop_trials` and `upgrade_format` a View writing `/sys/boot`, which only `boot` holds and whose `pin` and `unpin` need no `admin` and concern pins of reason `Generation`, and `encrypt` a View with admin rights over the whole tree, which `console` holds for the [claim](19-oversight.md#claim); a missing right fails with `store.denied`, and a revoked View fails as [revocation](09-authority.md#revocation) states. A read or a `subscribe` that a stop of `store` ends is made once more, which waits for its next start; another operation then fails with `port.server-stopped`.
+`store` serves the `Store` protocol (requires [N4](22-nan.md#n4)). Each operation arrives through a [`View`](09-authority.md#capability-kinds), whose subtree, branch, rights and as-of apply to every path. Reads need `read` rights; `commit`, `append`, drafts, `revert` and `erase` need `write`; `branch`, `preview`, `on_branch`, `delete_branch`, `keep_branch`, `merge`, `pin`, `unpin`, `scrub` and `gc` need `admin`, `commit_drawing`, `drawn`, `keyed` and `acting` a View writing the nodes their owning operations write, which only base instances hold, `keyring_seed` a View covering `/state/keys`, which only `keys` holds, `take_trial`, `drop_trials` and `upgrade_format` a View writing `/sys/boot`, which only `boot` holds and whose `pin` and `unpin` need no `admin` and concern pins of reason `Generation`, as those of `link` do pins of reason `Plan`, and `encrypt` a View with admin rights over the whole tree, which `console` holds for the [claim](19-oversight.md#claim); a missing right fails with `store.denied`, and a revoked View fails as [revocation](09-authority.md#revocation) states. A read or a `subscribe` that a stop of `store` ends is made once more, which waits for its next start; another operation then fails with `port.server-stopped`.
 
 | Operation | Arguments | Result | Failures | Reversibility |
 | --- | --- | --- | --- | --- |
 | `get` | path, at: `Option[CommitId]` | `Node` | `store.not-found`, `store.thinned`, `store.unversioned`, `store.erased`, `store.corrupt` | `none` |
 | `list` | path, at, after: `Option[text::String]`, limit: `u32` | `Listing` | as `get`, `store.kind` | `none` |
 | `count` | path, at, from, to: `Option[text::String]` | `Count { children: u64, bytes: u64 }` | as `list` | `none` |
-| `scan` | path, at, from, to, limit | `mem::List[Node]` with values | as `list` | `none` |
+| `scan` | path, at, from, to, limit | `Scanned { nodes: mem::List[Node], next: Option[text::String] }`, the nodes with their values | as `list` | `none` |
 | `read` | path, at, offset: `u64`, length: `u32`, verify: `bool` | blob bytes, `Untrusted` | as `get`, `store.kind` | `none` |
 | `map` | path, at, offset, length | a read-only mapping ([05-memory.md](05-memory.md#mapped-blobs)) | as `read` | `none` |
 | `draft` | — | a draft id | `store.full` | `none` |
@@ -215,7 +216,7 @@ For an instance, each `write_all`, `remove` and release of a writing `File` is o
 | `drawn` | — | the `mem::List[Draw]` of the commits on the View's preview branch | `store.denied` | `none` |
 | `keyed` | principal: `Principal`, key: `text::String` | the `Committed` of that principal's commit under that [request key](14-changes.md#request-keys), if any | `store.denied` | `none` |
 | `append` | path, entries | the sequence number of the earliest new entry | `store.kind`, `store.too-large`, `store.full`, `schema.*` | `none` |
-| `read_stream` | path, from: `u64`, limit | entries and `lost` | `store.not-found`, `store.kind` | `none` |
+| `read_stream` | path, from: `u64`, limit | `StreamRead { entries: mem::List[StreamEntry], lost: u64, next: Option[u64] }` | `store.not-found`, `store.kind` | `none` |
 | `subscribe` | prefix, since: `CommitId`, port | a subscription id | `store.thinned`, `store.full` | `none` |
 | `unsubscribe` | subscription id | — | `store.not-found` | `none` |
 | `history` | path, before: `Option[CommitId]`, limit | `mem::List[CommitMeta]`, newest to oldest | `store.not-found` | `none` |
@@ -240,11 +241,23 @@ For an instance, each `write_all`, `remove` and release of a writing `File` is o
 | `upgrade_format` | floor: `u32`, the least `store_format` of the generations the boot record names | whether it upgraded | `store.denied` | `recorded` |
 | `encrypt` | — | — | `store.denied`, `store.locked` | `irreversible{actuate}` |
 
-`Node` is `{ path, kind, version: CommitId, subtree: Option[CommitId], declared: Option[TypeRef], hash: Option[HashValue], size: u64, origins: mem::List[OriginLabel], secret: bool, expires: Option[WallTime], declaration: Option[Declaration], value: Option[Untrusted[mem::Bytes]] }` (requires [N29](22-nan.md#n29)); `size` counts bytes, children or entries. `Listing` is `{ entries: mem::List[Entry], next: Option[text::String] }`, `Entry` holding a child's name, kind, version, size and type name. `count` reads the index's subtree counts ([12-store-format.md](12-store-format.md#index-trees)).
+`Node` is `{ path, kind, version: CommitId, subtree: Option[CommitId], declared: Option[TypeRef], hash: Option[HashValue], size: u64, origins: mem::List[OriginLabel], secret: bool, expires: Option[WallTime], declaration: Option[Declaration], value: Option[Untrusted[mem::Bytes]] }` (requires [N29](22-nan.md#n29)); `size` counts bytes, children or entries, and `subtree` is a dir's subtree version. `Listing` is `{ entries: mem::List[Entry], next: Option[text::String] }`, `Entry` holding a child's name, kind, version, size and type name. `count` reads the index's subtree counts ([12-store-format.md](12-store-format.md#index-trees)); its bytes are those of the children's index entries.
 
-A draft is a blob in the making that no node references: `draft_append` adds bytes, `draft_close` computes the blob id, failing with `store.hash-mismatch` when it differs from `expected`, and a `Put` or `Add` references it. A draft unreferenced 1 h after its last append is dropped, as is the one appended to longest ago while the drafts hold more than 16 MiB not yet written to the volume; no draft survives a reboot. Draft and subscription ids are drawn at random, so that only those given one can name what it names. A `read` with `verify` checks the blob id over the bytes it returns; the link and the [egress gate](16-network.md#egress-gate) set it for bytes leaving the machine.
+Each read gives a bounded part, whatever its `limit` or `length`, and says where the next one starts:
 
-`subscribe` sends one-way messages to the [port](07-communication.md#ports) it is given, for commits after `since`: `Changed { subscription, commit: CommitId, paths: mem::List[Path], more: u64 }` per commit changing a node below the prefix, with at most 64 paths and `more` counting the rest; `Appended { subscription, path, seq: u64 }` per stream append; and, once the subscriber's [credit](07-communication.md#credits) is spent, one `Lost { subscription, commits: u64 }` for what it could not send, sent when it has credit again. For a commit made before the subscription, `Changed` names the prefix alone. A subscription the core has no memory for fails with `store.full`. One ends with `unsubscribe`, with its port or its View, as the oldest of an instance that makes a 129th, or at a reboot; a restart of `store` leaves it in place, and the store then tells it of the commits it was not told of. What the store reports to a View names other commits by number only, and only paths inside the View.
+| Read | At most | Its `next` |
+| --- | --- | --- |
+| `list` | 1,024 children | the last child given, which `after` takes |
+| `scan` | 1,024 children, none after 1 MiB of values | the first child not given, which `from` takes |
+| `read_stream` | 1,024 entries, none after 1 MiB of values | the first entry not given, which `from` takes |
+| `read` | 1 MiB | — |
+| `map` | 4 MiB | — |
+
+`from` and `to` bound a numbered dir's children as numbers. A scan gives an erased secret record without a value. Below `/live` and `/history`, a read as of a commit fails with `store.unversioned`; `subtree` is `#0` at each node of `/live` with nodes below it, a record included.
+
+A draft is a blob in the making that no node references: `draft_append` adds bytes, `draft_close` computes the blob id, failing with `store.hash-mismatch` when it differs from `expected`, and a `Put` or `Add` references it. A draft unreferenced 1 h after its last append, by the monotonic clock, is dropped, as is the one appended to longest ago while the drafts take more than 16 MiB of memory, each its bytes not yet in a whole piece and 4 KiB; no draft survives a reboot. Draft and subscription ids are drawn at random, so that only those given one can name what it names. A `read` with `verify` checks the blob id over the bytes it returns; the link and the [egress gate](16-network.md#egress-gate) set it for bytes leaving the machine.
+
+`subscribe` sends one-way messages to the [port](07-communication.md#ports) it is given, for commits after `since`: `Changed { subscription, commit: CommitId, paths: mem::List[Path], more: u64 }` per commit changing a node below the prefix, with at most 64 paths and `more` counting the rest; `Appended { subscription, path, seq: u64 }` per stream append, `seq` its earliest entry; and, once the subscriber's [credit](07-communication.md#credits) is spent, one `Lost { subscription, commits: u64 }` counting the commits it could not tell of whole, sent when it has credit again. Each message carries the cause of its commit. Of the commits made before the subscription, it tells of the latest 64 recorded ones, `Changed` naming the prefix alone. A subscription the core has no memory for fails with `store.full`. One ends with `unsubscribe`, with its port or its View, as the oldest of an instance that makes a 129th, or at a reboot; a restart of `store` leaves it in place, and the store then tells it of the recorded commits it was not told of, and counts the others in a `Lost`. What the store reports to a View names other commits by number only, and only paths inside the View.
 
 ## Events
 

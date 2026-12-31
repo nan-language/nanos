@@ -74,15 +74,27 @@ struct Writing derives Copy {
     next: usize
 } Writing
 
-/// Frees every item no entry names any more, each freeing what it names in turn: a node its children and the values of its leaves, by `values`.
+/// Frees every changed item no entry names any more, each freeing what it names in turn: a node its children and the values of its leaves, by `values`.
 pkg fn Index.free_unnamed[D: disk::Device, V: Values](mut self, device: D, mut values: V, alloc: mem::Alloc) fails TreeFailure uses wait {
+    var waiting = self.changed(alloc)
     loop {
-        let Some(item) = try await mut self.unnamed(device, alloc) else {
+        let Some(item) = mut waiting.pop() else {
             return
         }
-        try await mut self.free_item(device, item, mut values, alloc)
+        if self.changes.contains(item) and (try await mut self.refcount(device, item, alloc)) <= 0 {
+            try await mut self.free_item(device, item, mut values, released: mut waiting, alloc)
+        }
     }
 } Index.free_unnamed
+
+/// The items whose entries change at the next index flush.
+fn Index.changed(self, alloc: mem::Alloc) -> mem::List[u64] {
+    var items = mem::List[u64].empty(alloc)
+    for entry in self.changes.cursor() {
+        mut items.push(entry.key())
+    }
+    return items
+} Index.changed
 
 /// Writes each item's new place and count into the item table, then the item table's dirty nodes, and gives its top node.
 pkg fn Index.write_items[D: disk::Device](
@@ -93,19 +105,15 @@ pkg fn Index.write_items[D: disk::Device](
     time: i64,
     alloc: mem::Alloc,
     ) -> Root fails TreeFailure uses wait {
-    var items = mem::List[u64].empty(alloc)
-    for entry in self.changes.cursor() {
-        mut items.push(entry.key())
-    }
     var none = NoValues()
-    for item in items {
+    for item in self.changed(alloc) {
         let Some(updated) = try await mut self.item_entry(device, item, alloc) else {
             continue
         }
+        let stored = try await mut self.stored_entry(device, item, alloc)
         let Some(change) = mut self.changes.remove(item) else {
             continue
         }
-        let stored = try await mut self.stored_entry(device, item, alloc)
         if change.placed {
             match stored {
                 Some(old) => mut self.stale.push(Retired(address: old.address, length: old.length))
@@ -135,27 +143,13 @@ pkg fn Index.take_stale(mut self, alloc: mem::Alloc) -> mem::List[Retired] {
     }
 } Index.take_stale
 
-/// An item whose count of naming entries has fallen to zero, if any.
-fn Index.unnamed[D: disk::Device](mut self, device: D, alloc: mem::Alloc) -> Option[u64] fails TreeFailure uses wait {
-    var candidates = mem::List[u64].empty(alloc)
-    for entry in self.changes.cursor() {
-        mut candidates.push(entry.key())
-    }
-    for item in candidates {
-        let count = try await mut self.refcount(device, item, alloc)
-        if count <= 0 {
-            return Some(item)
-        }
-    }
-    return None
-} Index.unnamed
-
-/// Frees `item`: removes its entry and retires its records, the one the item table names and the one placed since, and for a node releases its children and the values of its leaves.
+/// Frees `item`: removes its entry and retires its records, the one the item table names and the one placed since, and for a node releases the values of its leaves and its children, added to `released`.
 fn Index.free_item[D: disk::Device, V: Values](
     mut self,
     device: D,
     item: u64,
     mut values: V,
+    mut released: mem::List[u64],
     alloc: mem::Alloc,
     ) fails TreeFailure uses wait {
     let change = self.change_of(item)
@@ -188,6 +182,7 @@ fn Index.free_item[D: disk::Device, V: Values](
     }
     for child in node.children {
         mut self.release(child.node, tree: change.tree, pointer: child.pointer)
+        mut released.push(child.node)
     }
 } Index.free_item
 
@@ -227,7 +222,7 @@ fn Index.write_node(
         discard mut self.keep(tree, id: appended.address, take node)
         return Written(id: appended.address, pointer: appended.pointer)
     }
-    mut self.place(id, address: appended.address, length: appended.pointer.length, kind: disk::RecordKind.Index.code())
+    mut self.place(id, address: appended.address, length: appended.pointer.length, kind: disk::RecordKind.Index.code(), checksum: appended.pointer.checksum)
     mut self.describe(id, tree, agent: false)
     discard mut self.keep(tree, id, take node)
     return Written(id: id, pointer: disk::Pointer(target: id, length: appended.pointer.length, kind: appended.pointer.kind, by_item: true, checksum: appended.pointer.checksum))
@@ -300,9 +295,13 @@ fn Index.first_table_entry[D: disk::Device](mut self, device: D, below: Root, al
 
 /// Applies the changes of what heads reach: a node that heads come to reach, or cease to, adds or removes one referrer that heads reach for each of its children and the values of its leaves, until no node changes.
 pkg fn Index.settle_heads[D: disk::Device, V: Values](mut self, device: D, mut values: V, alloc: mem::Alloc) fails TreeFailure uses wait {
+    var waiting = self.changed(alloc)
     loop {
-        let Some(turn) = try await mut self.next_turn(device, alloc) else {
+        let Some(item) = mut waiting.pop() else {
             return
+        }
+        let Some(turn) = try await mut self.turn_of(device, item, alloc) else {
+            continue
         }
         var change = self.change_of(turn.item)
         change.reaching = match turn.reaches {
@@ -330,6 +329,7 @@ pkg fn Index.settle_heads[D: disk::Device, V: Values](mut self, device: D, mut v
         }
         for child in node.children {
             mut self.reach(child.node, delta)
+            mut waiting.push(child.node)
         }
         discard mut self.keep(tree, id: turn.item, take node)
     }
@@ -342,35 +342,29 @@ struct Turn derives Copy {
     reaches: bool
 } Turn
 
-/// The next changed item whose being reached from heads differs from what its children and values count.
-fn Index.next_turn[D: disk::Device](mut self, device: D, alloc: mem::Alloc) -> Option[Turn] fails TreeFailure uses wait {
-    var items = mem::List[u64].empty(alloc)
-    for entry in self.changes.cursor() {
-        mut items.push(entry.key())
+/// The turn of the changed item `item`, `None` when its being reached from heads is what its children and values count.
+fn Index.turn_of[D: disk::Device](mut self, device: D, item: u64, alloc: mem::Alloc) -> Option[Turn] fails TreeFailure uses wait {
+    let change = self.change_of(item)
+    let stored = try await mut self.stored_entry(device, item, alloc)
+    let stored_heads = match stored {
+        Some(entry) => i64.widen(entry.heads)
+        None => 0
     }
-    for item in items {
-        let change = self.change_of(item)
-        let stored = try await mut self.stored_entry(device, item, alloc)
-        let stored_heads = match stored {
-            Some(entry) => i64.widen(entry.heads)
-            None => 0
-        }
-        let counted = match change.reaching {
-            Reaching.Reaches => true
-            Reaching.Unreached => false
-            Reaching.Stored => stored_heads > 0
-        }
-        let reaches = stored_heads + change.heads > 0
-        if counted != reaches {
-            let tree = match stored {
-                Some(entry) => entry.tree
-                None => 0
-            }
-            return Some(Turn(item: item, tree: tree, reaches: reaches))
-        }
+    let counted = match change.reaching {
+        Reaching.Reaches => true
+        Reaching.Unreached => false
+        Reaching.Stored => stored_heads > 0
     }
-    return None
-} Index.next_turn
+    let reaches = stored_heads + change.heads > 0
+    if counted == reaches {
+        return None
+    }
+    let tree = match stored {
+        Some(entry) => entry.tree
+        None => 0
+    }
+    return Some(Turn(item: item, tree: tree, reaches: reaches))
+} Index.turn_of
 
 /// Counts the change of an item's entry from `before` to `after` in the bytes that only past commits reach and the bytes agents added.
 fn Index.account(mut self, before: Option[ItemEntry], after: Option[ItemEntry]) {

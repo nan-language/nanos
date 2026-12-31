@@ -1,239 +1,16 @@
-//! Blobs: drafts filled piece by piece, each piece stored once by its key, closed into a blob whose id follows from its pieces, and read back piece by piece.
+//! Blobs: each the map of its pieces, a piece stored once by its key whatever maps name it, read back piece by piece; and the maps no blob has, freed a few pieces at a time.
 
-/// The most bytes of a blob.
-const MOST_BLOB_BYTES: u64 = 1_099_511_627_776
+/// How many pieces a step of the upkeep frees at most.
+const FREED_AT_ONCE: usize = 64
 
-/// The nanoseconds a draft lives after its last append.
-const DRAFT_LIFE_NS: i64 = 3_600_000_000_000
+/// How many maps no node reaches are looked at together.
+const LISTED_AT_ONCE: usize = 64
 
-/// The most bytes the drafts hold that no piece holds yet.
-const FILLING_BYTES: usize = 16_777_216
-
-/// A blob in the making: the bytes of its last piece, the keys of the pieces before it, written, its size, the time of its last append, whether an agent or child principal added to it, and its blob once closed, which takes the place of its bytes and keys.
-pkg struct Draft {
-    pkg filling: mem::Bytes
-    pkg keys: mem::List[Array[u8, 32]]
-    pkg size: u64
-    pkg touched: i64
-    pkg closed: Option[ident::HashValue]
-    pkg agent: bool
-} Draft
-
-/// A blob's id and size, as closing its draft gives them.
-pub closed struct Closed derives Copy, Eq, Render, Encode {
-    pub id: ident::HashValue
-    pub size: u64
-} Closed
-
-/// A new draft, numbered `drawn` or, when a draft has that number, the next one none has.
-pub fn Store.draft(mut self, drawn: u64, now: ident::WallTime, alloc: mem::Alloc) -> u64 {
-    var id = drawn
-    while self.drafts.contains(id) {
-        id = id.wrapping_add(1)
-    }
-    let draft = Draft(filling: mem::Bytes.empty(alloc), keys: mem::List.empty(alloc), size: 0, touched: now.utc_ns, closed: None, agent: false)
-    discard mut self.drafts.insert(id, value: take draft)
-    return id
-} Store.draft
-
-/// Appends `bytes` to draft `draft` on `by`'s authority, logging each piece once bytes follow it, after making room for them as a commit would; a failure to log one drops the draft.
-pub fn Store.draft_append[D: disk::Device](
-    mut self,
-    device: D,
-    draft: u64,
-    bytes: Slice[u8],
-    by: ident::Principal,
-    now: ident::WallTime,
-    alloc: mem::Alloc,
-    ) fails StoreError uses wait {
-    let size = try self.open_size(draft)
-    let adding = u64.widen(bytes.len())
-    if size + adding > MOST_BLOB_BYTES {
-        fail StoreError.TooLarge
-    }
-    try self.check_agent_share(adding, principal: by)
-    if self.free_bytes() < adding {
-        try await mut self.make_space(device, adding, principal: by, now, alloc)
-    }
-    let Some(held) = mut self.drafts.remove(draft) else {
-        fail StoreError.NotFound
-    }
-    var filling = held
-    match attempt await mut self.fill(device, draft: mut filling, bytes, now, alloc) {
-        Ok(_) => {
-        }
-        Err(failure) => {
-            discard attempt await mut self.release_draft(device, draft: filling, alloc)
-            fail failure
-        }
-    }
-    filling.agent = filling.agent or adds_agent_bytes(by)
-    filling.touched = now.utc_ns
-    discard mut self.drafts.insert(draft, value: take filling)
-} Store.draft_append
-
-/// The size of the draft `draft`, `store.not-found` unless it is open.
-fn Store.open_size(self, draft: u64) -> u64 fails StoreError {
-    return match first self.drafts.get(draft) {
-        Some(held) if held.closed.is_none() => held.size
-        else => fail StoreError.NotFound
-    }
-} Store.open_size
-
-/// Adds `bytes` to `draft`, logging each piece that bytes follow.
-fn Store.fill[D: disk::Device](
-    mut self,
-    device: D,
-    mut draft: Draft,
-    bytes: Slice[u8],
-    now: ident::WallTime,
-    alloc: mem::Alloc,
-    ) fails StoreError uses wait {
-    draft.size += u64.widen(bytes.len())
-    mut draft.filling.append(bytes)
-    if draft.filling.len() <= ident::PIECE_BYTES {
-        return
-    }
-    let pending = copied_bytes(draft.filling.view(), alloc)
-    var at: usize = 0
-    while pending.len() - at > ident::PIECE_BYTES {
-        let piece = disk::copy_range(pending.view(), at, count: ident::PIECE_BYTES, alloc)
-        try await mut self.store_piece(device, mut draft, piece: piece.view(), now, alloc)
-        at += ident::PIECE_BYTES
-    }
-    draft.filling = disk::copy_range(pending.view(), at, count: pending.len() - at, alloc)
-} Store.fill
-
-/// Closes draft `draft` into its blob, `store.hash-mismatch` when its id differs from `expected`, which drops the draft as any other failure does; the draft holds the blob until a node references it or the draft is dropped.
-pub fn Store.draft_close[D: disk::Device](
-    mut self,
-    device: D,
-    draft: u64,
-    expected: Option[ident::HashValue],
-    now: ident::WallTime,
-    alloc: mem::Alloc,
-    ) -> Closed fails StoreError uses wait {
-    let size = try self.open_size(draft)
-    let Some(held) = mut self.drafts.remove(draft) else {
-        fail StoreError.NotFound
-    }
-    var closing = held
-    let id = match attempt await mut self.blob_of(device, draft: mut closing, expected, now, alloc) {
-        Ok(found) => found
-        Err(failure) => {
-            discard attempt await mut self.release_draft(device, draft: closing, alloc)
-            fail failure
-        }
-    }
-    discard mut self.drafts.insert(draft, value: Draft(filling: mem::Bytes.empty(alloc), keys: mem::List.empty(alloc), size: size, touched: closing.touched, closed: Some(id), agent: closing.agent))
-    return Closed(id: id, size: size)
-} Store.draft_close
-
-/// The id of the blob `draft` closes into, its last piece logged and the blob recorded; `store.hash-mismatch` when it differs from `expected`.
-fn Store.blob_of[D: disk::Device](
-    mut self,
-    device: D,
-    mut draft: Draft,
-    expected: Option[ident::HashValue],
-    now: ident::WallTime,
-    alloc: mem::Alloc,
-    ) -> ident::HashValue fails StoreError uses wait {
-    let last = copied_bytes(draft.filling.view(), alloc)
-    if last.len() > 0 {
-        try await mut self.store_piece(device, mut draft, piece: last.view(), now, alloc)
-    }
-    let id = match draft.keys.len() >= 2 {
-        true => ident::HashValue.of_pieces(draft.keys.view(), alloc)
-        false => ident::HashValue.of_content(last.view())
-    }
-    if expected.is_some() and expected != Some(id) {
-        fail StoreError.HashMismatch
-    }
-    try await mut self.store_blob(device, id, draft, now, alloc)
-    return id
-} Store.blob_of
-
-/// Ends the closed drafts whose blobs `writes`, made durable on `branch`, put on `main`; a blob on another branch may go with that branch.
-pkg fn Store.end_drafts(mut self, branch: Str, writes: Slice[LogWrite]) {
-    if branch != "main" {
-        return
-    }
-    for write in writes {
-        let Some(entry) = write.entry else {
-            continue
-        }
-        let Content.Blob(id: id, size: _) = entry.content else {
-            continue
-        }
-        loop {
-            let Some(held) = self.draft_of(id) else {
-                break
-            }
-            let Some(ended) = mut self.drafts.remove(held) else {
-                break
-            }
-            if ended.agent {
-                self.agent_pending += ended.size
-            }
-        }
-    }
-} Store.end_drafts
-
-/// A draft closed into blob `id`, if any.
-pkg fn Store.draft_of(self, id: ident::HashValue) -> Option[u64] {
-    for entry in self.drafts.cursor() {
-        if entry.value().closed == Some(id) {
-            return Some(entry.key())
-        }
-    }
-    return None
-} Store.draft_of
-
-/// Whether an open draft holds piece `index` of key `key`.
-pkg fn Store.drafts_hold(self, index: u64, key: Slice[u8]) -> bool {
-    for entry in self.drafts.cursor() {
-        let draft = entry.value()
-        if index < u64.widen(draft.keys.len()) and draft.keys[usize.widen(index)].view() == key {
-            return true
-        }
-    }
-    return false
-} Store.drafts_hold
-
-/// Drops the drafts unreferenced for an hour after their last append, and while the drafts hold more than `FILLING_BYTES` that no piece holds, the one of them appended to longest ago, freeing the blobs and pieces only they held.
-pub fn Store.drop_drafts[D: disk::Device](mut self, device: D, now: ident::WallTime, alloc: mem::Alloc) fails StoreError uses wait {
-    loop {
-        let Some(due) = self.due_draft(now) else {
-            return
-        }
-        let Some(gone) = mut self.drafts.remove(due) else {
-            return
-        }
-        try await mut self.release_draft(device, draft: gone, alloc)
-    }
-} Store.drop_drafts
-
-/// The draft to drop next, if any.
-fn Store.due_draft(self, now: ident::WallTime) -> Option[u64] {
-    var filling: usize = 0
-    var idle: Option[u64] = None
-    var since: i64 = now.utc_ns
-    for entry in self.drafts.cursor() {
-        let draft = entry.value()
-        if now.utc_ns.saturating_sub(draft.touched) >= DRAFT_LIFE_NS {
-            return Some(entry.key())
-        }
-        if draft.filling.len() > 0 and (idle.is_none() or draft.touched < since) {
-            idle = Some(entry.key())
-            since = draft.touched
-        }
-        filling += draft.filling.len()
-    }
-    return match filling > FILLING_BYTES {
-        true => idle
-        false => None
-    }
-} Store.due_draft
+/// A map no node reaches, and the blob it is that of.
+struct LooseMap derives Copy {
+    number: u64
+    blob: Option[ident::HashValue]
+} LooseMap
 
 /// The bytes from `offset` of the blob at `path` of `branch`, at its head or as of the retained commit `at`, at most `length`, each piece read checked against its key when `verify`.
 pub fn Store.read[D: disk::Device](
@@ -248,19 +25,16 @@ pub fn Store.read[D: disk::Device](
     now: ident::WallTime,
     alloc: mem::Alloc,
     ) -> Untrusted[mem::Bytes] fails StoreError uses wait {
-    let Located(id: id, size: size) = try await mut self.blob_at(device, branch, path, at, now, alloc)
+    let Located(map: map, size: size) = try await mut self.blob_at(device, branch, path, at, now, alloc)
     var out = Untrusted.of(mem::Bytes.empty(alloc))
     if offset >= size {
         return out
     }
-    let end = match size - offset < u64.widen(length) {
-        true => size
-        false => offset + u64.widen(length)
-    }
+    let end = range_end(offset, length, size, most: PAGE_BYTES)
     let piece_bytes = u64.widen(ident::PIECE_BYTES)
     var index = offset / piece_bytes
     while index * piece_bytes < end {
-        let cached = try await mut self.cached_piece(device, id, index, verify, alloc)
+        let cached = try await mut self.cached_piece(device, map, index, verify, alloc)
         let piece = cached.contents()
         let start = index * piece_bytes
         let from = match offset > start {
@@ -283,13 +57,20 @@ pub fn Store.read[D: disk::Device](
     return out
 } Store.read
 
-/// A blob by its id and size.
+/// Where the range of `length` bytes from `offset` of a blob of `size` bytes ends, `most` bytes on at most.
+fn range_end(offset: u64, length: u32, size: u64, most: u64) -> u64
+    requires offset <= size
+{
+    return offset + u64.widen(length).min(most).min(size - offset)
+} range_end
+
+/// A blob by the number of the map of its pieces and its size.
 pkg struct Located derives Copy {
-    pkg id: ident::HashValue
+    pkg map: u64
     pkg size: u64
 } Located
 
-/// The blob at `path` of `branch`, at its head or as of the retained commit `at` of its line, or as of the commit `at` that wrote the node its head holds there, which a merge may have brought from another line.
+/// The blob at `path` of `branch`, at its head or as of the commit `at`.
 pkg fn Store.blob_at[D: disk::Device](
     mut self,
     device: D,
@@ -299,183 +80,291 @@ pkg fn Store.blob_at[D: disk::Device](
     now: ident::WallTime,
     alloc: mem::Alloc,
     ) -> Located fails StoreError uses wait {
-    let head = try self.head_named(branch)
-    let segments = path.segments(alloc)
-    let resolution = try await mut self.resolve(device, head, segments: segments.view(), now, alloc)
-    let current = resolution.node()
-    let past = match at {
-        Some(commit) => commit != self.heads[head].branch.head and not written_by(current, commit)
-        None => false
-    }
-    if past {
-        let snapshot = try await mut self.snapshot(device, head, at: at.value_or(ident::CommitId(number: 0)).number, alloc)
-        let Some(entry) = try await mut self.snapshot_resolve(device, snapshot, segments: segments.view(), alloc) else {
-            fail StoreError.NotFound
-        }
-        let Content.Blob(id: id, size: size) = entry.content else {
-            fail StoreError.Kind
-        }
-        return Located(id: id, size: size)
-    }
-    let Some(found) = current else {
-        fail StoreError.NotFound
-    }
-    let Content.Blob(id: id, size: size) = found.entry.content else {
-        fail StoreError.Kind
-    }
-    return Located(id: id, size: size)
+    let seen = try await mut self.seen(device, branch, path, at, now, alloc)
+    return try await mut self.located(device, content: seen.entry.content, alloc)
 } Store.blob_at
 
-/// Whether `found`, a node a head holds, is one the commit `commit` wrote.
-fn written_by(found: Option[Found], commit: ident::CommitId) -> bool {
-    return match found {
-        Some(node) => node.entry.version == commit.number
-        None => false
+/// The blob a node's content names, `store.kind` for any other content.
+fn Store.located[D: disk::Device](mut self, device: D, content: Content, alloc: mem::Alloc) -> Located fails StoreError uses wait {
+    let Content.Blob(id: id, size: _) = content else {
+        fail StoreError.Kind
     }
-} written_by
+    let Some(held) = try await mut self.catalog_get(device, key: catalog_key(KIND_BLOB, key: id.bytes.view(), alloc).view(), alloc) else {
+        fail StoreError.Corrupt
+    }
+    let entry = try decode_blob_entry(held.view(), alloc)
+    return Located(map: entry.map, size: entry.size)
+} Store.located
 
-/// Registers a replayed blob record, unless its blob is held already.
-pkg fn Store.register_blob[D: disk::Device](
+/// Registers a replayed blob record: the pieces it adds to its map, then the blob the map is closed into, or the map as one no blob has.
+pkg fn Store.register_map[D: disk::Device](
     mut self,
     device: D,
     record: disk::Record,
     pointer: disk::Pointer,
     alloc: mem::Alloc,
     ) fails StoreError uses wait {
-    let map = match attempt mem::wire::Codec[BlobMap].decode(record.payload.view(), alloc) {
+    let part = match attempt mem::wire::Codec[BlobMap].decode(record.payload.view(), alloc) {
         Ok(found) => found
         Err(_) => fail StoreError.Corrupt
     }
-    var digest = Array[u8, 33].filled(0x01)
-    for at in 0..<32usize {
-        digest[at + 1] = record.key[at]
-    }
+    let map = record.key.view().u64_le(0)
+    let earliest = record.key.view().u64_le(8)
+    self.counters.map = self.counters.map.max(map.saturating_add(1))
     mut self.blob_records.push(tree::Retired(address: pointer.target, length: pointer.length))
-    try await mut self.add_blob(device, id: ident::HashValue(bytes: digest), size: map.size, agent: map.agent, pieces: map.pieces.view(), alloc)
-} Store.register_blob
+    for at in 0..<(part.keys.len() / 32) {
+        try await mut self.map_piece(device, map, index: earliest.saturating_add(u64.widen(at)), key: disk::array32(part.keys.view(), at: at * 32), alloc)
+    }
+    match part.blob {
+        Some(blob) => try await mut self.add_blob(device, blob, map, alloc)
+        None => try await mut self.list_map(device, map, blob: None, alloc)
+    }
+} Store.register_map
 
-/// Logs `piece`, the next piece of `draft`, unless a piece of its key is held already.
-fn Store.store_piece[D: disk::Device](
+/// Logs `part` of the map numbered `map`, whose keys are those of its pieces from `earliest` on.
+pkg fn Store.log_map(
+    mut self,
+    map: u64,
+    earliest: u64,
+    part: BlobMap,
+    now: ident::WallTime,
+    alloc: mem::Alloc,
+    ) fails StoreError {
+    var key = Array[u8, 32].filled(0)
+    mut key.view_mut().write_u64_le(0, value: map)
+    mut key.view_mut().write_u64_le(8, value: earliest)
+    let placed = try mut self.log_record(disk::RecordKind.Blob, key, payload: wire_of(part, alloc).view(), now, alloc)
+    mut self.blob_records.push(tree::Retired(address: placed.address, length: placed.pointer.length))
+} Store.log_map
+
+/// Appends a record of a blob to the log, which an index flush follows.
+fn Store.log_record(
+    mut self,
+    kind: disk::RecordKind,
+    key: Array[u8, 32],
+    payload: Slice[u8],
+    now: ident::WallTime,
+    alloc: mem::Alloc,
+    ) -> log::Appended fails StoreError {
+    let placed = match attempt mut self.log.append(kind, key, payload, time: now.utc_ns, alloc) {
+        Ok(found) => found
+        Err(failure) => fail StoreError.of_log(take failure)
+    }
+    mut self.logged(now)
+    return placed
+} Store.log_record
+
+/// Has the map numbered `map` name `piece` as its piece `index`, logging it unless a piece of its key is held, and gives its key.
+pkg fn Store.add_piece[D: disk::Device](
     mut self,
     device: D,
-    mut draft: Draft,
+    map: u64,
+    index: u64,
     piece: Slice[u8],
     now: ident::WallTime,
     alloc: mem::Alloc,
-    ) fails StoreError uses wait {
-    let key = ident::piece_key(piece, index: u64.widen(draft.keys.len()))
-    mut draft.keys.push(key)
+    ) -> Array[u8, 32] fails StoreError uses wait {
+    let key = ident::piece_key(piece, index)
     let catalog = catalog_key(KIND_PIECE, key: key.view(), alloc)
-    let held = try await mut self.catalog_get(device, key: catalog.view(), alloc)
-    if held.is_some() {
-        return
+    if (try await mut self.catalog_get(device, key: catalog.view(), alloc)).is_none() {
+        let placed = try mut self.log_record(disk::RecordKind.Piece, key, payload: piece, now, alloc)
+        let entry = PieceEntry(record: placed.pointer.to_list(alloc), index: index, refcount: 0)
+        try await mut self.catalog_put(device, key: catalog.view(), value: wire_of(entry, alloc).view(), alloc)
     }
-    let placed = match attempt mut self.log.append(disk::RecordKind.Piece, key, payload: piece, time: now.utc_ns, alloc) {
-        Ok(found) => found
-        Err(failure) => fail StoreError.of_log(take failure)
-    }
-    let entry = PieceEntry(record: placed.pointer.to_list(alloc), refcount: 0)
-    try await mut self.catalog_put(device, key: catalog.view(), value: wire_of(entry, alloc).view(), alloc)
-} Store.store_piece
+    try await mut self.map_piece(device, map, index, key, alloc)
+    return key
+} Store.add_piece
 
-/// Records blob `id` of a closed draft: its entry and piece entries and its blob record, unless the store holds it already.
-fn Store.store_blob[D: disk::Device](
+/// Has the map numbered `map` name the piece of key `key`, which gains a reference, as its piece `index`.
+fn Store.map_piece[D: disk::Device](
     mut self,
     device: D,
-    id: ident::HashValue,
-    draft: Draft,
-    now: ident::WallTime,
+    map: u64,
+    index: u64,
+    key: Array[u8, 32],
     alloc: mem::Alloc,
     ) fails StoreError uses wait {
-    var pieces = mem::Bytes.empty(alloc)
-    for key in draft.keys {
-        mut pieces.append(key.view())
-    }
-    let held = try await mut self.catalog_get(device, key: catalog_key(KIND_BLOB, key: id.bytes.view(), alloc).view(), alloc)
-    if held.is_some() {
-        return
-    }
-    var key = Array[u8, 32].filled(0)
-    for at in 0..<32usize {
-        key[at] = id.bytes[at + 1]
-    }
-    let map = BlobMap(size: draft.size, pieces: copied_bytes(pieces.view(), alloc), agent: draft.agent)
-    let placed = match attempt mut self.log.append(disk::RecordKind.Blob, key, payload: wire_of(map, alloc).view(), time: now.utc_ns, alloc) {
-        Ok(found) => found
-        Err(failure) => fail StoreError.of_log(take failure)
-    }
-    mut self.blob_records.push(tree::Retired(address: placed.address, length: placed.pointer.length))
-    try await mut self.add_blob(device, id, size: draft.size, agent: draft.agent, pieces: pieces.view(), alloc)
-} Store.store_blob
-
-/// Adds the entry of blob `id` and its piece entries, each piece gaining its reference, unless the store holds the blob already.
-fn Store.add_blob[D: disk::Device](
-    mut self,
-    device: D,
-    id: ident::HashValue,
-    size: u64,
-    agent: bool,
-    pieces: Slice[u8],
-    alloc: mem::Alloc,
-    ) fails StoreError uses wait {
-    let blob_key = catalog_key(KIND_BLOB, key: id.bytes.view(), alloc)
-    let held = try await mut self.catalog_get(device, key: blob_key.view(), alloc)
-    if held.is_some() {
-        return
-    }
-    try await mut self.catalog_put(device, key: blob_key.view(), value: wire_of(BlobEntry(size: size, refcount: 0, heads: 0, agent: agent), alloc).view(), alloc)
-    mut self.refs.count_blob(id, delta: 0)
-    let count = pieces.len() / 32
-    for index in 0..<count {
-        let key = disk::array32(pieces, at: index * 32)
-        var piece_index = catalog_key(KIND_BLOB_PIECE, key: id.bytes.view(), alloc)
-        var number = Array[u8, 8].filled(0)
-        mut number.view_mut().write_u64_be(0, value: u64.widen(index))
-        mut piece_index.append(number.view())
-        try await mut self.catalog_put(device, key: piece_index.view(), value: key.view(), alloc)
-        try await mut self.retain_piece(device, key: key.view(), alloc)
-    }
-} Store.add_blob
-
-/// One blob entry more names the piece of key `key`.
-fn Store.retain_piece[D: disk::Device](mut self, device: D, key: Slice[u8], alloc: mem::Alloc) fails StoreError uses wait {
-    let piece_key = catalog_key(KIND_PIECE, key, alloc)
-    let Some(held) = try await mut self.catalog_get(device, key: piece_key.view(), alloc) else {
+    let catalog = catalog_key(KIND_PIECE, key: key.view(), alloc)
+    let Some(held) = try await mut self.catalog_get(device, key: catalog.view(), alloc) else {
         fail StoreError.Corrupt
     }
     let entry = try decode_piece_entry(held.view(), alloc)
-    let updated = PieceEntry(record: take entry.record, refcount: entry.refcount + 1)
-    try await mut self.catalog_put(device, key: piece_key.view(), value: wire_of(updated, alloc).view(), alloc)
-} Store.retain_piece
+    let updated = PieceEntry(record: take entry.record, index: index, refcount: entry.refcount + 1)
+    try await mut self.catalog_put(device, key: catalog.view(), value: wire_of(updated, alloc).view(), alloc)
+    try await mut self.catalog_put(device, key: mapped_key(map, index, alloc).view(), value: key.view(), alloc)
+} Store.map_piece
 
-/// The key of piece `index` of the blob `id`.
+/// Records `blob` with the pieces of the map numbered `map`, which stays listed until a node references the blob, unless the store holds the blob already.
+pkg fn Store.add_blob[D: disk::Device](
+    mut self,
+    device: D,
+    blob: MappedBlob,
+    map: u64,
+    alloc: mem::Alloc,
+    ) fails StoreError uses wait {
+    let key = catalog_key(KIND_BLOB, key: blob.id.bytes.view(), alloc)
+    if (try await mut self.catalog_get(device, key: key.view(), alloc)).is_some() {
+        try await mut self.list_map(device, map, blob: None, alloc)
+        return
+    }
+    let entry = BlobEntry(size: blob.size, refcount: 0, heads: 0, agent: blob.agent, map: map)
+    try await mut self.catalog_put(device, key: key.view(), value: wire_of(entry, alloc).view(), alloc)
+    try await mut self.list_map(device, map, blob: Some(blob.id), alloc)
+    mut self.refs.count_blob(blob.id, delta: 0)
+} Store.add_blob
+
+/// Lists the map numbered `map` among those no node reaches: that of `blob`, or one no blob has.
+pkg fn Store.list_map[D: disk::Device](
+    mut self,
+    device: D,
+    map: u64,
+    blob: Option[ident::HashValue],
+    alloc: mem::Alloc,
+    ) fails StoreError uses wait {
+    var value = mem::Bytes.empty(alloc)
+    match blob {
+        Some(id) => mut value.append(disk::array32(id.bytes.view(), at: 1).view())
+        None => {
+        }
+    }
+    try await mut self.catalog_put(device, key: number_key(KIND_LOOSE_MAP, number: map, width: 8, alloc).view(), value: value.view(), alloc)
+} Store.list_map
+
+/// Takes the map numbered `map` off the list of those no node reaches.
+pkg fn Store.unlist_map[D: disk::Device](mut self, device: D, map: u64, alloc: mem::Alloc) fails StoreError uses wait {
+    discard try await mut self.catalog_remove(device, key: number_key(KIND_LOOSE_MAP, number: map, width: 8, alloc).view(), alloc)
+} Store.unlist_map
+
+/// The maps no node reaches from the one numbered `from` on, at most `LISTED_AT_ONCE`.
+fn Store.loose_maps[D: disk::Device](mut self, device: D, from: u64, alloc: mem::Alloc) -> mem::List[LooseMap] fails StoreError uses wait {
+    var start = Array[u8, 8].filled(0)
+    mut start.view_mut().write_u64_be(0, value: from)
+    var maps = mem::List[LooseMap].empty(alloc)
+    for leaf in try await mut self.catalog_scan(device, kind: KIND_LOOSE_MAP, from: start.view(), limit: LISTED_AT_ONCE, alloc) {
+        let blob = match leaf.value.len() == 32 {
+            true => Some(ident::HashValue.of_digest(disk::array32(leaf.value.view(), at: 0)))
+            false => None
+        }
+        mut maps.push(LooseMap(number: leaf.key.view().u64_be(1), blob: blob))
+    }
+    return maps
+} Store.loose_maps
+
+/// After a mount, has the next index flush free the blobs no node names that drafts of before it held, and the upkeep the pieces of the maps no blob has.
+pkg fn Store.recall_maps[D: disk::Device](mut self, device: D, now: ident::WallTime, alloc: mem::Alloc) fails StoreError uses wait {
+    var from: u64 = 0
+    loop {
+        let maps = try await mut self.loose_maps(device, from, alloc)
+        for map in maps {
+            match map.blob {
+                Some(id) => mut self.refs.count_blob(id, delta: 0)
+                None => {
+                    self.loose = true
+                }
+            }
+            mut self.logged(now)
+            from = map.number.saturating_add(1)
+        }
+        if maps.len() < LISTED_AT_ONCE {
+            return
+        }
+    }
+} Store.recall_maps
+
+/// The number of a map that no blob has and no open draft fills.
+fn Store.unowned_map[D: disk::Device](mut self, device: D, alloc: mem::Alloc) -> Option[u64] fails StoreError uses wait {
+    var from: u64 = 0
+    loop {
+        let maps = try await mut self.loose_maps(device, from, alloc)
+        for map in maps {
+            if map.blob.is_none() and not self.fills(map.number) {
+                return Some(map.number)
+            }
+            from = map.number.saturating_add(1)
+        }
+        if maps.len() < LISTED_AT_ONCE {
+            return None
+        }
+    }
+} Store.unowned_map
+
+/// Frees the next pieces of a map that no blob has and no open draft fills, those no other map names, and gives whether more may be left to free.
+pub fn Store.free_maps[D: disk::Device](mut self, device: D, now: ident::WallTime, alloc: mem::Alloc) -> bool fails StoreError uses wait {
+    if not self.frees_maps() {
+        return false
+    }
+    try await mut self.bound_log(device, adding: 0, now, alloc)
+    let Some(map) = try await mut self.unowned_map(device, alloc) else {
+        self.loose = false
+        return false
+    }
+    let pieces = try await mut self.mapped(device, map, from: 0, limit: FREED_AT_ONCE, alloc)
+    for piece in pieces {
+        discard try await mut self.catalog_remove(device, key: mapped_key(map, index: piece.index, alloc).view(), alloc)
+        try await mut self.release_piece(device, key: piece.key, alloc)
+    }
+    if pieces.len() < FREED_AT_ONCE {
+        try await mut self.unlist_map(device, map, alloc)
+    }
+    mut self.logged(now)
+    return true
+} Store.free_maps
+
+/// Whether a map may be left that no blob has and no open draft fills.
+pub fn Store.frees_maps(self) -> bool = self.loose and not self.read_only
+
+/// A piece of a map: its index in it and its key.
+pkg struct Mapped derives Copy {
+    pkg index: u64
+    pkg key: Array[u8, 32]
+} Mapped
+
+/// The pieces of the map numbered `map` from the piece `from` on, at most `limit`.
+pkg fn Store.mapped[D: disk::Device](
+    mut self,
+    device: D,
+    map: u64,
+    from: u64,
+    limit: usize,
+    alloc: mem::Alloc,
+    ) -> mem::List[Mapped] fails StoreError uses wait {
+    var start = Array[u8, 16].filled(0)
+    mut start.view_mut().write_u64_be(0, value: map)
+    mut start.view_mut().write_u64_be(8, value: from)
+    var pieces = mem::List[Mapped].empty(alloc)
+    for leaf in try await mut self.catalog_scan(device, kind: KIND_BLOB_PIECE, from: start.view(), limit, alloc) {
+        if leaf.key.view().u64_be(1) != map {
+            break
+        }
+        mut pieces.push(Mapped(index: leaf.key.view().u64_be(9), key: disk::array32(leaf.value.view(), at: 0)))
+    }
+    return pieces
+} Store.mapped
+
+/// The key of piece `index` of the map numbered `map`.
 pkg fn Store.piece_key[D: disk::Device](
     mut self,
     device: D,
-    id: ident::HashValue,
+    map: u64,
     index: u64,
     alloc: mem::Alloc,
     ) -> mem::Bytes fails StoreError uses wait {
-    var piece_index = catalog_key(KIND_BLOB_PIECE, key: id.bytes.view(), alloc)
-    var number = Array[u8, 8].filled(0)
-    mut number.view_mut().write_u64_be(0, value: index)
-    mut piece_index.append(number.view())
-    let Some(key) = try await mut self.catalog_get(device, key: piece_index.view(), alloc) else {
+    let Some(key) = try await mut self.catalog_get(device, key: mapped_key(map, index, alloc).view(), alloc) else {
         fail StoreError.Corrupt
     }
     return key
 } Store.piece_key
 
-/// The bytes of piece `index` of blob `id` read from the volume, checked against its key when `verify`.
+/// The bytes of piece `index` of the map numbered `map` read from the volume, checked against its key when `verify`.
 pkg fn Store.read_piece[D: disk::Device](
     mut self,
     device: D,
-    id: ident::HashValue,
+    map: u64,
     index: u64,
     verify: bool,
     alloc: mem::Alloc,
     ) -> Untrusted[mem::Bytes] fails StoreError uses wait {
-    let key = try await mut self.piece_key(device, id, index, alloc)
+    let key = try await mut self.piece_key(device, map, index, alloc)
     let read = try await mut self.read_keyed_piece(device, key: key.view(), alloc)
     if verify and not piece_holds(read.view(), index, key: key.view()) {
         fail StoreError.Corrupt
@@ -496,56 +385,53 @@ pkg fn Store.read_keyed_piece[D: disk::Device](mut self, device: D, key: Slice[u
     return record.payload
 } Store.read_keyed_piece
 
-/// Frees what a dropped draft alone held: its blob when no node names it, else its pieces no blob names.
-fn Store.release_draft[D: disk::Device](mut self, device: D, draft: Draft, alloc: mem::Alloc) fails StoreError uses wait {
-    match draft.closed {
-        Some(id) => {
-            mut self.refs.count_blob(id, delta: 0)
-            return
-        }
-        None => {
-        }
-    }
-    var index: u64 = 0
-    for key in draft.keys {
-        try await mut self.release_piece(device, index, key: key.view(), named: false, alloc)
-        index += 1
-    }
-} Store.release_draft
-
-/// Lets piece `index` of key `key` go, one blob entry fewer naming it when `named`: it is freed once no blob entry names it and no open draft holds it.
-pkg fn Store.release_piece[D: disk::Device](
-    mut self,
-    device: D,
-    index: u64,
-    key: Slice[u8],
-    named: bool,
-    alloc: mem::Alloc,
-    ) fails StoreError uses wait {
-    let piece_key = catalog_key(KIND_PIECE, key, alloc)
-    let Some(held) = try await mut self.catalog_get(device, key: piece_key.view(), alloc) else {
+/// Takes a reference of a map from the piece of key `key`, freeing it once none names it.
+fn Store.release_piece[D: disk::Device](mut self, device: D, key: Array[u8, 32], alloc: mem::Alloc) fails StoreError uses wait {
+    let catalog = catalog_key(KIND_PIECE, key: key.view(), alloc)
+    let Some(held) = try await mut self.catalog_get(device, key: catalog.view(), alloc) else {
         return
     }
     let entry = try decode_piece_entry(held.view(), alloc)
-    let names = match named {
-        true => entry.refcount.saturating_sub(1)
-        false => entry.refcount
-    }
-    if names > 0 or self.drafts_hold(index, key) {
-        if named {
-            try await mut self.catalog_put(device, key: piece_key.view(), value: wire_of(PieceEntry(record: take entry.record, refcount: names), alloc).view(), alloc)
-        }
+    if entry.refcount > 1 {
+        let updated = PieceEntry(record: take entry.record, index: entry.index, refcount: entry.refcount - 1)
+        try await mut self.catalog_put(device, key: catalog.view(), value: wire_of(updated, alloc).view(), alloc)
         return
     }
-    discard try await mut self.catalog_remove(device, key: piece_key.view(), alloc)
-    let Some(pointer) = disk::Pointer.of_bytes(entry.record.view()) else {
-        return
-    }
-    mut self.log.release(pointer.target, bytes: u64.widen(disk::record_span(pointer.length)))
+    try await mut self.drop_piece(device, catalog: catalog.view(), entry, alloc)
 } Store.release_piece
 
+/// Removes the entry `entry` at `catalog` of a piece no map names, and frees its record.
+fn Store.drop_piece[D: disk::Device](
+    mut self,
+    device: D,
+    catalog: Slice[u8],
+    entry: PieceEntry,
+    alloc: mem::Alloc,
+    ) fails StoreError uses wait {
+    discard try await mut self.catalog_remove(device, key: catalog, alloc)
+    match disk::Pointer.of_bytes(entry.record.view()) {
+        Some(pointer) => mut self.log.release(pointer.target, length: pointer.length)
+        None => {
+        }
+    }
+} Store.drop_piece
+
+/// Frees each piece of `keys` no map names, those a replayed log holds without the map record that would follow them.
+pkg fn Store.drop_unmapped[D: disk::Device](mut self, device: D, keys: Slice[Array[u8, 32]], alloc: mem::Alloc) fails StoreError uses wait {
+    for key in keys {
+        let catalog = catalog_key(KIND_PIECE, key: key.view(), alloc)
+        let Some(held) = try await mut self.catalog_get(device, key: catalog.view(), alloc) else {
+            continue
+        }
+        let entry = try decode_piece_entry(held.view(), alloc)
+        if entry.refcount == 0 {
+            try await mut self.drop_piece(device, catalog: catalog.view(), entry, alloc)
+        }
+    }
+} Store.drop_unmapped
+
 /// Whether a piece's bytes have the key they are stored under.
-validator fn piece_holds(raw: Untrusted[Slice[u8]], index: u64, key: Slice[u8]) -> bool {
+pkg validator fn piece_holds(raw: Untrusted[Slice[u8]], index: u64, key: Slice[u8]) -> bool {
     let bytes = raw.inspect()
     if bytes.len() == 0 or bytes.len() > ident::PIECE_BYTES {
         return false

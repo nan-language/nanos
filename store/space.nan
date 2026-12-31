@@ -3,14 +3,14 @@
 /// The bytes of a segment.
 const SEGMENT_BYTES: u64 = 8_388_608
 
+/// The commits a step of a collection lets cross the boundaries of the retention's tiers.
+const COLLECTED_AT_ONCE: u64 = 64
+
 /// The bytes of the volume's segments.
 pkg fn Store.capacity(self) -> u64 = u64.widen(self.superblock.segments).saturating_mul(SEGMENT_BYTES)
 
 /// `pct` percent of the capacity.
 pkg fn Store.share_of(self, pct: u8) -> u64 = (self.capacity() / 100).saturating_mul(u64.widen(pct))
-
-/// The bytes only retained commits other than heads reach, agent bytes excepted: values, blobs, versioned nodes and commit records.
-pkg fn Store.history_in_use(self) -> u64 = self.history_bytes.saturating_add(self.history_records)
 
 /// The bytes agents and child principals added: what the last index flush counted, what they logged since, and their drafts.
 pkg fn Store.agents_in_use(self) -> u64 {
@@ -43,7 +43,7 @@ pkg fn Store.free_bytes(self) -> u64 {
     return u64.widen(free - reserve).saturating_mul(SEGMENT_BYTES).saturating_add(self.log.room())
 } Store.free_bytes
 
-/// Makes room for `adding` bytes of a write on `principal`'s authority: thins unpinned commits other than heads from the oldest, in rounds of doubling size each followed, when they or cleaning could free space, by cleaning and index flushes, until the room suffices; `store.full` for an agent or a child principal, and with `store.writes-refused` once only pins and heads remain.
+/// Makes room for `adding` bytes of a write on `principal`'s authority: thins unpinned commits from the oldest, in rounds of doubling size each followed, when they or cleaning could free space, by cleaning and index flushes, until the room suffices; `store.full` for an agent or a child principal, and with `store.writes-refused` once only pins and the latest recorded commits of branches remain.
 pkg fn Store.make_space[D: disk::Device](
     mut self,
     device: D,
@@ -57,15 +57,15 @@ pkg fn Store.make_space[D: disk::Device](
     }
     var most: u64 = 1
     loop {
-        let thinned = try await mut self.thin(device, now, tiers: false, most, alloc)
-        if thinned.commits > 0 or self.reclaimable(now) {
+        let thinned = try await mut self.thin_oldest(device, most, alloc)
+        if thinned > 0 or self.reclaimable(now) {
             try await mut self.reclaim(device, now, alloc)
             if self.free_bytes() >= adding {
                 return
             }
         }
-        if thinned.commits == 0 {
-            mut self.events.push(Event.WritesRefused(free: self.free_bytes(), history: self.history_in_use()))
+        if thinned == 0 {
+            mut self.events.push(Event.WritesRefused(free: self.free_bytes(), history: self.history_bytes))
             fail StoreError.Full
         }
         most = most.saturating_mul(2)
@@ -78,21 +78,81 @@ pub closed struct Collected derives Copy, Eq, Render, Encode {
     pub bytes: u64
 } Collected
 
-/// Thins every commit no head, pin or retention tier keeps at `now`, and frees the segments left with little live data.
-pub fn Store.gc[D: disk::Device](mut self, device: D, now: ident::WallTime, alloc: mem::Alloc) -> Collected fails StoreError uses wait {
+/// What a collection does next: thins the commits no pin or retention tier keeps, frees what they released through an index flush, then the pieces of maps no blob has, empties the segments left with little live data, and frees those through two index flushes.
+enum Collect derives Copy, Eq {
+    Thin
+    Flush
+    Free
+    Clean
+    Settle
+    Finish
+} Collect
+
+/// A collection under way: what it does next, the commits it thinned, the free segments it began with, and the steps of cleaning it takes at most.
+pkg struct Collecting derives Copy {
+    next: Collect
+    thinned: u64
+    before: u32
+    left: u64
+} Collecting
+
+/// Begins a collection, whose cleaning reads no more than the volume holds.
+pkg fn Store.begin_collecting(self) -> Collecting fails StoreError {
     if self.read_only {
         fail StoreError.ReadOnly
     }
-    let before = self.log.free_segments()
-    let thinned = try await mut self.thin(device, now, tiers: true, most: 0xFFFF_FFFF_FFFF_FFFF, alloc)
-    try await mut self.reclaim(device, now, alloc)
-    let freed = self.log.free_segments().saturating_sub(before)
-    return Collected(commits: thinned.commits, bytes: u64.widen(freed).saturating_mul(SEGMENT_BYTES))
-} Store.gc
+    return Collecting(next: Collect.Thin, thinned: 0, before: self.log.free_segments(), left: self.capacity() / STEP_BYTES)
+} Store.begin_collecting
 
-/// Frees what thinning released: an index flush applies its reference changes, the cleaner empties the segments left with little live data, and two more index flushes free them.
+/// Goes on with `collecting` for a step, and gives what it freed once nothing is left.
+pkg fn Store.collect_step[D: disk::Device](
+    mut self,
+    device: D,
+    mut collecting: Collecting,
+    now: ident::WallTime,
+    alloc: mem::Alloc,
+    ) -> Option[Collected] fails StoreError uses wait {
+    match collecting.next {
+        Collect.Thin => {
+            let pass = try await mut self.thin(device, now, crossing: COLLECTED_AT_ONCE, alloc)
+            collecting.thinned += pass.thinned.commits
+            if pass.crossing > 0 {
+                collecting.next = Collect.Flush
+            }
+        }
+        Collect.Flush => {
+            try await mut self.index_flush(device, now, alloc)
+            collecting.next = Collect.Free
+        }
+        Collect.Free => {
+            if not (try await mut self.free_maps(device, now, alloc)) {
+                collecting.next = Collect.Clean
+            }
+        }
+        Collect.Clean => {
+            if collecting.left == 0 or not (try await mut self.clean(device, now, alloc)) {
+                collecting.next = Collect.Settle
+            }
+            collecting.left = collecting.left.saturating_sub(1)
+        }
+        Collect.Settle => {
+            try await mut self.index_flush(device, now, alloc)
+            collecting.next = Collect.Finish
+        }
+        Collect.Finish => {
+            try await mut self.index_flush(device, now, alloc)
+            let freed = self.log.free_segments().saturating_sub(collecting.before)
+            return Some(Collected(commits: collecting.thinned, bytes: u64.widen(freed).saturating_mul(SEGMENT_BYTES)))
+        }
+    }
+    return None
+} Store.collect_step
+
+/// Frees at once what thinning released: an index flush applies its reference changes, the pieces of maps no blob has go, the cleaner empties the segments left with little live data, and two more index flushes free them.
 fn Store.reclaim[D: disk::Device](mut self, device: D, now: ident::WallTime, alloc: mem::Alloc) fails StoreError uses wait {
     try await mut self.index_flush(device, now, alloc)
+    while try await mut self.free_maps(device, now, alloc) {
+    }
     while try await mut self.clean(device, now, alloc) {
     }
     try await mut self.index_flush(device, now, alloc)
@@ -142,10 +202,6 @@ pub closed struct Usage derives Render, Encode {
 
 /// The store's usage now.
 pub fn Store.stats[D: disk::Device](mut self, device: D, alloc: mem::Alloc) -> Usage fails StoreError uses wait {
-    var used: u64 = 0
-    for segment in self.log.segments {
-        used += segment.live
-    }
     let pins = try await mut self.catalog_scan(device, kind: KIND_PIN, from: b"", limit: 0xFFFF_FFFF, alloc)
     let scrub = match self.scrubbed {
         Some(report) => Some(report.copied(alloc))
@@ -153,8 +209,8 @@ pub fn Store.stats[D: disk::Device](mut self, device: D, alloc: mem::Alloc) -> U
     }
     return Usage(
         capacity: self.capacity(),
-        used: used,
-        history: self.history_in_use(),
+        used: self.log.segments.live,
+        history: self.history_bytes,
         agents: self.agents_in_use(),
         free: u64.widen(self.log.free_segments()).saturating_mul(SEGMENT_BYTES).saturating_add(self.log.room()),
         format: self.superblock.format,

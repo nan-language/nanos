@@ -1,10 +1,18 @@
-//! Subscriptions: what the sequencer tells the ports subscribed to a subtree of a branch: each commit changing it, those before a subscription it asks for, those a restart of `store` left untold, and how many a port without credit missed.
+//! Subscriptions: what the sequencer tells the ports subscribed to a subtree of a branch: each commit changing it or appending to its streams, the recorded ones before a subscription it asks for, those a restart of `store` left untold, and how many a port without credit missed.
 
 /// The most paths one `changed` message names.
 const MOST_PATHS: usize = 64
 
 /// The commits a subscription catches up on at most.
 const CAUGHT_UP: u32 = 64
+
+/// What a commit did: its number, its cause as a header holds it, the nodes it changed and the entries it added to streams.
+struct News {
+    commit: ident::CommitId
+    cause: u64
+    paths: mem::List[ident::Path]
+    additions: mem::List[store::Addition]
+} News
 
 /// Adds a subscription, then tells it of the retained commits after `since` that changed nodes below its prefix, oldest first, naming the prefix alone.
 fn Sequencer.subscribe(
@@ -42,7 +50,7 @@ fn Sequencer.subscribe(
         if commit.number > since.number {
             var paths = mem::List[ident::Path].empty(alloc)
             mut paths.push(store::copied_path(made.prefix, alloc))
-            try await mut made.tell(commit, cause: recent[at].cause.bits, take paths, lasting: world.lasting, alloc: world.transport)
+            try await mut made.tell(News(commit: commit, cause: recent[at].cause.bits, paths: take paths, additions: mem::List.empty(alloc)), lasting: world.lasting, alloc: world.transport)
         }
         made.told = commit
     }
@@ -52,44 +60,64 @@ fn Sequencer.subscribe(
     }
 } Sequencer.subscribe
 
-/// Tells each subscription of the commits an earlier incarnation left it without word of.
+/// Tells each subscription of the recorded commits an earlier incarnation left it without word of, and has it learn how many others there were.
 fn Sequencer.tell_untold(mut self, world: Surroundings) fails task::Cancelled uses wait {
     let alloc = world.alloc
+    let through = world.lasting.told_through()
     for each in world.lasting.subscriptions(wanted: fn(branch: Str, missed: u64) => true, alloc) {
         var subscription = each.copied(alloc)
-        let found = try settled(attempt await mut self.engine.touched(self.volume, branch: subscription.branch.as_str(), path: subscription.prefix, since: subscription.told, limit: CAUGHT_UP, now: world.now(), alloc))
+        let since = ident::CommitId(number: subscription.told.number.max(through))
+        let found = try settled(attempt await mut self.engine.touched(self.volume, branch: subscription.branch.as_str(), path: subscription.prefix, since, limit: CAUGHT_UP, now: world.now(), alloc))
         let Ok(untold) = found else {
             continue
         }
         for store::Touched(commit: commit, cause: cause, paths: paths) in take untold {
-            try await mut subscription.tell(commit, cause: cause.bits, take paths, lasting: world.lasting, alloc: world.transport)
+            try await mut subscription.tell(News(commit: commit, cause: cause.bits, paths: take paths, additions: mem::List.empty(alloc)), lasting: world.lasting, alloc: world.transport)
+        }
+        let passed = try settled(attempt await mut self.engine.unrecorded_after(self.volume, commit: since, alloc))
+        match first passed {
+            Ok(count) if count > 0 => world.lasting.note(subscription.number, told: subscription.told, lost: subscription.lost.saturating_add(count))
+            else => {
+            }
         }
     }
+    world.lasting.pass(self.engine.counters.commit - 1)
 } Sequencer.tell_untold
 
-/// Tells each subscription on `branch` of the commit `commit`, which wrote `paths`, naming those below its prefix, as work of the commit's cause `cause`, as a header holds it, through calls drawn through `transport`.
+/// Tells each subscription on `branch` of what `news` tells below its prefix, as work of its cause, through calls drawn through `transport`.
 fn Lasting.tell(
     self,
     branch: Str,
-    commit: ident::CommitId,
-    cause: u64,
-    paths: mem::List[ident::Path],
+    news: News,
     transport: mem::Alloc,
     alloc: mem::Alloc,
     ) fails task::Cancelled uses wait {
     for each in self.subscriptions(wanted: fn(watched: Str, missed: u64) => watched == branch, alloc) {
         var subscription = each.copied(alloc)
-        var watched = mem::List[ident::Path].empty(alloc)
-        for path in paths {
-            if within(path, prefix: subscription.prefix, alloc) {
-                mut watched.push(store::copied_path(path, alloc))
-            }
-        }
-        if watched.len() > 0 {
-            try await mut subscription.tell(commit, cause, paths: take watched, lasting: self, alloc: transport)
+        let concerning = news.below(subscription.prefix, alloc)
+        if concerning.paths.len() > 0 or concerning.additions.len() > 0 {
+            try await mut subscription.tell(take concerning, lasting: self, alloc: transport)
         }
     }
+    self.pass(news.commit.number)
 } Lasting.tell
+
+/// What the commit did at or below `prefix`.
+fn News.below(self, prefix: ident::Path, alloc: mem::Alloc) -> News {
+    var paths = mem::List[ident::Path].empty(alloc)
+    for path in self.paths {
+        if within(path, prefix, alloc) {
+            mut paths.push(store::copied_path(path, alloc))
+        }
+    }
+    var additions = mem::List[store::Addition].empty(alloc)
+    for addition in self.additions {
+        if within(addition.path, prefix, alloc) {
+            mut additions.push(store::Addition(path: store::copied_path(addition.path, alloc), seq: addition.seq))
+        }
+    }
+    return News(commit: self.commit, cause: self.cause, paths: take paths, additions: take additions)
+} News.below
 
 /// Tells the subscriptions whose ports lacked credit how many commits they missed, once they have some again, through calls drawn through `transport`.
 fn Lasting.tell_lost(self, transport: mem::Alloc, alloc: mem::Alloc) fails task::Cancelled uses wait {
@@ -112,27 +140,23 @@ enum Offered derives Copy, Eq {
     Refused
 } Offered
 
-/// Tells the subscription of the commit `commit` of the cause `cause`, as a header holds it, changing `paths`, at most 64 of them named, after how many it missed, and has the core note what it knows, or end it once refused.
-fn Subscription.tell(
-    mut self,
-    commit: ident::CommitId,
-    cause: u64,
-    take paths: mem::List[ident::Path],
-    lasting: Lasting,
-    alloc: mem::Alloc,
-    ) fails task::Cancelled uses wait {
+/// Tells the subscription of `news` as work of its cause, after how many commits it missed: the nodes changed, at most 64 of them named, then the entries added to each stream. Has the core note what it knows, or end it once refused.
+fn Subscription.tell(mut self, take news: News, lasting: Lasting, alloc: mem::Alloc) fails task::Cancelled uses wait {
+    let News(commit: commit, cause: cause, paths: paths, additions: additions) = news
     var offered = try await self.offer_lost(alloc)
     if offered == Offered.Taken {
-        var named = paths
-        var more: u64 = 0
-        while named.len() > MOST_PATHS {
-            discard mut named.pop()
-            more += 1
-        }
-        var call = sys::Encoded.empty(alloc)
-        sys::Wire[Watcher].changed(mut call, subscription: self.number, commit, paths: take named, more)
         self.lost = 0
-        offered = try await self.offer(take call, cause, alloc)
+        if paths.len() > 0 {
+            offered = try await self.offer_changed(commit, take paths, cause, alloc)
+        }
+        for store::Addition(path: path, seq: seq) in take additions {
+            if offered != Offered.Taken {
+                break
+            }
+            var call = sys::Encoded.empty(alloc)
+            sys::Wire[Watcher].appended(mut call, subscription: self.number, take path, seq)
+            offered = try await self.offer(take call, cause, alloc)
+        }
     }
     self.told = commit
     if offered == Offered.Left {
@@ -145,6 +169,22 @@ fn Subscription.tell(
         else => lasting.note(self.number, told: commit, lost: self.lost)
     }
 } Subscription.tell
+
+/// Offers the subscription's port the nodes `paths` the commit `commit` of the cause `cause` changed, at most 64 of them named.
+fn Subscription.offer_changed(
+    self,
+    commit: ident::CommitId,
+    take paths: mem::List[ident::Path],
+    cause: u64,
+    alloc: mem::Alloc,
+    ) -> Offered fails task::Cancelled uses wait {
+    var named = paths
+    let more = u64.widen(named.len().saturating_sub(MOST_PATHS))
+    mut named.truncate(MOST_PATHS)
+    var call = sys::Encoded.empty(alloc)
+    sys::Wire[Watcher].changed(mut call, subscription: self.number, commit, paths: take named, more)
+    return try await self.offer(take call, cause, alloc)
+} Subscription.offer_changed
 
 /// Offers the subscription's port how many commits it missed, nothing when it missed none.
 fn Subscription.offer_lost(self, alloc: mem::Alloc) -> Offered fails task::Cancelled uses wait {
@@ -230,12 +270,12 @@ fn attended(take work: LastingWork, exec: task::Executor, alloc: mem::Alloc, bod
     })
 } attended
 
-/// The paths a commit wrote, one of them below `/sys/config`.
-fn wrote(alloc: mem::Alloc) -> mem::List[ident::Path] {
+/// The news of the commit `commit`, which changed two nodes, one of them below `/sys/config`.
+fn wrote(commit: u64, alloc: mem::Alloc) -> News {
     var paths = mem::List[ident::Path].empty(alloc)
     mut paths.push(ident::Path(text: text::String.of("/sys/config/net", alloc)))
     mut paths.push(ident::Path(text: text::String.of("/sys/plans/x", alloc)))
-    return paths
+    return News(commit: ident::CommitId(number: commit), cause: TOLD_UNDER, paths: take paths, additions: mem::List.empty(alloc))
 } wrote
 
 /// The cause of the commits the tests tell of, traced, as a header holds it.
@@ -270,8 +310,8 @@ test a_subscription_learns_what_it_missed for Lasting.tell {
     try await attended(take work, exec: world.exec, alloc, body: fn() fails task::Cancelled uses wait {
         discard try await lasting.subscribe(made.copied(alloc), alloc)
     })
-    try await lasting.tell(branch: "trial/2", commit: ident::CommitId(number: 5), cause: TOLD_UNDER, paths: wrote(alloc), transport: alloc, alloc)
-    try await lasting.tell(branch: "trial/2", commit: ident::CommitId(number: 6), cause: TOLD_UNDER, paths: wrote(alloc), transport: alloc, alloc)
+    try await lasting.tell(branch: "trial/2", news: wrote(5, alloc), transport: alloc, alloc)
+    try await lasting.tell(branch: "trial/2", news: wrote(6, alloc), transport: alloc, alloc)
     lasting.take_trial("trial/2", commit: ident::CommitId(number: 8))
     let moved = lasting.subscriptions(wanted: fn(branch: Str, missed: u64) => missed > 0, alloc)
     expect moved.len() == 1 and moved[0].branch.as_str() == "main" and moved[0].told.number == 8 and moved[0].lost == 1
@@ -287,6 +327,16 @@ test a_subscription_learns_what_it_missed for Lasting.tell {
     let lost = try await took(mut receiver, wanted: missed)
     let behind = lasting.subscriptions(wanted: fn(branch: Str, untold: u64) => untold > 0, alloc)
     expect changed == Some(TOLD_UNDER) and lost == Some(os::Header.current().cause) and behind.len() == 0
+    var news = wrote(9, alloc)
+    news.paths = mem::List.empty(alloc)
+    mut news.additions.push(store::Addition(path: ident::Path(text: text::String.of("/sys/plans/log", alloc)), seq: 2))
+    mut news.additions.push(store::Addition(path: ident::Path(text: text::String.of("/sys/config/log", alloc)), seq: 3))
+    try await lasting.tell(branch: "main", news, transport: alloc, alloc)
+    var entered = sys::Encoded.empty(alloc)
+    sys::Wire[Watcher].appended(mut entered, subscription: 7, path: ident::Path(text: text::String.of("/sys/config/log", alloc)), seq: 3)
+    let appended = try await took(mut receiver, wanted: entered)
+    let through = lasting.told_through()
+    expect appended == Some(TOLD_UNDER) and through == 9
 } a_subscription_learns_what_it_missed
 
 test a_subscription_ends_with_its_view_or_its_port_or_as_the_oldest_of_too_many for Lasting.tell {
@@ -316,11 +366,11 @@ test a_subscription_ends_with_its_view_or_its_port_or_as_the_oldest_of_too_many 
             expect ended.is_ok() == (at > 0)
         }
         discard try await lasting.subscribe(subscribed(0, branch: "main", view: stale, port: handle, alloc), alloc)
-        try await lasting.tell(branch: "main", commit: ident::CommitId(number: 9), cause: TOLD_UNDER, paths: wrote(alloc), transport: alloc, alloc)
+        try await lasting.tell(branch: "main", news: wrote(9, alloc), transport: alloc, alloc)
         let reading = lasting.subscriptions(wanted: fn(branch: Str, missed: u64) => true, alloc)
         expect reading.len() == 1 and reading[0].number > 0 and reading[0].told.number == 9
         gate.set(open: false)
-        try await lasting.tell(branch: "main", commit: ident::CommitId(number: 10), cause: TOLD_UNDER, paths: wrote(alloc), transport: alloc, alloc)
+        try await lasting.tell(branch: "main", news: wrote(10, alloc), transport: alloc, alloc)
         let left = lasting.subscriptions(wanted: fn(branch: Str, missed: u64) => true, alloc)
         expect left.len() == 0
     })

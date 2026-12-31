@@ -1,0 +1,184 @@
+//! Nodes brought back from a snapshot: one a revert restores or a `Restore` writes, a dir with all it held, and the subtrees a merge takes from its source.
+
+/// Brings the node at `segments` back as the retained commit `from` of the branch's line left it, as [Store.bring_back] does: `store.not-found` when it held none there, `store.unversioned` for a node no commit keeps.
+pkg fn Store.restore_node[D: disk::Device](
+    mut self,
+    device: D,
+    segments: Slice[mem::Bytes],
+    from: ident::CommitId,
+    writing: Writing,
+    mut staged: Staged,
+    alloc: mem::Alloc,
+    ) fails StoreError uses wait {
+    if segments.len() < 2 {
+        fail StoreError.Kind
+    }
+    let past = try await mut self.snapshot(device, head: writing.head, at: from.number, alloc)
+    let was = try await mut self.snapshot_resolve(device, snapshot: past, segments, alloc)
+    let Some(kind) = kind_of(was) else {
+        fail StoreError.NotFound
+    }
+    let resolution = try await mut self.ensure_parent(device, segments, writing, mut staged, alloc)
+    if resolution.tree != TREE_VERSIONED {
+        fail StoreError.Unversioned
+    }
+    let parent = try parent_declaration(resolution, alloc)
+    try check_element(parent, kind)
+    let place = Place(head: writing.head, tree: resolution.tree, dir: resolution.dir, name: copied_bytes(segments[segments.len() - 1].view(), alloc))
+    try check_numbered_name(parent, name: place.name.view())
+    let now = try await mut self.entry_at(device, place, alloc)
+    if writing.overwrites_later(now) {
+        staged.conflict = true
+    }
+    let added = now.is_none()
+    let count = resolution.found.len()
+    let above = match added or count == 0 {
+        true => count
+        false => count - 1
+    }
+    try await mut self.bring_back(device, past, place, was, now, writing, mut staged, alloc)
+    mut staged.touch(resolution.found.view(), count: above, children_changed: added, alloc)
+} Store.restore_node
+
+/// Whether the node of `entry` or one below it changed after the transaction's base.
+fn Writing.overwrites_later(self, entry: Option[NodeEntry]) -> bool {
+    let Some(held) = entry else {
+        return false
+    }
+    return self.changed_after_base(held.version) or self.changed_after_base(held.subtree)
+} Writing.overwrites_later
+
+/// The kind of the node of `entry`, `None` for none.
+fn kind_of(entry: Option[NodeEntry]) -> Option[NodeKind] {
+    let Some(held) = entry else {
+        return None
+    }
+    return NodeKind.of_code(held.kind)
+} kind_of
+
+/// Gives the node at `place`, which the head holds as `now`, its entry `was` in the snapshot `past`, or deletes it for none. A dir or stream the head still holds takes back its declaration alone; a dir it no longer holds comes back with all it held, a stream without its entries. `store.erased` for a secret record whose key is gone.
+pkg fn Store.bring_back[D: disk::Device](
+    mut self,
+    device: D,
+    past: Snapshot,
+    place: Place,
+    was: Option[NodeEntry],
+    now: Option[NodeEntry],
+    writing: Writing,
+    mut staged: Staged,
+    alloc: mem::Alloc,
+    ) fails StoreError uses wait {
+    let Some(held) = was else {
+        discard try await mut self.set_entry(device, place, entry: None, mut staged, alloc)
+        return
+    }
+    if held.secret != 0 {
+        discard try self.seed_of(held.secret)
+    }
+    let below = try dir_gone(held, now, alloc)
+    var entry = try written_at(held, writing, alloc)
+    entry.hash = None
+    entry.content = mut self.content_back(take entry.content, now, alloc)
+    discard try await mut self.set_entry(device, place, entry: Some(take entry), mut staged, alloc)
+    if below != 0 {
+        try await mut self.copy_subtree(device, snapshot: past, dir: below, writing, mut staged, alloc)
+    }
+} Store.bring_back
+
+/// The dir of versioned children the node of `was` held that its place no longer holds, `now` its entry there, 0 for none.
+pkg fn dir_gone(was: NodeEntry, now: Option[NodeEntry], alloc: mem::Alloc) -> u64 fails StoreError {
+    let children = try child_dir(was, tree: TREE_VERSIONED, alloc)
+    let held = match now {
+        Some(entry) => dir_id(entry)
+        None => 0
+    }
+    if children.tree != TREE_VERSIONED or children.dir == held {
+        return 0
+    }
+    return children.dir
+} dir_gone
+
+/// A copy of `entry` as the commit of `writing` writes it.
+fn written_at(entry: NodeEntry, writing: Writing, alloc: mem::Alloc) -> NodeEntry fails StoreError {
+    var written = try entry.copied(alloc)
+    written.version = writing.number
+    if written.kind == NodeKind.Dir.code() {
+        written.subtree = writing.number
+    }
+    return written
+} written_at
+
+/// The content a node that held `was` comes back with at a place that holds `now`: a dir or stream still there keeps the numbering and the entries it has reached, any other stream starts anew.
+fn Store.content_back(mut self, take was: Content, now: Option[NodeEntry], alloc: mem::Alloc) -> Content {
+    return match was {
+        Content.Dir(id: id, declaration: declaration, digest: _, next: next) => Content.Dir(id: id, declaration: take declaration, digest: None, next: next.max(next_child(now, dir: id)))
+        Content.Stream(id: id, declaration: declaration, next: _, entries: _, bytes: _) => match entries_held(now, stream: id) {
+            Some(held) => Content.Stream(id: id, declaration: take declaration, next: held.next, entries: held.count, bytes: held.bytes)
+            None => mut self.new_stream_content(bytes: declaration.view(), alloc)
+        }
+        else => was
+    }
+} Store.content_back
+
+/// The number the next child added to dir `dir` takes when `entry` is of that dir, 0 for any other.
+fn next_child(entry: Option[NodeEntry], dir: u64) -> u64 {
+    let Some(held) = entry else {
+        return 0
+    }
+    return match first held.content {
+        Content.Dir(id: id, declaration: _, digest: _, next: next) if id == dir => next
+        else => 0
+    }
+} next_child
+
+/// The entries a stream holds: the sequence number the next takes, their count and their bytes.
+struct Entries derives Copy {
+    next: u64
+    count: u64
+    bytes: u64
+} Entries
+
+/// The entries stream `stream` holds when `entry` is of that stream, `None` for any other.
+fn entries_held(entry: Option[NodeEntry], stream: u64) -> Option[Entries] {
+    let Some(held) = entry else {
+        return None
+    }
+    return match first held.content {
+        Content.Stream(id: id, declaration: _, next: next, entries: count, bytes: size) if id == stream => Some(Entries(next: next, count: count, bytes: size))
+        else => None
+    }
+} entries_held
+
+/// Writes every entry dir `dir` holds in `snapshot` into the versioned tree of the branch at the head of `writing`, and what each dir among them holds, the dirs left to copy waiting on a list: out of a past snapshot streams come back without their entries, and secret records whose key is gone not at all.
+pkg fn Store.copy_subtree[D: disk::Device](
+    mut self,
+    device: D,
+    snapshot: Snapshot,
+    dir: u64,
+    writing: Writing,
+    mut staged: Staged,
+    alloc: mem::Alloc,
+    ) fails StoreError uses wait {
+    var pending = mem::List[u64].empty(alloc)
+    mut pending.push(dir)
+    loop {
+        let Some(copied) = mut pending.pop() else {
+            return
+        }
+        for child in try await mut self.snapshot_children(device, snapshot, dir: copied, alloc) {
+            if child.entry.secret != 0 and (attempt self.seed_of(child.entry.secret)).is_err() {
+                continue
+            }
+            var entry = try written_at(child.entry, writing, alloc)
+            if not snapshot.live {
+                entry.content = mut self.content_back(take entry.content, now: None, alloc)
+            }
+            let place = Place(head: writing.head, tree: TREE_VERSIONED, dir: copied, name: copied_bytes(child.name.view(), alloc))
+            discard try await mut self.set_entry(device, place, entry: Some(take entry), mut staged, alloc)
+            let below = try dir_gone(child.entry, now: None, alloc)
+            if below != 0 {
+                mut pending.push(below)
+            }
+        }
+    }
+} Store.copy_subtree

@@ -1,0 +1,160 @@
+//! What is due at a time, each listed in the catalog under it: the nodes that expire, the streams whose oldest entries grow too old and the request keys kept long enough, so that an index flush visits what is due and nothing else.
+
+/// How many due entries an index flush reads at once.
+const DUE_AT_ONCE: usize = 16
+
+/// The time from which something is due when nothing is listed.
+const NEVER_DUE: i64 = 0x7FFF_FFFF_FFFF_FFFF
+
+/// The tree a due entry of a request key names, that of no node.
+pkg const TREE_NONE: u8 = 0
+
+/// What is due at a time: the node named `name` in dir `dir` of a tree, or, under [TREE_NONE], the request key whose catalog key is `name`.
+struct Due {
+    time: i64
+    tree: u8
+    dir: u64
+    name: mem::Bytes
+} Due
+
+/// The catalog key listing the node named `name` in dir `dir` of `tree`, or a request key, at `time`.
+pkg fn due_key(
+    time: i64,
+    tree: u8,
+    dir: u64,
+    name: Slice[u8],
+    alloc: mem::Alloc,
+    ) -> mem::Bytes {
+    var key = mem::Bytes.zeroed(18, alloc)
+    key[0] = KIND_DUE
+    mut key.view_mut().write_u64_be(1, value: u64.saturate(time))
+    key[9] = tree
+    mut key.view_mut().write_u64_be(10, value: dir)
+    mut key.append(name)
+    return key
+} due_key
+
+/// What the catalog key `key` lists.
+fn due_of(key: Slice[u8], alloc: mem::Alloc) -> Option[Due] {
+    let Some(parts) = key.split_at(18) else {
+        return None
+    }
+    return Some(Due(time: i64.saturate(parts.head.u64_be(1)), tree: parts.head[9], dir: parts.head.u64_be(10), name: copied_bytes(parts.tail, alloc)))
+} due_of
+
+/// Lists the node at `place` at `expires`, its expiry now, and no longer at `former`, its expiry before, 0 being none; a branch that may hold the node as it was keeps the former time listed.
+pkg fn Store.list_expiry[D: disk::Device](
+    mut self,
+    device: D,
+    place: Place,
+    former: i64,
+    expires: i64,
+    mut staged: Staged,
+    alloc: mem::Alloc,
+    ) fails StoreError uses wait {
+    if expires == former {
+        return
+    }
+    if former != 0 and (place.tree == TREE_MACHINE or self.heads.len() == 1) {
+        try await mut self.derive_catalog(device, key: due_key(former, tree: place.tree, dir: place.dir, name: place.name.view(), alloc).view(), value: None, mut staged, alloc)
+    }
+    if expires != 0 {
+        self.due_from = self.due_from.min(expires)
+        try await mut self.derive_catalog(device, key: due_key(expires, tree: place.tree, dir: place.dir, name: place.name.view(), alloc).view(), value: Some(mem::Bytes.empty(alloc)), mut staged, alloc)
+    }
+} Store.list_expiry
+
+/// Lists stream `stream`, which lies at `place`, at `time`, unless it is listed at an earlier one.
+pkg fn Store.list_stream[D: disk::Device](
+    mut self,
+    device: D,
+    place: Place,
+    stream: u64,
+    time: i64,
+    alloc: mem::Alloc,
+    ) fails StoreError uses wait {
+    let head = try await mut self.stream_head(device, stream, alloc)
+    if head.due != 0 and head.due <= time {
+        return
+    }
+    if head.due != 0 {
+        discard try await mut self.catalog_remove(device, key: due_key(head.due, tree: place.tree, dir: place.dir, name: place.name.view(), alloc).view(), alloc)
+    }
+    self.due_from = self.due_from.min(time)
+    try await mut self.catalog_put(device, key: due_key(time, tree: place.tree, dir: place.dir, name: place.name.view(), alloc).view(), value: b"", alloc)
+    try await mut self.put_stream_head(device, stream, head: StreamHead(heads: head.heads, due: time), alloc)
+} Store.list_stream
+
+/// Visits what is due at `now`, listed no longer: removes the nodes past their expiry, applies the retention of streams and forgets request keys.
+pkg fn Store.tend[D: disk::Device](mut self, device: D, now: ident::WallTime, alloc: mem::Alloc) fails StoreError uses wait {
+    let from = self.due_from
+    if now.utc_ns < from {
+        return
+    }
+    self.due_from = NEVER_DUE
+    match attempt await mut self.visit_due(device, now, alloc) {
+        Ok(_) => return
+        Err(failure) => {
+            self.due_from = from
+            fail failure
+        }
+    }
+} Store.tend
+
+/// Visits each entry due at `now` in the order of their times, and notes the time of the earliest one left.
+fn Store.visit_due[D: disk::Device](mut self, device: D, now: ident::WallTime, alloc: mem::Alloc) fails StoreError uses wait {
+    loop {
+        let leaves = try await mut self.catalog_scan(device, kind: KIND_DUE, from: b"", limit: DUE_AT_ONCE, alloc)
+        for leaf in leaves {
+            let Some(due) = due_of(leaf.key.view(), alloc) else {
+                fail StoreError.Corrupt
+            }
+            if due.time > now.utc_ns {
+                self.due_from = self.due_from.min(due.time)
+                return
+            }
+            discard try await mut self.catalog_remove(device, key: leaf.key.view(), alloc)
+            if due.tree == TREE_NONE {
+                try await mut self.forget_request(device, key: due.name.view(), now, alloc)
+            } else {
+                try await mut self.visit(device, due, now, alloc)
+            }
+        }
+        if leaves.len() < DUE_AT_ONCE {
+            return
+        }
+    }
+} Store.visit_due
+
+/// Visits the node `due` names in the tree of each head: removes it when its expiry has passed, applies its retention when it is a stream listed at that time.
+fn Store.visit[D: disk::Device](
+    mut self,
+    device: D,
+    due: Due,
+    now: ident::WallTime,
+    alloc: mem::Alloc,
+    ) fails StoreError uses wait {
+    let trees: usize = match due.tree == TREE_MACHINE {
+        true => 1
+        false => self.heads.len()
+    }
+    for head in 0..<trees {
+        let place = Place(head: head, tree: due.tree, dir: due.dir, name: copied_bytes(due.name.view(), alloc))
+        let Some(entry) = try await mut self.entry_at(device, place, alloc) else {
+            continue
+        }
+        if entry.expires != 0 and entry.expires <= now.utc_ns {
+            var staged = Staged.empty(alloc)
+            discard try await mut self.set_entry(device, place, entry: None, mut staged, alloc)
+            continue
+        }
+        let Content.Stream(id: id, declaration: _, next: _, entries: _, bytes: _) = entry.content else {
+            continue
+        }
+        let listed = try await mut self.stream_head(device, stream: id, alloc)
+        if listed.due == due.time {
+            try await mut self.put_stream_head(device, stream: id, head: StreamHead(heads: listed.heads, due: 0), alloc)
+            try await mut self.keep_stream(device, place, entry, now, alloc)
+        }
+    }
+} Store.visit

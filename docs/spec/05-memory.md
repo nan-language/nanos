@@ -133,6 +133,7 @@ A **mapped blob** is a store [blob](11-store.md#nodes) read in place, without a 
 - A reader in the shared space reaches the pieces through a read-only byte view ([transfer](07-communication.md#transfer)) (requires [N27](22-nan.md#n27)). A reader in an isolated space gets them mapped read-only and non-executable into its window.
 - A piece stays in the cache while a view or a mapping holds it; pressure level 1 drops only pieces nothing holds (requires [N41](22-nan.md#n41)).
 - The pieces are charged to the blob cache's cell, never to readers. A mapping costs its reader only page tables.
+- A mapping covers 4 MiB at most, and the store holds 64 mappings covering 16 MiB in all at most: a further one ends the oldest, whose views then read nothing.
 
 ## Transfers
 

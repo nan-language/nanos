@@ -1,24 +1,18 @@
-//! Snapshots: a branch's versioned nodes as of a retained commit, read through the tree of the latest flush commit before it on the branch's line with the writes of the commits since laid over it.
+//! Snapshots: a branch's nodes at its head, or its versioned nodes as of a commit of its line, read through the tree of the latest flush commit before it on the line with the writes of the recorded commits since laid over it.
 
-/// The commits a snapshot's search looks back at once.
-const LOOKBACK: u64 = 256
+/// How many entries of a dir are read at once.
+const LEAVES_AT_ONCE: usize = 256
 
-/// A branch's versioned nodes as of a commit: the tree of a flush commit and, laid over it, the entries the commits since wrote, `None` for those they deleted; `live` for the head itself.
+/// The nodes of the branch at `head` as of a commit: its head's own, `live`, or its versioned nodes alone, those of the tree of a flush commit and, laid over it, the entries the commits since wrote, `None` for those they deleted.
 pkg struct Snapshot {
+    pkg head: usize
     pkg commit: u64
     pkg root: tree::Root
     pkg overlay: mem::Map[mem::Bytes, Option[NodeEntry]]
     pkg live: bool
 } Snapshot
 
-/// A commit on a branch's line, by its number, its entry's record and its entry's tree.
-struct LineCommit {
-    number: u64
-    record: Option[disk::Pointer]
-    tree: Option[disk::Pointer]
-} LineCommit
-
-/// The snapshot of the branch at `head` as of commit `at`: its head itself when `at` is the head, `store.thinned` naming the next retained commit when `at` is no retained commit of its line.
+/// The snapshot of the branch at `head` as of commit `at`: its head itself when `at` is the head, that of the retained commit `standing` gives otherwise.
 pkg fn Store.snapshot[D: disk::Device](
     mut self,
     device: D,
@@ -26,31 +20,99 @@ pkg fn Store.snapshot[D: disk::Device](
     at: u64,
     alloc: mem::Alloc,
     ) -> Snapshot fails StoreError uses wait {
-    if at == self.heads[head].branch.head.number {
-        return Snapshot(commit: at, root: self.heads[head].versioned, overlay: mem::Map.empty(alloc), live: true)
-    }
     if at > self.heads[head].branch.head.number {
         fail StoreError.NotFound
     }
-    let Some(target) = try await mut self.line_commit(device, head, number: at, alloc) else {
-        fail StoreError.Thinned(retained: try await mut self.retained_after(device, head, number: at, alloc))
+    var target: Option[Retained] = None
+    if at != self.heads[head].branch.head.number {
+        target = Some(try await mut self.standing(device, head, at, alloc))
     }
-    let line = try await mut self.line_since_flush(device, head, take target, alloc)
-    var snapshot = Snapshot(commit: at, root: tree::Root(tree: TREE_VERSIONED, node: 0, pointer: disk::Pointer.none()), overlay: mem::Map.empty(alloc), live: false)
-    for commit in line {
-        match commit.tree {
-            Some(pointer) => {
-                snapshot.root = tree::Root(tree: TREE_VERSIONED, node: pointer.target, pointer: pointer)
-                mut snapshot.overlay.retain(fn(key: mem::Bytes, value: Option[NodeEntry]) => false)
+    return try await mut self.snapshot_of(device, head, target, alloc)
+} Store.snapshot
+
+/// The retained commit of the line of the branch at `head` whose versioned nodes are those as of commit `at`: `at` itself, or the latest before it when no commit from it on was thinned but unrecorded ones; `store.thinned` naming the next retained commit otherwise.
+fn Store.standing[D: disk::Device](
+    mut self,
+    device: D,
+    head: usize,
+    at: u64,
+    alloc: mem::Alloc,
+    ) -> Retained fails StoreError uses wait {
+    match try await mut self.commit_entry(device, number: at, alloc) {
+        Some(entry) => {
+            if self.on_line(head, meta: entry.meta) {
+                return entry.retained()
             }
-            None => try await mut self.lay_over(device, mut snapshot, commit, alloc)
+        }
+        None => {
+            if at > self.thinned_to {
+                match try await mut self.line_before(device, head, below: at, recorded: false, alloc) {
+                    Some(entry) => return entry.retained()
+                    None => {
+                    }
+                }
+            }
         }
     }
-    if snapshot.root.node == 0 {
-        fail StoreError.Corrupt
+    fail StoreError.Thinned(retained: try await mut self.retained_after(device, head, number: at, alloc))
+} Store.standing
+
+/// The number of the next retained commit of the branch's line after `number`, 0 for none.
+pkg fn Store.retained_after[D: disk::Device](
+    mut self,
+    device: D,
+    head: usize,
+    number: u64,
+    alloc: mem::Alloc,
+    ) -> u64 fails StoreError uses wait {
+    let next = try await mut self.line_from(device, head, number: number + 1, recorded: false, alloc)
+    return match next {
+        Some(entry) => entry.meta.number.number
+        None => 0
     }
-    return snapshot
-} Store.snapshot
+} Store.retained_after
+
+/// The snapshot of the branch at `head` as of the retained commit `target` of its line, or of its head for none.
+pkg fn Store.snapshot_of[D: disk::Device](
+    mut self,
+    device: D,
+    head: usize,
+    target: Option[Retained],
+    alloc: mem::Alloc,
+    ) -> Snapshot fails StoreError uses wait {
+    let number = self.heads[head].branch.head.number
+    let Some(commit) = target else {
+        return self.view_of(head, tree: TREE_VERSIONED, alloc)
+    }
+    if commit.number == number {
+        return self.view_of(head, tree: TREE_VERSIONED, alloc)
+    }
+    var since = mem::List[Retained].empty(alloc)
+    var walk = Walk.of(head, below: commit.number, alloc)
+    var at = commit
+    loop {
+        match at.tree {
+            Some(pointer) => {
+                var snapshot = Snapshot(head: head, commit: commit.number, root: tree::Root(tree: TREE_VERSIONED, node: pointer.target, pointer: pointer), overlay: mem::Map.empty(alloc), live: false)
+                loop {
+                    let Some(later) = mut since.pop() else {
+                        return snapshot
+                    }
+                    try await mut self.lay_over(device, mut snapshot, commit: later, alloc)
+                }
+            }
+            None => {
+            }
+        }
+        if at.recorded {
+            mut since.push(at)
+        }
+        let Some(before) = try await mut self.step_back(device, mut walk, alloc) else {
+            fail StoreError.Corrupt
+        }
+        at = before.retained()
+    }
+} Store.snapshot_of
 
 /// The entry of `name` in dir `dir` as `snapshot` shows it.
 pkg fn Store.snapshot_entry[D: disk::Device](
@@ -73,7 +135,18 @@ pkg fn Store.snapshot_entry[D: disk::Device](
     return Some(try NodeEntry.decode_from(bytes.view(), alloc))
 } Store.snapshot_entry
 
-/// The children of dir `dir` as `snapshot` shows them, in name order, each with its name.
+/// The root of `tree` as `snapshot` shows it: `store.unversioned` for the trees a past commit shows nothing of.
+fn Store.root_in(self, snapshot: Snapshot, tree: u8) -> tree::Root fails StoreError {
+    if tree == snapshot.root.tree {
+        return snapshot.root
+    }
+    if not snapshot.live {
+        fail StoreError.Unversioned
+    }
+    return self.root_at(snapshot.head, tree)
+} Store.root_in
+
+/// The children of dir `dir` as `snapshot` shows them in the tree of its root, in the dir's order.
 pkg fn Store.snapshot_children[D: disk::Device](
     mut self,
     device: D,
@@ -81,30 +154,138 @@ pkg fn Store.snapshot_children[D: disk::Device](
     dir: u64,
     alloc: mem::Alloc,
     ) -> mem::List[Child] fails StoreError uses wait {
-    let prefix = dir_prefix(dir, alloc)
-    let leaves = try await mut self.tree_scan(device, root: snapshot.root, prefix: prefix.view(), from: prefix.view(), limit: 0xFFFF_FFFF, alloc)
-    var merged = mem::Map[mem::Bytes, Option[NodeEntry]].empty(alloc)
-    for leaf in take leaves {
-        let entry = try NodeEntry.decode_from(leaf.value.view(), alloc)
-        discard mut merged.insert(take leaf.key, value: Some(take entry))
-    }
-    for laid in snapshot.overlay.cursor() {
-        if laid.key().view().prefix(8) == prefix.view().prefix(8) {
-            discard mut merged.insert(copied_bytes(laid.key().view(), alloc), value: copied_entry(laid.value(), alloc))
-        }
-    }
-    var children = mem::List[Child].empty(alloc)
-    for entry in take merged {
-        let Some(held) = entry.value else {
-            continue
-        }
-        let Some(parts) = entry.key.view().split_at(8) else {
-            continue
-        }
-        mut children.push(Child(name: copied_bytes(parts.tail, alloc), entry: take held))
-    }
-    return children
+    let all = Window.of(ChildDir(tree: snapshot.root.tree, dir: dir), alloc)
+    return try await mut self.children_in(device, snapshot, window: all, limit: 0xFFFF_FFFF, now_ns: 0, alloc)
 } Store.snapshot_children
+
+/// The children of dir `children` whose keys lie from `low` on and below `high`.
+pkg struct Window {
+    pkg children: ChildDir
+    pkg low: mem::Bytes
+    pkg high: mem::Bytes
+} Window
+
+/// The window of all the children of dir `children`.
+pkg fn Window.of(children: ChildDir, alloc: mem::Alloc) -> Window {
+    return Window(children: children, low: dir_prefix(children.dir, alloc), high: dir_prefix(children.dir + 1, alloc))
+} Window.of
+
+/// A write laid over a tree: its key and entry, `None` for a deletion.
+struct Cover {
+    key: mem::Bytes
+    entry: Option[NodeEntry]
+} Cover
+
+/// The writes of a window laid over the tree of the snapshot's root, in the dir's order.
+fn Snapshot.covers(self, window: Window, alloc: mem::Alloc) -> mem::List[Cover] {
+    var found = mem::List[Cover].empty(alloc)
+    for laid in self.overlay.cursor() {
+        if laid.key().view() >= window.low.view() and laid.key().view() < window.high.view() {
+            mut found.push(Cover(key: copied_bytes(laid.key().view(), alloc), entry: copied_entry(laid.value(), alloc)))
+        }
+    }
+    return found
+} Snapshot.covers
+
+/// The children a read gathers, those past their expiry at `now_ns` left out, until it has `limit`.
+struct Gathered {
+    children: mem::List[Child]
+    limit: usize
+    now_ns: i64
+} Gathered
+
+/// Adds the child of key `key` and entry `entry`, `None` for one deleted, unless it has expired or enough are gathered.
+fn Gathered.add(mut self, key: Slice[u8], take entry: Option[NodeEntry], alloc: mem::Alloc) {
+    let Some(held) = entry else {
+        return
+    }
+    if self.full() or (held.expires != 0 and held.expires <= self.now_ns) {
+        return
+    }
+    mut self.children.push(Child(name: child_name(key, alloc), entry: take held))
+} Gathered.add
+
+fn Gathered.full(self) -> bool = self.children.len() >= self.limit
+
+/// The children of a window as `snapshot` shows them, those past their expiry at `now_ns` left out, in the dir's order, at most `limit`.
+pkg fn Store.children_in[D: disk::Device](
+    mut self,
+    device: D,
+    snapshot: Snapshot,
+    window: Window,
+    limit: usize,
+    now_ns: i64,
+    alloc: mem::Alloc,
+    ) -> mem::List[Child] fails StoreError uses wait {
+    let root = try self.root_in(snapshot, tree: window.children.tree)
+    let prefix = dir_prefix(window.children.dir, alloc)
+    var covers = snapshot.covers(window, alloc)
+    var gathered = Gathered(children: mem::List.empty(alloc), limit: limit, now_ns: now_ns)
+    var from = copied_bytes(window.low.view(), alloc)
+    var next: usize = 0
+    loop {
+        let most = (limit - gathered.children.len()).min(LEAVES_AT_ONCE)
+        let leaves = try await mut self.tree_scan(device, root, prefix: prefix.view(), from: from.view(), limit: most, alloc)
+        var ended = leaves.len() < most
+        for leaf in leaves {
+            let key = leaf.key.view()
+            if key >= window.high.view() {
+                ended = true
+                break
+            }
+            while next < covers.len() and covers[next].key.view() < key {
+                mut gathered.add(covers[next].key.view(), entry: mut covers[next].entry.extract(), alloc)
+                next += 1
+            }
+            if next < covers.len() and covers[next].key.view() == key {
+                mut gathered.add(key, entry: mut covers[next].entry.extract(), alloc)
+                next += 1
+            } else {
+                mut gathered.add(key, entry: Some(try NodeEntry.decode_from(leaf.value.view(), alloc)), alloc)
+            }
+            from = key_after(key, alloc)
+        }
+        if ended or gathered.full() {
+            break
+        }
+    }
+    while next < covers.len() {
+        mut gathered.add(covers[next].key.view(), entry: mut covers[next].entry.extract(), alloc)
+        next += 1
+    }
+    return gathered.children
+} Store.children_in
+
+/// The count of the children of a window that `snapshot` shows and the bytes of their entries, by the index's subtree totals.
+pkg fn Store.totals_in[D: disk::Device](
+    mut self,
+    device: D,
+    snapshot: Snapshot,
+    window: Window,
+    alloc: mem::Alloc,
+    ) -> tree::Totals fails StoreError uses wait {
+    let root = try self.root_in(snapshot, tree: window.children.tree)
+    var totals = try await mut self.tree_count(device, root, from: window.low.view(), to: window.high.view(), alloc)
+    for cover in snapshot.covers(window, alloc) {
+        match try await mut self.tree_get(device, root, key: cover.key.view(), alloc) {
+            Some(bytes) => {
+                totals.count = totals.count.saturating_sub(1)
+                totals.bytes = totals.bytes.saturating_sub(u64.widen(bytes.len()))
+            }
+            None => {
+            }
+        }
+        match cover.entry {
+            Some(entry) => {
+                totals.count += 1
+                totals.bytes += u64.widen(wire_of(entry, alloc).len())
+            }
+            None => {
+            }
+        }
+    }
+    return totals
+} Store.totals_in
 
 /// A child of a dir in a snapshot: its name and entry.
 pkg struct Child {
@@ -151,7 +332,7 @@ fn Store.lay_over[D: disk::Device](
     mut self,
     device: D,
     mut snapshot: Snapshot,
-    commit: LineCommit,
+    commit: Retained,
     alloc: mem::Alloc,
     ) fails StoreError uses wait {
     let Some(pointer) = commit.record else {
@@ -171,137 +352,3 @@ pkg fn Store.commit_record[D: disk::Device](mut self, device: D, pointer: disk::
     let record = try await mut self.record_at(device, address: pointer.target, pointer, alloc)
     return try decode_commit_record(record.payload.view(), alloc)
 } Store.commit_record
-
-/// The commits of the branch's line from the latest flush commit at or before `target` up to `target`, in order.
-fn Store.line_since_flush[D: disk::Device](
-    mut self,
-    device: D,
-    head: usize,
-    take target: LineCommit,
-    alloc: mem::Alloc,
-    ) -> mem::List[LineCommit] fails StoreError uses wait {
-    var line = mem::List[LineCommit].empty(alloc)
-    if target.tree.is_some() {
-        mut line.push(take target)
-        return line
-    }
-    let number = target.number
-    var low = number
-    loop {
-        low = low.saturating_sub(LOOKBACK)
-        let found = try await mut self.line_commits(device, head, from: low, to: number, alloc)
-        var flush_at: Option[usize] = None
-        for at in 0..<found.len() {
-            if found[at].tree.is_some() {
-                flush_at = Some(at)
-            }
-        }
-        match flush_at {
-            Some(start) => {
-                for at in start..<found.len() {
-                    mut line.push(LineCommit(number: found[at].number, record: found[at].record, tree: found[at].tree))
-                }
-                mut line.push(take target)
-                return line
-            }
-            None => {
-            }
-        }
-        if low <= 1 {
-            fail StoreError.Corrupt
-        }
-    }
-} Store.line_since_flush
-
-/// The retained commits of the branch's line numbered from `from` to below `to`, in order.
-fn Store.line_commits[D: disk::Device](
-    mut self,
-    device: D,
-    head: usize,
-    from: u64,
-    to: u64,
-    alloc: mem::Alloc,
-    ) -> mem::List[LineCommit] fails StoreError uses wait {
-    var start = Array[u8, 8].filled(0)
-    mut start.view_mut().write_u64_be(0, value: from)
-    let leaves = try await mut self.catalog_scan(device, kind: KIND_COMMIT, from: start.view(), limit: usize.widen(to - from) + 1, alloc)
-    var commits = mem::List[LineCommit].empty(alloc)
-    for leaf in leaves {
-        let number = leaf.key.view().u64_be(1)
-        if number >= to {
-            break
-        }
-        let entry = try decode_commit_entry(leaf.value.view(), alloc)
-        if self.on_line(head, meta: entry.meta) {
-            mut commits.push(line_commit_of(entry))
-        }
-    }
-    return commits
-} Store.line_commits
-
-/// The commit numbered `number` when it is a retained commit of the line of the branch at `head`.
-fn Store.line_commit[D: disk::Device](
-    mut self,
-    device: D,
-    head: usize,
-    number: u64,
-    alloc: mem::Alloc,
-    ) -> Option[LineCommit] fails StoreError uses wait {
-    let Some(bytes) = try await mut self.catalog_get(device, key: number_key(KIND_COMMIT, number, width: 8, alloc).view(), alloc) else {
-        return None
-    }
-    let entry = try decode_commit_entry(bytes.view(), alloc)
-    if not self.on_line(head, meta: entry.meta) {
-        return None
-    }
-    return Some(line_commit_of(entry))
-} Store.line_commit
-
-/// The number of the next retained commit of the branch's line after `number`, 0 for none.
-fn Store.retained_after[D: disk::Device](
-    mut self,
-    device: D,
-    head: usize,
-    number: u64,
-    alloc: mem::Alloc,
-    ) -> u64 fails StoreError uses wait {
-    let found = try await mut self.line_commits(device, head, from: number + 1, to: self.heads[head].branch.head.number + 1, alloc)
-    if found.len() == 0 {
-        return 0
-    }
-    return found[0].number
-} Store.retained_after
-
-/// The number of the latest retained commit of the branch's line numbered at most `number`, whose versioned nodes are those of commit `number`: the commits after it that are thinned are unrecorded, or recorded and held by the retained commits after them. `store.thinned` naming the next retained commit when the line retains none.
-pkg fn Store.retained_through[D: disk::Device](
-    mut self,
-    device: D,
-    head: usize,
-    number: u64,
-    alloc: mem::Alloc,
-    ) -> u64 fails StoreError uses wait {
-    var high = number + 1
-    loop {
-        let low = high.saturating_sub(LOOKBACK)
-        let found = try await mut self.line_commits(device, head, from: low, to: high, alloc)
-        if found.len() > 0 {
-            return found[found.len() - 1].number
-        }
-        if low <= 1 {
-            fail StoreError.Thinned(retained: try await mut self.retained_after(device, head, number, alloc))
-        }
-        high = low
-    }
-} Store.retained_through
-
-fn line_commit_of(entry: CommitEntry) -> LineCommit {
-    let record = match entry.record {
-        Some(bytes) => disk::Pointer.of_bytes(bytes.view())
-        None => None
-    }
-    let tree = match entry.tree {
-        Some(bytes) => disk::Pointer.of_bytes(bytes.view())
-        None => None
-    }
-    return LineCommit(number: entry.meta.number.number, record: record, tree: tree)
-} line_commit_of

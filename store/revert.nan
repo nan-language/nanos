@@ -30,25 +30,26 @@ pub fn Store.revert[D: disk::Device](
     }
     try await mut self.bound_log(device, adding: 0, now, alloc)
     let head = try self.head_named(branch)
-    let Some(found) = try await mut self.line_commit(device, head, number: commit.number, alloc) else {
+    let Some(found) = try await mut self.commit_entry(device, number: commit.number, alloc) else {
         fail StoreError.Thinned(retained: try await mut self.retained_after(device, head, number: commit.number, alloc))
     }
-    let Some(pointer) = found.record else {
+    if not self.on_line(head, meta: found.meta) {
+        fail StoreError.Thinned(retained: try await mut self.retained_after(device, head, number: commit.number, alloc))
+    }
+    let Some(base) = try await mut self.line_before(device, head, below: commit.number, recorded: true, alloc) else {
+        if found.meta.kind == CommitKind.Genesis {
+            fail StoreError.Kind
+        }
         fail StoreError.Thinned(retained: commit.number)
     }
-    let record = try await mut self.commit_record(device, pointer, alloc)
-    if record.meta.parents.len() == 0 {
-        fail StoreError.Kind
-    }
-    let base = try await mut self.retained_through(device, head, number: record.meta.parents[0].number, alloc)
-    let parent = try await mut self.snapshot(device, head, at: base, alloc)
-    let written = try await mut self.reverted_nodes(device, parent, nodes: written_nodes(record, alloc), alloc)
+    let parent = try await mut self.snapshot_of(device, head, target: Some(base.retained()), alloc)
+    let written = try await mut self.nodes_changed(device, head, parent, commit: found.retained(), alloc)
     let current = self.view_of(head, tree: TREE_VERSIONED, alloc)
     var conflicts = mem::List[Conflict].empty(alloc)
     for node in written {
         let now_entry = try await mut self.snapshot_entry(device, snapshot: current, dir: node.dir, name: node.name.view(), alloc)
-        if changed_from(node.entry, now: now_entry) {
-            let before = try await mut self.snapshot_entry(device, snapshot: parent, dir: node.dir, name: node.name.view(), alloc)
+        let before = try await mut self.snapshot_entry(device, snapshot: parent, dir: node.dir, name: node.name.view(), alloc)
+        if changed_from(node.entry, now: now_entry) and not redeclares_alone(before, wrote: node.entry, now: now_entry) {
             let conflict = Conflict(path: copied_path(node.path, alloc), field: None, kind: ConflictKind.Both, base: try await mut self.side_hash(device, snapshot: parent, entry: before, alloc), source: None, target: try await mut self.side_hash(device, snapshot: current, entry: now_entry, alloc))
             mut conflicts.push(take conflict)
         }
@@ -57,7 +58,7 @@ pub fn Store.revert[D: disk::Device](
         fail StoreError.ConflictRevert(take conflicts)
     }
     if dry_run {
-        return try await mut self.revert_writes(device, parent, written: written.view(), alloc)
+        return try await mut self.revert_writes(device, head, parent, written: written.view(), alloc)
     }
     var staged = Staged.empty(alloc)
     let origins = try await mut self.origin_id(device, labels: stamp.origins.view(), mut staged, alloc)
@@ -77,7 +78,111 @@ pub fn Store.revert[D: disk::Device](
     return Reverted.Committed(try await mut self.finish(device, take meta, take staged, alloc))
 } Store.revert
 
-/// Restores each node `written` names to its entry in `parent`, a dir with all it held there.
+/// The nodes a revert of the retained commit `commit` restores to their entries in `parent`, the snapshot of the retained commit before it on the line of the branch at `head`: those its record shows it wrote, or, when it may have taken over the changes of commits thinned since that one, those that differ between the two.
+fn Store.nodes_changed[D: disk::Device](
+    mut self,
+    device: D,
+    head: usize,
+    parent: Snapshot,
+    commit: Retained,
+    alloc: mem::Alloc,
+    ) -> mem::List[Written] fails StoreError uses wait {
+    if parent.commit < self.thinned_to {
+        let after = try await mut self.snapshot_of(device, head, target: Some(commit), alloc)
+        return try await mut self.nodes_between(device, old: parent, new: after, alloc)
+    }
+    let Some(pointer) = commit.record else {
+        fail StoreError.Corrupt
+    }
+    let record = try await mut self.commit_record(device, pointer, alloc)
+    return try await mut self.reverted_nodes(device, parent, nodes: written_nodes(record, alloc), alloc)
+} Store.nodes_changed
+
+/// The versioned nodes that differ between two snapshots, each as `new` shows it, a dir added, removed or replaced standing for all it holds.
+fn Store.nodes_between[D: disk::Device](
+    mut self,
+    device: D,
+    old: Snapshot,
+    new: Snapshot,
+    alloc: mem::Alloc,
+    ) -> mem::List[Written] fails StoreError uses wait {
+    var nodes = mem::List[Written].empty(alloc)
+    var pending = mem::List[SharedDir].empty(alloc)
+    mut pending.push(SharedDir(path: ident::Path(text: text::String.of("/", alloc)), dir: TOP_DIR))
+    loop {
+        let Some(shared) = mut pending.pop() else {
+            return nodes
+        }
+        for node in take (try await mut self.dir_comparisons(device, old, new, path: shared.path, before: shared.dir, after: shared.dir, alloc)) {
+            let Comparing(path: path, before: before, after: after) = node
+            if unchanged_node(before, after) {
+                continue
+            }
+            let below = try shared_dir(before, after, alloc)
+            if below != 0 {
+                mut pending.push(SharedDir(path: copied_path(path, alloc), dir: below))
+            }
+            if unchanged_dir(before, after) {
+                continue
+            }
+            mut nodes.push(Written(dir: shared.dir, name: last_segment(path, alloc), path: take path, entry: take after))
+        }
+    }
+} Store.nodes_between
+
+/// A dir two snapshots both show: its path and id.
+struct SharedDir {
+    path: ident::Path
+    dir: u64
+} SharedDir
+
+/// The dir of versioned children two entries of a name both hold, 0 for none.
+fn shared_dir(before: Option[NodeEntry], after: Option[NodeEntry], alloc: mem::Alloc) -> u64 fails StoreError {
+    let Some(was) = before else {
+        return 0
+    }
+    let Some(now) = after else {
+        return 0
+    }
+    let below = try child_dir(now, tree: TREE_VERSIONED, alloc)
+    if below.tree != TREE_VERSIONED or dir_id(was) != below.dir {
+        return 0
+    }
+    return below.dir
+} shared_dir
+
+/// Whether two entries of a name are of one version, with nothing below changed.
+fn unchanged_node(before: Option[NodeEntry], after: Option[NodeEntry]) -> bool {
+    let Some(was) = before else {
+        return after.is_none()
+    }
+    let Some(now) = after else {
+        return false
+    }
+    return was.version == now.version and was.subtree == now.subtree and was.kind == now.kind
+} unchanged_node
+
+/// The last segment of `path`.
+fn last_segment(path: ident::Path, alloc: mem::Alloc) -> mem::Bytes {
+    let segments = path.segments(alloc)
+    if segments.len() == 0 {
+        return mem::Bytes.empty(alloc)
+    }
+    return copied_bytes(segments[segments.len() - 1].view(), alloc)
+} last_segment
+
+/// Whether a commit that found the dir of `before` and left it as `wrote` changed its declaration alone, and the head shows it, `now`, declared as that commit left it: whatever later commits changed below, a revert restores the declaration.
+fn redeclares_alone(before: Option[NodeEntry], wrote: Option[NodeEntry], now: Option[NodeEntry]) -> bool {
+    let Some(was) = before else {
+        return false
+    }
+    let Some(left) = wrote else {
+        return false
+    }
+    return dir_id(was) != 0 and dir_id(was) == dir_id(left) and unchanged_dir(wrote, after: now)
+} redeclares_alone
+
+/// Restores each node `written` names to its entry in `parent`.
 fn Store.restore[D: disk::Device](
     mut self,
     device: D,
@@ -88,23 +193,12 @@ fn Store.restore[D: disk::Device](
     alloc: mem::Alloc,
     ) fails StoreError uses wait {
     for node in written {
-        let before = try await mut self.snapshot_entry(device, snapshot: parent, dir: node.dir, name: node.name.view(), alloc)
+        let was = try await mut self.snapshot_entry(device, snapshot: parent, dir: node.dir, name: node.name.view(), alloc)
         let place = Place(head: writing.head, tree: TREE_VERSIONED, dir: node.dir, name: copied_bytes(node.name.view(), alloc))
-        let Some(held) = before else {
-            discard try await mut self.set_entry(device, place, entry: None, mut staged, alloc)
-            try await mut self.touch_path(device, path: node.path, head: writing.head, children_changed: true, mut staged, alloc)
-            continue
-        }
-        var entry = try held.copied(alloc)
-        entry.version = writing.number
-        entry.hash = None
-        let children = try child_dir(held, tree: TREE_VERSIONED, alloc)
-        let had = node.entry.is_some()
-        discard try await mut self.set_entry(device, place, entry: Some(take entry), mut staged, alloc)
-        if children.dir != 0 and children.tree == TREE_VERSIONED and not had {
-            try await mut self.copy_subtree(device, snapshot: parent, head: writing.head, dir: children.dir, mut staged, alloc)
-        }
-        try await mut self.touch_path(device, path: node.path, head: writing.head, children_changed: not had, mut staged, alloc)
+        let now = try await mut self.entry_at(device, place, alloc)
+        let added = was.is_none() or now.is_none()
+        try await mut self.bring_back(device, past: parent, place, was, now, writing, mut staged, alloc)
+        try await mut self.touch_path(device, path: node.path, head: writing.head, children_changed: added, mut staged, alloc)
     }
 } Store.restore
 
@@ -127,28 +221,35 @@ fn Store.touch_path[D: disk::Device](
     mut staged.touch(resolution.found.view(), count, children_changed, alloc)
 } Store.touch_path
 
-/// The writes a revert of the nodes `written` names to their entries in `parent` commits, with the origin labels of those entries.
+/// The writes bringing the nodes `written` names back to their entries in `parent` on the branch at `head`, with the origin labels of what they bring back: a `Restore` for a dir the head no longer holds and for a secret record, whose value no write states.
 fn Store.revert_writes[D: disk::Device](
     mut self,
     device: D,
+    head: usize,
     parent: Snapshot,
     written: Slice[Written],
     alloc: mem::Alloc,
     ) -> Reverted fails StoreError uses wait {
     var writes = mem::List[Write].empty(alloc)
-    var origins = mem::List[ident::OriginLabel].empty(alloc)
+    var sets = mem::Set[u32].empty(alloc)
     for node in written {
-        let before = try await mut self.snapshot_entry(device, snapshot: parent, dir: node.dir, name: node.name.view(), alloc)
+        let was = try await mut self.snapshot_entry(device, snapshot: parent, dir: node.dir, name: node.name.view(), alloc)
         let path = copied_path(node.path, alloc)
-        let Some(held) = before else {
+        let Some(held) = was else {
             mut writes.push(Write.Delete(path: take path))
             continue
         }
-        let labels = try await mut self.origin_labels(device, id: held.origins, alloc)
-        for label in take labels {
-            if origins.position(fn(known: ident::OriginLabel) => known == label).is_none() {
-                mut origins.push(take label)
-            }
+        discard mut sets.insert(held.origins)
+        let place = Place(head: head, tree: TREE_VERSIONED, dir: node.dir, name: copied_bytes(node.name.view(), alloc))
+        let now = try await mut self.entry_at(device, place, alloc)
+        let below = try dir_gone(held, now, alloc)
+        if held.secret != 0 {
+            discard try self.seed_of(held.secret)
+        }
+        if below != 0 or held.secret != 0 {
+            try await mut self.origins_below(device, snapshot: parent, dir: below, mut sets, alloc)
+            mut writes.push(Write.Restore(path: take path, from: ident::CommitId(number: parent.commit)))
+            continue
         }
         let write = match held.content {
             Content.Blob(id: id, size: _) => Write.Put(path: take path, value: Value.Blob(id))
@@ -158,10 +259,48 @@ fn Store.revert_writes[D: disk::Device](
         }
         mut writes.push(take write)
     }
-    return Reverted.Writes(writes: take writes, origins: take origins)
+    return Reverted.Writes(writes: take writes, origins: try await mut self.labels_of(device, sets, alloc))
 } Store.revert_writes
 
-/// The nodes among `nodes` a revert restores: neither a dir whose children alone changed, the dir and its declaration as they were in `parent`, nor a node below a dir the revert deletes.
+/// Adds to `sets` the origin set of each node below dir `dir` in `snapshot`, dir 0 holding none.
+fn Store.origins_below[D: disk::Device](
+    mut self,
+    device: D,
+    snapshot: Snapshot,
+    dir: u64,
+    mut sets: mem::Set[u32],
+    alloc: mem::Alloc,
+    ) fails StoreError uses wait {
+    var pending = mem::List[u64].empty(alloc)
+    mut pending.push(dir)
+    loop {
+        let Some(read) = mut pending.pop() else {
+            return
+        }
+        if read == 0 {
+            continue
+        }
+        for child in try await mut self.snapshot_children(device, snapshot, dir: read, alloc) {
+            discard mut sets.insert(child.entry.origins)
+            mut pending.push(try dir_gone(child.entry, now: None, alloc))
+        }
+    }
+} Store.origins_below
+
+/// The labels of the origin sets `sets`, each once.
+fn Store.labels_of[D: disk::Device](mut self, device: D, sets: mem::Set[u32], alloc: mem::Alloc) -> mem::List[ident::OriginLabel] fails StoreError uses wait {
+    var labels = mem::List[ident::OriginLabel].empty(alloc)
+    for id in sets {
+        for label in take (try await mut self.origin_labels(device, id, alloc)) {
+            if labels.position(fn(known: ident::OriginLabel) => known == label).is_none() {
+                mut labels.push(take label)
+            }
+        }
+    }
+    return labels
+} Store.labels_of
+
+/// The nodes among `nodes` a revert restores: neither a dir whose children alone changed, nor a node the commit both made and deleted, nor one below a dir the commit made, whose place alone the revert gives back what it held in `parent`.
 fn Store.reverted_nodes[D: disk::Device](
     mut self,
     device: D,
@@ -169,23 +308,31 @@ fn Store.reverted_nodes[D: disk::Device](
     take nodes: mem::List[Written],
     alloc: mem::Alloc,
     ) -> mem::List[Written] fails StoreError uses wait {
-    var deleted = mem::List[ident::Path].empty(alloc)
+    var made = mem::List[ident::Path].empty(alloc)
     var kept = mem::List[Written].empty(alloc)
     for node in take nodes {
         let before = try await mut self.snapshot_entry(device, snapshot: parent, dir: node.dir, name: node.name.view(), alloc)
-        if below_any(deleted.view(), path: node.path) {
+        if below_any(made.view(), path: node.path) or unchanged_dir(before, after: node.entry) {
             continue
         }
-        if unchanged_dir(before, after: node.entry) {
-            continue
+        if held_dir_of(before) != held_dir_of(node.entry) or before.is_none() {
+            mut made.push(copied_path(node.path, alloc))
         }
-        if before.is_none() {
-            mut deleted.push(copied_path(node.path, alloc))
+        if before.is_none() and node.entry.is_none() {
+            continue
         }
         mut kept.push(take node)
     }
     return kept
 } Store.reverted_nodes
+
+/// The id of the dir an entry is of, 0 for none.
+fn held_dir_of(entry: Option[NodeEntry]) -> u64 {
+    return match entry {
+        Some(held) => dir_id(held)
+        None => 0
+    }
+} held_dir_of
 
 /// Whether a node is the same dir before and after a commit, of one id and one declaration.
 fn unchanged_dir(before: Option[NodeEntry], after: Option[NodeEntry]) -> bool {
@@ -210,14 +357,14 @@ fn below_any(dirs: Slice[ident::Path], path: ident::Path) -> bool {
 } below_any
 
 /// The id of a dir entry, 0 for any other.
-fn dir_id(entry: NodeEntry) -> u64 {
+pkg fn dir_id(entry: NodeEntry) -> u64 {
     return match entry.content {
         Content.Dir(id: id, declaration: _, digest: _, next: _) => id
         else => 0
     }
 } dir_id
 
-/// The versioned nodes a commit's record shows it wrote, each with its path, the dirs whose children alone it changed left out.
+/// The versioned nodes a commit's record shows it wrote, each with its path and its entry as the commit left it, in the order of the first write of each, the dirs whose children alone it changed left out.
 fn written_nodes(record: CommitRecord, alloc: mem::Alloc) -> mem::List[Written] {
     let number = record.meta.number.number
     var places = mem::Map[u64, mem::Bytes].empty(alloc)
@@ -247,8 +394,14 @@ fn written_nodes(record: CommitRecord, alloc: mem::Alloc) -> mem::List[Written] 
         let Some(path) = path_in(places, parents, dir: write.dir, name: write.name.view(), alloc) else {
             continue
         }
-        if wrote and nodes.position(fn(node: Written) => node.path == path).is_none() {
-            mut nodes.push(Written(dir: write.dir, name: copied_bytes(write.name.view(), alloc), path: take path, entry: copied_entry(write.entry, alloc)))
+        if not wrote {
+            continue
+        }
+        match nodes.position(fn(node: Written) => node.path == path) {
+            Some(at) => {
+                nodes[at].entry = copied_entry(write.entry, alloc)
+            }
+            None => mut nodes.push(Written(dir: write.dir, name: copied_bytes(write.name.view(), alloc), path: take path, entry: copied_entry(write.entry, alloc)))
         }
     }
     return nodes

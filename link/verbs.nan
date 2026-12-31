@@ -1,10 +1,7 @@
 //! The reading verbs: each request's block, as the keyed task running it computes it.
 
-/// The most children of a dir `get` lists.
-const LISTED: u32 = 4_096
-
-/// The most entries of a stream one read gives.
-const READ_ENTRIES: u32 = 4_096
+/// The most children of a dir one read gives.
+const LISTED: u32 = 1_024
 
 /// The bytes of a blob's `piece`.
 const PIECE_BYTES: u64 = 4_096
@@ -285,7 +282,7 @@ fn instance_record(name: Str, tree: store::service::View, reader: ident::Princip
     return Some(take record)
 } instance_record
 
-/// `get <path> [--at <commit or branch>]`: the node at `path`, as of the commit or at the head of the branch, as a `node`, `dir`, `stream` or `blob` record, the verdict line naming `operand`.
+/// `get <path> [--at <commit or branch>]`: the node at `path`, as of the commit or at the head of the branch, as a `node`, `dir`, `stream` or `blob` record and an `entry` record for each node below it, the verdict line naming `operand`.
 fn get(
     request: Request,
     path: Str,
@@ -300,48 +297,112 @@ fn get(
     let Some(named) = path_of(path, alloc) else {
         return failed_block(id, verb, operand, failure: Failure.of("request.invalid-operand", subject: path, alloc).expecting("a path", found: path, alloc), alloc)
     }
-    var at: Option[ident::CommitId] = None
     var view = tree
     match request.flag("at") {
         Some(written) => {
-            match ident::CommitId.of_text(written) {
-                Some(commit) => {
-                    at = Some(commit)
-                }
-                None => {
-                    view = match first attempt await tree.on_branch(text::String.of(written, alloc), alloc) {
-                        Ok(store::service::Branched(branch: _, view: reached)) => reached
-                        Err(store::service::ViewError.Cancelled(cancelled)) => fail cancelled
-                        Err(failed) => return failed_block(id, verb, operand, failure: Failure.of(failed.code().as_str(), subject: written, alloc).expecting("a commit #<n> or a branch", found: written, alloc), alloc)
-                    }
-                }
+            view = match first attempt await view_at(tree, written, alloc) {
+                Ok(reached) => reached
+                Err(store::service::ViewError.Cancelled(cancelled)) => fail cancelled
+                Err(failed) => return failed_block(id, verb, operand, failure: Failure.of(failed.code().as_str(), subject: written, alloc).expecting("a commit #<n> or a branch", found: written, alloc), alloc)
             }
         }
         None => {
         }
     }
-    let node = match first attempt await view.get(take named, at, alloc) {
-        Ok(found) => found
+    var block = Block.of(Verdict.Ok, id, verb, operand, alloc)
+    match first attempt await show_node(mut block, path: take named, tree: view, cut: request_cut(request, budget, alloc), reader, alloc) {
+        Ok(_) => return block
         Err(store::service::ViewError.Cancelled(cancelled)) => fail cancelled
         Err(failed) => return failed_block(id, verb, operand, failure: Failure.of(failed.code().as_str(), subject: path, alloc), alloc)
     }
-    var block = Block.of(Verdict.Ok, id, verb, operand, alloc)
-    match node.kind {
-        store::NodeKind.Record => match shown_approval(node, alloc) {
-            Some(approval) => mut block.records.push(approval_shown(approval, reader, alloc))
-            None => mut block.records.push(node_record(node, reader, alloc))
-        }
-        store::NodeKind.Stream => mut block.records.push(stream_record(node, alloc))
-        store::NodeKind.Blob => try await blob_pieces(mut block, node, tree: view, at, cut: request_cut(request, budget, alloc), reader, alloc)
-        store::NodeKind.Dir => {
-            mut block.records.push(dir_record(node, alloc))
-            for entry in try await entries_of(view, path: node.path, alloc) {
-                mut block.records.push(entry_record(entry, reader, alloc))
+} get
+
+/// `tree` as of the commit, or at the head of the branch, `written` names.
+fn view_at(tree: store::service::View, written: Str, alloc: mem::Alloc) -> store::service::View fails store::service::ViewError uses wait {
+    match ident::CommitId.of_text(written) {
+        Some(commit) => {
+            let Ok(dated) = attempt tree.at_commit(commit) else {
+                fail store::service::ViewError.Revoked
             }
+            return dated
+        }
+        None => {
         }
     }
-    return block
-} get
+    let store::service::Branched(branch: _, view: reached) = try await tree.on_branch(text::String.of(written, alloc), alloc)
+    return reached
+} view_at
+
+/// Adds to `block` the record of the node at `path`, read through `tree`, and those of the nodes below it or of the pieces of its blob that `cut` can show, the others counted as skipped or elided.
+fn show_node(
+    mut block: Block,
+    take path: ident::Path,
+    tree: store::service::View,
+    cut: Cut,
+    reader: ident::Principal,
+    alloc: mem::Alloc,
+    ) fails store::service::ViewError uses wait {
+    let node = try await tree.get(take path, at: None, alloc)
+    match node.kind {
+        store::NodeKind.Record => {
+            let record = match shown_approval(node, alloc) {
+                Some(approval) => approval_shown(approval, reader, alloc)
+                None => node_record(node, reader, alloc)
+            }
+            mut block.records.push(take record)
+            if node.subtree.is_some() {
+                let count = try await tree.count(path_named(node.path.text.as_str(), alloc), from: None, to: None, alloc)
+                try await show_entries(mut block, path: node.path, children: count.children, tree, cut, reader, alloc)
+            }
+        }
+        store::NodeKind.Stream => mut block.records.push(stream_record(node, alloc))
+        store::NodeKind.Blob => try await blob_pieces(mut block, node, tree, cut, reader, alloc)
+        store::NodeKind.Dir => {
+            mut block.records.push(dir_record(node, alloc))
+            try await show_entries(mut block, path: node.path, children: node.size, tree, cut, reader, alloc)
+        }
+    }
+} show_node
+
+/// Adds to `block`, which holds the record of the node at `path`, the `entry` records of its `children` children that `cut` can show, counting as skipped every record before them and as elided those after them.
+fn show_entries(
+    mut block: Block,
+    path: ident::Path,
+    children: u64,
+    tree: store::service::View,
+    cut: Cut,
+    reader: ident::Principal,
+    alloc: mem::Alloc,
+    ) fails store::service::ViewError uses wait {
+    if cut.skip > 0 {
+        discard mut block.records.pop()
+    }
+    let from = cut.skip.saturating_sub(1)
+    let end = from.saturating_add(cut.records())
+    var at: u64 = 0
+    var after: Option[text::String] = None
+    while at < children.min(end) {
+        let limit = u32.saturate(end - at).min(LISTED)
+        let store::Listing(entries: entries, next: next) = try await tree.list(path_named(path.text.as_str(), alloc), take after, limit, alloc)
+        for entry in take entries {
+            if at >= from {
+                mut block.records.push(entry_record(entry, reader, alloc))
+            }
+            at += 1
+        }
+        after = next
+        if after.is_none() {
+            break
+        }
+    }
+    block.skipped = cut.skip.min(children + 1)
+    block.more = (children + 1 - block.skipped).saturating_sub(u64.widen(block.records.len()))
+} show_entries
+
+/// The path `text`.
+fn path_named(text: Str, alloc: mem::Alloc) -> ident::Path {
+    return ident::Path(text: text::String.of(text, alloc))
+} path_named
 
 /// The `node` record of the node `node` a request names: its path, type, commit and hash, with its value on a continuation line, in an envelope when `reader` does not trust it.
 fn node_record(node: store::Node, reader: ident::Principal, alloc: mem::Alloc) -> Record {
@@ -438,34 +499,29 @@ fn blob_record(node: store::Node, labels: mem::List[ident::OriginLabel], alloc: 
     return record
 } blob_record
 
-/// The `blob` record of the blob `node` and its `piece` records, read as of `at`: a piece for each 4 KiB from its offset, in an envelope of the labels marking it to `reader`, as text when UTF-8 and else as base64; only the pieces the cut `cut` may show are read, the others counted as elided.
+/// Adds to `block` the `blob` record of the blob `node` and its `piece` records: a piece for each 4 KiB from its offset, in an envelope of the labels marking it to `reader`, as text when UTF-8 and else as base64; only the pieces the cut `cut` may show are read, the others counted as elided.
 fn blob_pieces(
     mut block: Block,
     node: store::Node,
     tree: store::service::View,
-    at: Option[ident::CommitId],
     cut: Cut,
     reader: ident::Principal,
     alloc: mem::Alloc,
-    ) fails task::Cancelled uses wait {
+    ) fails store::service::ViewError uses wait {
     let labels = marking(node.origins, reader, alloc)
     let pieces = (node.size + PIECE_BYTES - 1) / PIECE_BYTES
     var from: u64 = 0
     if cut.skip > 0 {
-        from = capped(cut.skip - 1, at: pieces)
+        from = pieces.min(cut.skip - 1)
         block.skipped = from + 1
     } else {
         mut block.records.push(blob_record(node, labels, alloc))
     }
-    let last = capped(from + u64.widen(cut.budget) * 4 / PIECE_BYTES + 2, at: pieces)
+    let last = pieces.min(from + cut.room() / PIECE_BYTES + 2)
     for piece in from..<last {
         let offset = piece * PIECE_BYTES
-        let length = u32.saturate(capped(node.size - offset, at: PIECE_BYTES))
-        let read = match first attempt await tree.read(ident::Path(text: text::String.of(node.path.text.as_str(), alloc)), at, offset, length, alloc) {
-            Ok(bytes) => bytes
-            Err(store::service::ViewError.Cancelled(cancelled)) => fail cancelled
-            Err(_) => break
-        }
+        let length = u32.saturate(PIECE_BYTES.min(node.size - offset))
+        let read = try await tree.read(path_named(node.path.text.as_str(), alloc), at: None, offset, length, alloc)
         var record = Record.of("piece", alloc)
         record.shows = Some(ShownNode.of(node, alloc))
         mut record.subject(Dyn[Render].view(offset))
@@ -474,7 +530,7 @@ fn blob_pieces(
         mut record.envelope("content", labels, content: content.as_str(), alloc)
         mut block.records.push(take record)
     }
-    block.more = pieces - capped(last, at: pieces)
+    block.more = pieces - last
 } blob_pieces
 
 /// The text of a blob's piece `raw`: itself when UTF-8, else its base64, as JSON writes bytes.
@@ -492,23 +548,7 @@ validator fn piece_content(raw: Untrusted[Slice[u8]], alloc: mem::Alloc) -> text
     return string_part(quoted.as_str(), from: 1, end: quoted.byte_len().saturating_sub(1), alloc)
 } piece_content
 
-/// `value`, at least `at`.
-fn floored(value: u64, at: u64) -> u64 {
-    if value > at {
-        return value
-    }
-    return at
-} floored
-
-/// `value`, at most `at`.
-fn capped(value: u64, at: u64) -> u64 {
-    if value < at {
-        return value
-    }
-    return at
-} capped
-
-/// How `request`'s blocks are cut and written under the session's budget `budget`: its `--budget`, `--skip`, `--fields`, names separated by `,`, and `--json`.
+/// How `request`'s blocks are cut and written under the session's budget `budget`: its `--budget`, at most `MOST_UNITS`, `--skip`, `--fields`, names separated by `,`, and `--json`.
 fn request_cut(request: Request, budget: os::SessionBudget, alloc: mem::Alloc) -> Cut {
     var cut = Cut(budget: budget.response_units, sized: budget.output_units.is_some(), skip: 0, rest: text::String.empty(alloc), fields: mem::List.empty(alloc), json: request.has("json"))
     match request.flag("fields") {
@@ -540,6 +580,7 @@ fn request_cut(request: Request, budget: os::SessionBudget, alloc: mem::Alloc) -
         None => {
         }
     }
+    cut.budget = cut.budget.min(MOST_UNITS)
     match request.flag("skip") {
         Some(count) => {
             cut.skip = number_of(count).value_or(0)
@@ -549,510 +590,6 @@ fn request_cut(request: Request, budget: os::SessionBudget, alloc: mem::Alloc) -
     }
     return cut
 } request_cut
-
-/// The children of the dir at `path`, at most `LISTED`.
-fn entries_of(tree: store::service::View, path: ident::Path, alloc: mem::Alloc) -> mem::List[store::Entry] fails task::Cancelled uses wait {
-    var entries = mem::List[store::Entry].empty(alloc)
-    var after: Option[text::String] = None
-    loop {
-        let listing = match first attempt await tree.list(ident::Path(text: text::String.of(path.text.as_str(), alloc)), take after, limit: LISTED, alloc) {
-            Ok(found) => found
-            Err(store::service::ViewError.Cancelled(cancelled)) => fail cancelled
-            Err(_) => return entries
-        }
-        let store::Listing(entries: found, next: next) = listing
-        for entry in take found {
-            if entries.len() < usize.widen(LISTED) {
-                mut entries.push(take entry)
-            }
-        }
-        let Some(following) = next else {
-            return entries
-        }
-        if entries.len() >= usize.widen(LISTED) {
-            return entries
-        }
-        after = Some(take following)
-    }
-} entries_of
-
-/// A row of a query: its record without its value, that value in canonical rendering, an event's payload, the labels marking either to the reader, none for one it trusts, and the special fields `name`, `path`, `commit` and a stream record's `seq`.
-struct Row {
-    record: Record
-    value: text::String
-    payload: Option[text::String]
-    labels: mem::List[ident::OriginLabel]
-    name: text::String
-    path: text::String
-    commit: text::String
-    seq: text::String
-} Row
-
-/// The sequence numbers a query of a stream reads, from `low` to `high` included, none when `low` passes `high`.
-struct Bounds derives Copy, Eq {
-    low: u64
-    high: u64
-} Bounds
-
-/// `find <query>`: the rows of the query's path that its condition keeps, in its order, at most its limit, with its fields.
-fn find(
-    request: Request,
-    query: Str,
-    tree: store::service::View,
-    budget: os::SessionBudget,
-    reader: ident::Principal,
-    alloc: mem::Alloc,
-    ) -> Block fails task::Cancelled uses wait {
-    let id = request.id.as_str()
-    let verb = request.verb.as_str()
-    let Some(parsed) = Query.parse(query, alloc) else {
-        return failed_block(id, verb, operand: query, failure: Failure.of("request.malformed", subject: query, alloc).expecting("from <path> [where <condition>] [select <fields>] [order <field> [asc|desc]] [limit <n>]", found: query, alloc), alloc)
-    }
-    let from = parsed.from.as_str()
-    let Some(named) = path_of(from, alloc) else {
-        return failed_block(id, verb, operand: query, failure: Failure.of("request.invalid-operand", subject: from, alloc).expecting("a path", found: from, alloc), alloc)
-    }
-    let node = match first attempt await tree.get(take named, at: None, alloc) {
-        Ok(found) => found
-        Err(store::service::ViewError.Cancelled(cancelled)) => fail cancelled
-        Err(failed) => return failed_block(id, verb, operand: query, failure: Failure.of(failed.code().as_str(), subject: from, alloc), alloc)
-    }
-    let bounds = stream_bounds(parsed, node)
-    var scanned = node.size
-    if node.kind == store::NodeKind.Stream {
-        scanned = 0
-        if bounds.low <= bounds.high {
-            scanned = bounds.high - bounds.low + 1
-        }
-    }
-    if scanned > budget.query_records and node.kind != store::NodeKind.Record {
-        return failed_block(id, verb, operand: query, failure: over_budget(parsed, node, scanned, budget, alloc), alloc)
-    }
-    let read = match node.kind {
-        store::NodeKind.Stream => try await stream_rows(tree, node, bounds, most_bytes: budget.query_bytes, reader, alloc)
-        store::NodeKind.Dir => Scanned(rows: try await dir_rows(tree, node, reader, alloc), bytes: 0)
-        else => Scanned(rows: mem::List.empty(alloc), bytes: 0)
-    }
-    if read.bytes > budget.query_bytes {
-        return failed_block(id, verb, operand: query, failure: over_bytes(parsed, bytes: read.bytes, budget, alloc), alloc)
-    }
-    var rows = read.rows
-    mut rows.retain(fn(row: Row) => kept(row, condition: parsed.condition))
-    match parsed.order {
-        Some(order) => mut rows.sort_by(fn(left: Row, right: Row) => ordered(left, right, order))
-        None => {
-        }
-    }
-    var block = Block.of(Verdict.Ok, id, verb, operand: query, alloc)
-    let most = match parsed.limit {
-        Some(limit) => limit
-        None => 0xFFFF_FFFF_FFFF_FFFF
-    }
-    for row in take rows {
-        if u64.widen(block.records.len()) >= most {
-            break
-        }
-        mut block.records.push(row_record(take row, select: parsed.select, alloc))
-    }
-    return block
-} find
-
-/// The `budget.query` failure of a query whose bytes read pass the session's query budget.
-fn over_bytes(query: Query, bytes: u64, budget: os::SessionBudget, alloc: mem::Alloc) -> Failure {
-    var expected = text::String.of("at most ", alloc)
-    mut expected.write(Dyn[Render].view(budget.query_bytes), budget: 24)
-    mut expected.append(" bytes")
-    return Failure.of("budget.query", subject: query.from.as_str(), alloc).expecting(expected.as_str(), found: bytes_text(bytes, alloc).as_str(), alloc)
-} over_bytes
-
-/// The sequence numbers a query of the stream `node` reads: its records, narrowed by the `seq` comparisons among the top-level `and` terms of its condition, and, when these are all it holds, by an `order seq` with a `limit`.
-fn stream_bounds(query: Query, node: store::Node) -> Bounds {
-    if node.kind != store::NodeKind.Stream or node.size == 0 {
-        return Bounds(low: 1, high: 0)
-    }
-    var bounds = Bounds(low: node.next.saturating_sub(node.size), high: node.next.saturating_sub(1))
-    var bounding = true
-    match query.condition {
-        Some(condition) => {
-            bounding = condition.all or condition.terms.len() == 1
-            if bounding {
-                for term in condition.terms {
-                    let narrowed = match term {
-                        Term.Compare(comparison) => bounded(bounds, comparison)
-                        Term.Group(all: _, comparisons: _) => None
-                    }
-                    bounding = bounding and narrowed.is_some()
-                    bounds = narrowed.value_or(bounds)
-                }
-            }
-        }
-        None => {
-        }
-    }
-    match query.order {
-        Some(order) => match query.limit {
-            Some(limit) => {
-                if order.field.as_str() == "seq" and bounding and limit > 0 and bounds.low <= bounds.high and bounds.high - bounds.low >= limit {
-                    if order.descending {
-                        bounds.low = bounds.high - limit + 1
-                    } else {
-                        bounds.high = bounds.low + limit - 1
-                    }
-                }
-            }
-            None => {
-            }
-        }
-        None => {
-        }
-    }
-    return bounds
-} stream_bounds
-
-/// `bounds` narrowed by the comparison `comparison`, `None` when it does not bound `seq` by a number.
-fn bounded(bounds: Bounds, comparison: Comparison) -> Option[Bounds] {
-    if comparison.field.as_str() != "seq" {
-        return None
-    }
-    let Some(value) = number_of(comparison.literal.as_str()) else {
-        return None
-    }
-    var narrowed = bounds
-    match comparison.comparator {
-        Comparator.Greater => {
-            narrowed.low = floored(narrowed.low, at: value.saturating_add(1))
-        }
-        Comparator.GreaterOrEqual => {
-            narrowed.low = floored(narrowed.low, at: value)
-        }
-        Comparator.Less => {
-            narrowed.high = capped(narrowed.high, at: value.saturating_sub(1))
-        }
-        Comparator.LessOrEqual => {
-            narrowed.high = capped(narrowed.high, at: value)
-        }
-        Comparator.Equal => {
-            narrowed.low = floored(narrowed.low, at: value)
-            narrowed.high = capped(narrowed.high, at: value)
-        }
-        else => return None
-    }
-    return Some(narrowed)
-} bounded
-
-/// The `budget.query` failure of a query whose rows pass the session's query budget, with the fix narrowing a stream to its latest records.
-fn over_budget(
-    query: Query,
-    node: store::Node,
-    scanned: u64,
-    budget: os::SessionBudget,
-    alloc: mem::Alloc,
-    ) -> Failure {
-    var expected = text::String.of("at most ", alloc)
-    mut expected.write(Dyn[Render].view(budget.query_records), budget: 24)
-    mut expected.append(" records")
-    var found = text::String.empty(alloc)
-    mut found.write(Dyn[Render].view(scanned), budget: 24)
-    mut found.append(" records")
-    var failure = Failure.of("budget.query", subject: query.from.as_str(), alloc).expecting(expected.as_str(), found: found.as_str(), alloc)
-    if node.kind == store::NodeKind.Stream {
-        var fix = text::String.of("find from ", alloc)
-        mut fix.append(query.from.as_str())
-        mut fix.append(" where seq > ")
-        mut fix.write(Dyn[Render].view(node.next.saturating_sub(budget.query_records)), budget: 24)
-        mut failure.fixes.push(take fix)
-    }
-    return failure
-} over_budget
-
-/// The records of the stream `node` from `bounds.low` to `bounds.high`, each an `event` record for `/journal/events` and a `row` otherwise, and the bytes their values take, reading stopping once they pass `most_bytes`.
-fn stream_rows(
-    tree: store::service::View,
-    node: store::Node,
-    bounds: Bounds,
-    most_bytes: u64,
-    reader: ident::Principal,
-    alloc: mem::Alloc,
-    ) -> Scanned fails task::Cancelled uses wait {
-    var rows = mem::List[Row].empty(alloc)
-    var bytes: u64 = 0
-    var sources = Sources.of(reader, alloc)
-    var from = bounds.low
-    while from <= bounds.high and bytes <= most_bytes {
-        let wanted = u32.saturate(capped(u64.widen(READ_ENTRIES), at: bounds.high - from + 1))
-        let read = match first attempt await tree.read_stream(ident::Path(text: text::String.of(node.path.text.as_str(), alloc)), from, limit: wanted, alloc) {
-            Ok(found) => found
-            Err(store::service::ViewError.Cancelled(cancelled)) => fail cancelled
-            Err(_) => break
-        }
-        if read.entries.len() == 0 {
-            break
-        }
-        for entry in take read.entries {
-            if entry.seq > bounds.high {
-                break
-            }
-            from = entry.seq + 1
-            bytes = bytes.saturating_add(u64.widen(entry.value.len()))
-            var row = try await mut sources.row(tree, path: node.path.text.as_str(), take entry, declared: node.declared, origins: node.origins, alloc)
-            row.record.shows = Some(ShownNode.of(node, alloc))
-            mut rows.push(take row)
-        }
-    }
-    return Scanned(rows: take rows, bytes: bytes)
-} stream_rows
-
-/// The rows a query read and the bytes their values take.
-struct Scanned {
-    rows: mem::List[Row]
-    bytes: u64
-} Scanned
-
-/// The row of a stream entry of the origin set `origins`: `row <cursor>, time` with its value by the stream's declared type, a fault's subject being its id `f<n>`.
-fn stream_row(
-    take entry: store::StreamEntry,
-    declared: Option[store::TypeRef],
-    origins: mem::List[ident::OriginLabel],
-    reader: ident::Principal,
-    alloc: mem::Alloc,
-    ) -> Row {
-    let cursor = ident::Cursor(seq: entry.seq)
-    var subject = text::String.empty(alloc)
-    let fault = match declared {
-        Some(type) => type.name.as_str() == "journal::FaultRecord"
-        None => false
-    }
-    if fault {
-        mut subject.push('f')
-        mut subject.write(Dyn[Render].view(entry.seq), budget: 24)
-    } else {
-        mut subject.write(Dyn[Render].view(cursor), budget: 24)
-    }
-    var record = Record.of("row", alloc)
-    mut record.words(subject.as_str())
-    mut record.field("time", value: Dyn[Render].view(entry.time))
-    let value = match declared {
-        Some(type) => render_value(type.name.as_str(), raw: Untrusted.of(entry.value.view()), alloc)
-        None => opaque("-", size: entry.value.len(), alloc)
-    }
-    var seq = text::String.empty(alloc)
-    mut seq.write(Dyn[Render].view(entry.seq), budget: 24)
-    let labels = marking_value(value.as_str(), origins, reader, alloc)
-    return Row(record: take record, value: take value, payload: None, labels: take labels, name: take subject, path: text::String.empty(alloc), commit: text::String.empty(alloc), seq: take seq)
-} stream_row
-
-/// The row of the event of cursor `cursor` and of the origin set `origins`, its payload rendered by its type.
-fn event_row(
-    cursor: ident::Cursor,
-    event: journal::Event,
-    origins: mem::List[ident::OriginLabel],
-    reader: ident::Principal,
-    alloc: mem::Alloc,
-    ) -> Row {
-    let payload = render_payload(event.payload, alloc)
-    var record = Record.of("event", alloc)
-    mut record.subject(Dyn[Render].view(cursor))
-    mut record.field("time_ns", value: Dyn[Render].view(event.time_ns))
-    mut record.field("source", value: Dyn[Render].view(event.source))
-    mut record.text("kind", value: event.kind.as_str(), alloc)
-    mut record.field("severity", value: Dyn[Render].view(event.severity))
-    mut record.field("cause", value: Dyn[Render].view(event.cause))
-    mut record.field("principal", value: Dyn[Render].view(event.principal))
-    var value = text::String.of("Event", alloc)
-    mut value.append(record.header.as_str())
-    mut value.append(", payload: ")
-    mut value.append(payload.as_str())
-    let labels = marking_value(payload.as_str(), origins, reader, alloc)
-    var name = text::String.empty(alloc)
-    mut name.write(Dyn[Render].view(cursor), budget: 24)
-    var seq = text::String.empty(alloc)
-    mut seq.write(Dyn[Render].view(cursor.seq), budget: 24)
-    return Row(record: take record, value: wrapped(value.as_str(), alloc), payload: Some(take payload), labels: take labels, name: take name, path: text::String.empty(alloc), commit: text::String.empty(alloc), seq: take seq)
-} event_row
-
-/// `Name(fields)` from `Name fields`, the header of a record without a subject written as a value.
-fn wrapped(text: Str, alloc: mem::Alloc) -> text::String {
-    var value = text::String.empty(alloc)
-    var opened = false
-    for c in text.cursor() {
-        if c == ' ' and not opened {
-            mut value.push('(')
-            opened = true
-            continue
-        }
-        if c == ',' and not opened {
-            continue
-        }
-        mut value.push(c)
-    }
-    mut value.push(')')
-    return value
-} wrapped
-
-/// The children of the dir `node` with their values, each a `node` row.
-fn dir_rows(tree: store::service::View, node: store::Node, reader: ident::Principal, alloc: mem::Alloc) -> mem::List[Row] fails task::Cancelled uses wait {
-    var rows = mem::List[Row].empty(alloc)
-    for entry in try await entries_of(tree, path: node.path, alloc) {
-        let Some(child) = node.path.child(entry.name.as_bytes(), alloc) else {
-            continue
-        }
-        let found = match first attempt await tree.get(take child, at: None, alloc) {
-            Ok(got) => got
-            Err(store::service::ViewError.Cancelled(cancelled)) => fail cancelled
-            Err(_) => continue
-        }
-        let value = match value_text(found, alloc) {
-            Some(text) => text
-            None => text::String.empty(alloc)
-        }
-        let record = node_header(found, labels: marking(found.origins, reader, alloc), alloc)
-        let labels = marking_value(value.as_str(), origins: found.origins, reader, alloc)
-        var commit = text::String.empty(alloc)
-        mut commit.write(Dyn[Render].view(found.version), budget: 24)
-        mut rows.push(Row(record: take record, value: take value, payload: None, labels: take labels, name: text::String.of(entry.name.as_str(), alloc), path: text::String.of(found.path.text.as_str(), alloc), commit: take commit, seq: text::String.empty(alloc)))
-    }
-    return rows
-} dir_rows
-
-/// Whether `row` meets `condition`.
-fn kept(row: Row, condition: Option[Condition]) -> bool {
-    let Some(given) = condition else {
-        return true
-    }
-    for term in given.terms {
-        let met = match term {
-            Term.Compare(comparison) => compared(row, comparison)
-            Term.Group(all: all, comparisons: comparisons) => grouped(row, all, comparisons)
-        }
-        if given.all and not met {
-            return false
-        }
-        if not given.all and met {
-            return true
-        }
-    }
-    return given.all
-} kept
-
-/// Whether `row` meets every one of `comparisons` when `all` holds, else any.
-fn grouped(row: Row, all: bool, comparisons: mem::List[Comparison]) -> bool {
-    for comparison in comparisons {
-        let met = compared(row, comparison)
-        if all and not met {
-            return false
-        }
-        if not all and met {
-            return true
-        }
-    }
-    return all
-} grouped
-
-/// Whether the field of `comparison` in `row` compares with its literal as it says, `name`, `path`, `commit` and `seq` being the row's own.
-fn compared(row: Row, comparison: Comparison) -> bool {
-    let field = comparison.field.as_str()
-    return match field {
-        "name" => names_match(row.name.as_str(), comparison)
-        "path" => names_match(row.path.as_str(), comparison)
-        "commit" => holds(row.commit.as_str(), comparator: comparison.comparator, literal: comparison.literal.as_str())
-        "seq" => holds(row.seq.as_str(), comparator: comparison.comparator, literal: comparison.literal.as_str())
-        else => match field_span(row.value.as_str(), path: field) {
-            Some(span) => match row.value.as_str().slice_bytes(span.start, end: span.end) {
-                Some(value) => holds(value, comparator: comparison.comparator, literal: comparison.literal.as_str())
-                None => false
-            }
-            None => false
-        }
-    }
-} compared
-
-/// Whether the name or path `name` compares as `comparison` says with its literal, written as a text or bare.
-fn names_match(name: Str, comparison: Comparison) -> bool {
-    let bare = inner_span(comparison.literal.as_str())
-    return match comparison.literal.as_str().slice_bytes(bare.start, end: bare.end) {
-        Some(literal) => holds(name, comparator: comparison.comparator, literal)
-        None => false
-    }
-} names_match
-
-/// The order of two rows by the field of `order`, a row without it first.
-fn ordered(left: Row, right: Row, order: Order) -> core::Ordering {
-    let field = order.field.as_str()
-    let left_text = match field {
-        "name" => left.name.as_str()
-        "path" => left.path.as_str()
-        "commit" => left.commit.as_str()
-        "seq" => left.seq.as_str()
-        else => left.value.as_str()
-    }
-    let right_text = match field {
-        "name" => right.name.as_str()
-        "path" => right.path.as_str()
-        "commit" => right.commit.as_str()
-        "seq" => right.seq.as_str()
-        else => right.value.as_str()
-    }
-    let left_span = row_span(left, field).value_or(Span(start: 0, end: 0))
-    let right_span = row_span(right, field).value_or(Span(start: 0, end: 0))
-    let Some(a) = left_text.slice_bytes(left_span.start, end: left_span.end) else {
-        return core::Ordering.Equal
-    }
-    let Some(b) = right_text.slice_bytes(right_span.start, end: right_span.end) else {
-        return core::Ordering.Equal
-    }
-    let base = compare_values(a, right: b)
-    if not order.descending {
-        return base
-    }
-    return match base {
-        core::Ordering.Less => core::Ordering.Greater
-        core::Ordering.Greater => core::Ordering.Less
-        core::Ordering.Equal => core::Ordering.Equal
-    }
-} ordered
-
-/// Where the field `field` of `row` lies in its text: the whole name, path or commit for those, else within its value.
-fn row_span(row: Row, field: Str) -> Option[Span] {
-    return match field {
-        "name" => Some(Span(start: 0, end: row.name.byte_len()))
-        "path" => Some(Span(start: 0, end: row.path.byte_len()))
-        "commit" => Some(Span(start: 0, end: row.commit.byte_len()))
-        "seq" => Some(Span(start: 0, end: row.seq.byte_len()))
-        else => field_span(row.value.as_str(), path: field)
-    }
-} row_span
-
-/// The record of `row` with its value, narrowed to the fields `select` names when it names any, on a continuation line, or an event's payload in its last field, either in an envelope when labels mark it.
-fn row_record(take row: Row, select: mem::List[text::String], alloc: mem::Alloc) -> Record {
-    var record = row.record
-    match row.payload {
-        Some(payload) => {
-            if row.labels.len() == 0 {
-                mut record.rendered("payload", rendered: payload.as_str(), alloc)
-                if select.len() > 0 {
-                    return record.narrowed(fields: select, alloc)
-                }
-                return record
-            }
-            if select.len() == 0 {
-                mut record.envelope("payload", labels: row.labels, content: payload.as_str(), alloc)
-                return record
-            }
-        }
-        None => {
-        }
-    }
-    let value = match select.len() {
-        0 => row.value
-        else => projected(row.value.as_str(), fields: select, alloc)
-    }
-    if row.labels.len() == 0 {
-        mut record.line(value.as_str(), alloc)
-    } else {
-        mut record.envelope("value", labels: row.labels, content: value.as_str(), alloc)
-    }
-    return record
-} row_record
 
 /// The path `text` writes, `None` when it is no path.
 fn path_of(text: Str, alloc: mem::Alloc) -> Option[ident::Path] {
@@ -1077,34 +614,3 @@ fn segment_text(name: Str, alloc: mem::Alloc) -> text::String {
     mut quoted.write(Dyn[Render].view(Quoted(text: text::String.of(name, alloc))), budget: 1_024)
     return quoted
 } segment_text
-
-/// The bounds of the query `text` of a stream holding the records 1 to 9.
-fn bounds_of(text: Str, alloc: mem::Alloc) -> Option[Bounds] {
-    let Some(query) = Query.parse(text, alloc) else {
-        return None
-    }
-    let stream = store::Node(path: ident::Path(text: text::String.of("/journal/events", alloc)), kind: store::NodeKind.Stream, version: ident::CommitId(number: 1), subtree: None, declared: None, hash: None, size: 9, next: 10, origins: mem::List.empty(alloc), secret: false, expires: None, declaration: None, value: None)
-    return Some(stream_bounds(query, node: stream))
-} bounds_of
-
-test a_limit_ends_the_scan_of_a_stream_only_where_every_record_scanned_is_kept for stream_bounds {
-    let alloc = testing::world().alloc
-    let latest = bounds_of("from /journal/events order seq desc limit 2", alloc)
-    let bounded_by_seq = bounds_of("from /journal/events where seq > 3 order seq limit 2", alloc)
-    let filtered = bounds_of("from /journal/events where seq > 3 and kind == \"plan.applied\" order seq desc limit 2", alloc)
-    expect latest == Some(Bounds(low: 8, high: 9)) and bounded_by_seq == Some(Bounds(low: 4, high: 5)) and filtered == Some(Bounds(low: 4, high: 9))
-} a_limit_ends_the_scan_of_a_stream_only_where_every_record_scanned_is_kept
-
-test events_print_their_payload_under_the_ingress_labels_of_their_source for event_row {
-    let alloc = testing::world().alloc
-    let failed = journal::IommuFailed(unit: 4, reason: text::String.of("reserved-memory", alloc))
-    let event = journal::Event(time_ns: 5, source: ident::Moniker(text: text::Fixed[59].of("app.feeds")), kind: text::String.of("iommu.failed", alloc), severity: journal::Severity.Warn, cause: ident::Cause(bits: 1), principal: ident::Principal(text: text::Fixed[64].of("agent.ops")), payload: journal::payload_of(failed, alloc))
-    var origins = mem::List[ident::OriginLabel].empty(alloc)
-    let reader = ident::Principal(text: text::Fixed[64].of("owner"))
-    let plain = row_record(event_row(ident::Cursor(seq: 7), event, origins, reader, alloc), select: mem::List.empty(alloc), alloc)
-    mut origins.push(ident::OriginLabel(text: text::Fixed[260].of("net.feeds.example.org")))
-    let marked = row_record(event_row(ident::Cursor(seq: 7), event, origins, reader, alloc), select: mem::List.empty(alloc), alloc)
-    expect plain.lines.len() == 0 and plain.labels.len() == 0
-    expect marked.labels.len() == 1 and marked.lines.len() == 2
-    expect marked.lines[0].as_str() == "payload: envelope net.feeds.example.org 1" and marked.lines[1].as_str() == "| IommuFailed(unit: 4, reason: \"reserved-memory\")"
-} events_print_their_payload_under_the_ingress_labels_of_their_source

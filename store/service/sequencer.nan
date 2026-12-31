@@ -34,7 +34,16 @@ struct Sequencer {
     nodes: u64
     next_commit: u64
     budgets: Budgets
+    errands: mem::List[Errand]
+    resumes_ns: u64
+    stalled: bool
 } Sequencer
+
+/// How long the sequencer waits for requests before its upkeep goes on: not at all, or for some nanoseconds at most, `None` for as long as none comes.
+enum Rest derives Copy {
+    None
+    Until(Option[u64])
+} Rest
 
 /// What a request needs of its View.
 enum Need derives Copy, Eq {
@@ -77,14 +86,14 @@ fn sequence(world: Surroundings, take given: Given, take handoff: Handoff, out: 
             try await sequencer.report_mount(world, took_ns: now_ns(world.clock).saturating_sub(began))
             try await mut sequencer.report(world)
             try await mut sequencer.show(world)
+            var rest = Rest.None
             loop {
-                let batch = try await handoff.take_all(alloc)
-                try await mut sequencer.serve(take batch, mut mappings, mut roots, world, out)
-                if handoff.relieving.contents().swap(false) {
-                    mut sequencer.engine.drop_unheld_pieces()
-                    mut sequencer.engine.drop_clean_nodes()
+                let batch = match rest {
+                    Rest.None => handoff.take_now(alloc)
+                    Rest.Until(ns) => try await handoff.take_all(clock: world.clock, most_ns: ns, alloc)
                 }
-                try await mut sequencer.tend(world)
+                try await mut sequencer.serve(take batch, mut mappings, mut roots, world, out)
+                rest = try await mut sequencer.tend(relieving: handoff.relieving.contents().swap(false), world, out)
             }
         }
         Err(failure) => {
@@ -96,7 +105,7 @@ fn sequence(world: Surroundings, take given: Given, take handoff: Handoff, out: 
             }
             discard attempt await out.mounted(failure: Some(take told))
             loop {
-                let batch = try await handoff.take_all(alloc)
+                let batch = try await handoff.take_all(clock: world.clock, most_ns: None, alloc)
                 discard handoff.relieving.contents().swap(false)
                 for queued in take batch {
                     var copy = mem::Bytes.empty(alloc)
@@ -155,13 +164,13 @@ fn mount(world: Surroundings, take given: Given) -> Sequencer fails store::Store
         }
     }
     let branch = branch_of(running, alloc)
-    let config = attempt await mut engine.get(volume, branch: branch.as_str(), path: ident::Path(text: text::String.of("/sys/config/store", alloc)), now: world.now(), alloc)
+    let config = attempt await mut engine.get(volume, branch: branch.as_str(), path: ident::Path(text: text::String.of("/sys/config/store", alloc)), at: None, now: world.now(), alloc)
     match first config {
         Ok(node) => {
             match node.value {
                 Some(value) => {
                     match attempt mem::wire::Codec[StoreConfig].decode(value.view(), alloc) {
-                        Ok(read) => mut engine.retain_by(take read.retention)
+                        Ok(read) => mut engine.retain_by(take read.retention, alloc)
                         Err(_) => {
                         }
                     }
@@ -176,7 +185,7 @@ fn mount(world: Surroundings, take given: Given) -> Sequencer fails store::Store
     }
     let budgets = try await budgets_of(mut engine, volume, branch: branch.as_str(), now: world.now(), alloc)
     let next_commit = engine.counters.commit
-    return Sequencer(engine: take engine, volume: volume, running: take running, taken: take taken, placement: try await placement_of(world.devices, alloc: world.transport), cached: 0, nodes: 0, next_commit: next_commit, budgets: take budgets)
+    return Sequencer(engine: take engine, volume: volume, running: take running, taken: take taken, placement: try await placement_of(world.devices, alloc: world.transport), cached: 0, nodes: 0, next_commit: next_commit, budgets: take budgets, errands: mem::List.empty(alloc), resumes_ns: 0, stalled: false)
 } mount
 
 /// What budgeted grants wrote today, as the branch `branch` holds it.
@@ -187,7 +196,7 @@ fn budgets_of(
     now: ident::WallTime,
     alloc: mem::Alloc,
     ) -> Budgets fails store::StoreError uses wait {
-    let node = match first attempt await mut engine.get(volume, branch, path: ident::Path(text: text::String.of(SPENDING_PATH, alloc)), now, alloc) {
+    let node = match first attempt await mut engine.get(volume, branch, path: ident::Path(text: text::String.of(SPENDING_PATH, alloc)), at: None, now, alloc) {
         Ok(found) => found
         Err(store::StoreError.Cancelled(cancelled)) => fail store::StoreError.Cancelled(take cancelled)
         Err(_) => return Budgets.of(None, now, alloc)
@@ -251,7 +260,7 @@ fn installed_at(
     now: ident::WallTime,
     alloc: mem::Alloc,
     ) -> ident::CommitId fails store::StoreError uses wait {
-    let node = match first attempt await mut engine.get(volume, branch: "main", path: ident::Path(text: text::String.of("/sys/boot", alloc)), now, alloc) {
+    let node = match first attempt await mut engine.get(volume, branch: "main", path: ident::Path(text: text::String.of("/sys/boot", alloc)), at: None, now, alloc) {
         Ok(found) => found
         Err(store::StoreError.Cancelled(cancelled)) => fail store::StoreError.Cancelled(take cancelled)
         Err(_) => return ident::CommitId(number: 0)
@@ -404,18 +413,67 @@ fn Sequencer.report(mut self, world: Surroundings) fails task::Cancelled uses wa
     }
 } Sequencer.report
 
-/// The upkeep after a batch: an index flush once one is due, the drafts unreferenced for an hour dropped, cleaning while the log grows, the clean index nodes let go past their bound, and the events reported.
-fn Sequencer.tend(mut self, world: Surroundings) fails task::Cancelled uses wait {
+/// The upkeep after a batch: an index flush once one is due, or before memory pressure has the clean index nodes and the pieces no mapping holds let go, the drafts unreferenced for an hour dropped, a step of cleaning, the clean index nodes let go past their bound, and the events reported; it gives the sequencer's rest until more of it is due.
+fn Sequencer.tend(mut self, relieving: bool, world: Surroundings, out: sys::Outbox[Store]) -> Rest fails task::Cancelled uses wait {
     let now = world.now()
-    if self.engine.flush_due(now) {
-        discard try settled(attempt await mut self.engine.index_flush(self.volume, now, alloc: world.alloc))
+    var failed = false
+    if self.engine.flush_due(now) or (relieving and self.engine.flush_in(now).is_some()) {
+        let flushed = try settled(attempt await mut self.engine.index_flush(self.volume, now, alloc: world.alloc))
+        failed = flushed.is_err()
     }
-    discard try settled(attempt await mut self.engine.drop_drafts(self.volume, now, alloc: world.alloc))
-    discard try settled(attempt await mut self.engine.keep_clean(self.volume, now, alloc: world.alloc))
+    if relieving {
+        mut self.engine.drop_unheld_pieces()
+        mut self.engine.drop_clean_nodes()
+    }
+    mut self.engine.drop_drafts(clock_ns: now_ns(world.clock), now)
+    let left = try await mut self.go_on(world, out)
     mut self.engine.trim_nodes()
     try await world.lasting.tell_lost(transport: world.transport, alloc: world.alloc)
     try await mut self.report(world)
+    let flush: Option[u64] = match failed {
+        true => None
+        false => self.engine.flush_in(world.now())
+    }
+    return match left {
+        Rest.None => Rest.None
+        Rest.Until(ns) => Rest.Until(sooner(ns, other: sooner(flush, other: self.engine.drafts_end_in(clock_ns: now_ns(world.clock)))))
+    }
 } Sequencer.tend
+
+/// A step of each work left between requests: the pieces of maps no blob has, the cleaner's segment and the errand under way. After a step the next is due once as much time passed as it took, but for the cleaner's when it must go on at once.
+fn Sequencer.go_on(mut self, world: Surroundings, out: sys::Outbox[Store]) -> Rest fails task::Cancelled uses wait {
+    let now = world.now()
+    let began = now_ns(world.clock)
+    let due = began >= self.resumes_ns
+    if due {
+        let freed = try settled(attempt await mut self.engine.free_maps(self.volume, now, alloc: world.alloc))
+        self.stalled = freed.is_err()
+    }
+    if due or self.engine.must_clean() {
+        match try settled(attempt await mut self.engine.keep_clean(self.volume, now, alloc: world.alloc)) {
+            Ok(true) => return Rest.None
+            Ok(false) or Err(_) => {
+            }
+        }
+    }
+    if due {
+        try await mut self.go_on_errand(world, out)
+        let ended = now_ns(world.clock)
+        self.resumes_ns = ended.saturating_add(ended.saturating_sub(began))
+    }
+    if self.errands.len() == 0 and (self.stalled or not self.engine.frees_maps()) {
+        return Rest.Until(None)
+    }
+    return Rest.Until(Some(self.resumes_ns.saturating_sub(now_ns(world.clock)).max(1)))
+} Sequencer.go_on
+
+/// The lesser of two times, `None` being later than any.
+fn sooner(one: Option[u64], other: Option[u64]) -> Option[u64] {
+    return match one {
+        Some(ns) => Some(ns.min(other.value_or(ns)))
+        None => other
+    }
+} sooner
 
 /// Serves `batch` in order, each run of commits through one log flush, answering every request, the mappings it makes held in `mappings` and the root entries of the Views of the branches it creates in `roots`.
 fn Sequencer.serve(
@@ -477,6 +535,16 @@ fn Sequencer.serve(
                 run = Run.empty(alloc)
                 let reply = mut self.on_branch(scope, name, mut roots, alloc: world.transport)
                 discard attempt await out.answered(request, take reply)
+            }
+            Job.Scrub => {
+                try await mut self.flush_run(take run, world, out)
+                run = Run.empty(alloc)
+                try await mut self.undertake(scope, request, errand: Errand.Scrub(request: request, begun: None), alloc, out)
+            }
+            Job.Gc => {
+                try await mut self.flush_run(take run, world, out)
+                run = Run.empty(alloc)
+                try await mut self.undertake(scope, request, errand: Errand.Collect(request: request, begun: None), alloc, out)
             }
             Job.DeleteBranch(name: name) => {
                 try await mut self.flush_run(take run, world, out)
@@ -547,7 +615,7 @@ struct Flush {
     parts: mem::List[FlushPart]
 } Flush
 
-/// What a commit of a log flush answers, a request by its position in the run or `None` for one of the store's own, its cause as a header holds it, and the branch and the paths it writes.
+/// What a commit of a log flush answers, a request by its position in the run or `None` for one of the store's own, its cause as a header holds it, and the branch and the paths it writes, but for the streams it appends to.
 struct FlushPart {
     answers: Option[usize]
     cause: u64
@@ -562,7 +630,7 @@ fn Flush.push(
     cause: u64,
     alloc: mem::Alloc,
     ) {
-    mut self.parts.push(FlushPart(answers: answers, cause: cause, branch: text::String.of(commit.branch.as_str(), alloc), paths: written_paths(commit.transaction.writes, alloc)))
+    mut self.parts.push(FlushPart(answers: answers, cause: cause, branch: text::String.of(commit.branch.as_str(), alloc), paths: changed_paths(commit.transaction.writes, alloc)))
     mut self.commits.push(take commit)
 } Flush.push
 
@@ -603,20 +671,21 @@ fn Sequencer.flush_run(mut self, take run: Run, world: Surroundings, out: sys::O
         mut flush.push_own(self.budgets.write(alloc), branch: self.running_name(alloc).as_str(), alloc)
     }
     let Flush(commits: staged, parts: parts) = flush
+    var left = parts
     var next = self.engine.counters.commit
     var counted = true
     let outcomes = try await mut self.engine.commit_all(self.volume, requests: take staged, secrets: Sealer(keys: world.keys, random: world.random, transport: world.transport), now: world.now(), alloc)
-    var at: usize = 0
     for outcome in take outcomes {
+        let FlushPart(answers: answers, cause: cause, branch: branch, paths: paths) = mut left.remove(0)
         var reply = mem::Bytes.empty(alloc)
         var made = false
         match outcome {
-            Ok(done) => {
+            Ok(store::Made(committed: done, additions: additions)) => {
                 if done.number.number >= next {
                     made = true
                     next = done.number.number.saturating_add(1)
+                    try await mut self.tell(branch: branch.as_str(), news: News(commit: done.number, cause: cause, paths: take paths, additions: take additions), world)
                 }
-                try await mut self.tell(branch: parts[at].branch.as_str(), commit: done.number, cause: parts[at].cause, paths: parts[at].paths, world)
                 let accepted: Result[store::Committed, Failure] = Ok(take done)
                 reply = encoded(accepted, alloc)
             }
@@ -625,21 +694,20 @@ fn Sequencer.flush_run(mut self, take run: Run, world: Surroundings, out: sys::O
                 reply = encoded(refused, alloc)
             }
         }
-        match parts[at].answers {
+        match answers {
             Some(answered) => {
                 if not made and draws[answered].len() > 0 {
-                    mut self.budgets.give_back(parts[at].branch.as_str(), draws: draws[answered].view())
+                    mut self.budgets.give_back(branch.as_str(), draws: draws[answered].view())
                     counted = false
                 }
                 discard attempt await out.answered(request: requests[answered], reply: plain(take reply, alloc))
             }
             None => {
-                if counting and at + 1 == parts.len() {
+                if counting and left.len() == 0 {
                     self.budgets.kept = made and counted
                 }
             }
         }
-        at += 1
     }
     try await mut self.show(world)
 } Sequencer.flush_run
@@ -647,7 +715,7 @@ fn Sequencer.flush_run(mut self, take run: Run, world: Surroundings, out: sys::O
 /// The highest number a grant ever had on `branch`, 0 when it had none.
 fn Sequencer.highest_number(mut self, branch: Str, world: Surroundings) -> u64 fails task::Cancelled uses wait {
     let alloc = world.alloc
-    let node = match first attempt await mut self.engine.get(self.volume, branch, path: ident::Path(text: text::String.of(NUMBERED_PATH, alloc)), now: world.now(), alloc) {
+    let node = match first attempt await mut self.engine.get(self.volume, branch, path: ident::Path(text: text::String.of(NUMBERED_PATH, alloc)), at: None, now: world.now(), alloc) {
         Ok(found) => found
         Err(store::StoreError.Cancelled(cancelled)) => fail cancelled
         Err(_) => return 0
@@ -680,19 +748,12 @@ fn blind(take write: store::Write, alloc: mem::Alloc) -> store::Transaction {
     return store::Transaction(base: None, reads: mem::List.empty(alloc), expects: mem::List.empty(alloc), writes: take writes, key: None, plan: None, intent: None)
 } blind
 
-/// Tells the core of the grants among `paths`, which the commit `commit` of the cause `cause`, as a header holds it, wrote on `branch`, when the generation runs on it, waiting until it holds them, then the subscriptions.
-fn Sequencer.tell(
-    mut self,
-    branch: Str,
-    commit: ident::CommitId,
-    cause: u64,
-    paths: mem::List[ident::Path],
-    world: Surroundings,
-    ) fails task::Cancelled uses wait {
+/// Tells the core of the grants the commit of `news` wrote on `branch`, when the generation runs on it, waiting until it holds them, then the subscriptions.
+fn Sequencer.tell(mut self, branch: Str, news: News, world: Surroundings) fails task::Cancelled uses wait {
     if self.running_name(world.alloc).as_str() == branch {
-        try await mut self.tell_grants(paths, commit: commit.number, cause, whole: false, world)
+        try await mut self.tell_grants(news.paths, commit: news.commit.number, cause: news.cause, whole: false, world)
     }
-    try await world.lasting.tell(branch, commit, cause, paths, transport: world.transport, alloc: world.alloc)
+    try await world.lasting.tell(branch, news, transport: world.transport, alloc: world.alloc)
 } Sequencer.tell
 
 /// Tells the core of every grant of `/sys/grants` on `main` and waits until it holds them.
@@ -702,7 +763,7 @@ fn Sequencer.hold_grants(mut self, world: Surroundings) fails task::Cancelled us
     var paths = mem::List[ident::Path].empty(alloc)
     var after: Option[text::String] = None
     loop {
-        let listing = match first attempt await mut self.engine.list(self.volume, branch: self.running_name(alloc).as_str(), path: dir, after, limit: GRANTS_LISTED, now: world.now(), alloc) {
+        let listing = match first attempt await mut self.engine.list(self.volume, branch: self.running_name(alloc).as_str(), path: dir, at: None, after, limit: GRANTS_LISTED, now: world.now(), alloc) {
             Ok(found) => found
             Err(store::StoreError.Cancelled(cancelled)) => fail cancelled
             Err(_) => return
@@ -736,7 +797,7 @@ fn Sequencer.tell_grants(
         let Some(number) = grant_number(path, alloc) else {
             continue
         }
-        let grant = match first attempt await mut self.engine.get(self.volume, branch: self.running_name(alloc).as_str(), path: ident::Path(text: text::String.of(path.text.as_str(), alloc)), now: world.now(), alloc) {
+        let grant = match first attempt await mut self.engine.get(self.volume, branch: self.running_name(alloc).as_str(), path: ident::Path(text: text::String.of(path.text.as_str(), alloc)), at: None, now: world.now(), alloc) {
             Ok(node) => match node.value {
                 Some(value) => match attempt mem::wire::Codec[os::Grant].decode(value.view(), alloc: world.transport) {
                     Ok(decoded) => Some(take decoded)
@@ -767,7 +828,7 @@ fn Sequencer.departed_among(mut self, paths: mem::List[ident::Path], world: Surr
         let Some(name) = whole.slice_bytes(PRINCIPAL_RECORDS.byte_len(), end: whole.byte_len()) else {
             continue
         }
-        match first attempt await mut self.engine.get(self.volume, branch: self.running_name(world.alloc).as_str(), path: ident::Path(text: text::String.of(path.text.as_str(), alloc: world.alloc)), now: world.now(), alloc: world.alloc) {
+        match first attempt await mut self.engine.get(self.volume, branch: self.running_name(world.alloc).as_str(), path: ident::Path(text: text::String.of(path.text.as_str(), alloc: world.alloc)), at: None, now: world.now(), alloc: world.alloc) {
             Err(store::StoreError.Cancelled(cancelled)) => fail cancelled
             Err(store::StoreError.NotFound) => {
                 discard mut departed.insert(text::String.of(name, alloc: world.transport))
@@ -787,3 +848,16 @@ fn written_paths(writes: mem::List[store::Write], alloc: mem::Alloc) -> mem::Lis
     }
     return paths
 } written_paths
+
+/// The paths of the nodes `writes` change, those they only append entries to left out.
+fn changed_paths(writes: mem::List[store::Write], alloc: mem::Alloc) -> mem::List[ident::Path] {
+    var paths = mem::List[ident::Path].empty(alloc)
+    for write in writes {
+        match write {
+            store::Write.Append(path: _, entries: _) => {
+            }
+            else => mut paths.push(ident::Path(text: text::String.of(write.path().text.as_str(), alloc)))
+        }
+    }
+    return paths
+} changed_paths

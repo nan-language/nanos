@@ -1,0 +1,205 @@
+//! The segments of the log: the state, live bytes and latest batch of each, and what the store asks of them all, kept as they change.
+
+/// The bytes a segment holds.
+const CAPACITY: u64 = 8_388_608
+
+/// A segment's state: free, open for the log, full, or freed by the cleaner and free once the second index flush after its freeing is durable.
+pkg enum SegmentState derives Copy, Eq {
+    Free
+    Open
+    Full
+    Freed
+} SegmentState
+
+/// What the store keeps per segment: its state, whether it holds records written before the volume's encryption began, its live bytes and the time of its newest batch.
+pkg struct Segment derives Copy, Eq {
+    pkg state: SegmentState
+    pkg plain: bool
+    pkg live: u32
+    pkg written: i64
+} Segment
+
+/// A free segment, which holds nothing.
+pkg const FREE_SEGMENT: Segment = Segment(state: SegmentState.Free, plain: false, live: 0, written: 0)
+
+/// A segment the cleaner freed and the index flush that recorded it so.
+struct Emptied derives Copy {
+    segment: u32
+    flush: u64
+} Emptied
+
+/// The segments, from number 1, with the number of the free ones and of those holding plain records, a number no free one lies below, their live bytes, those the cleaner freed, those it may empty, and those changed since they were last taken as such.
+pkg struct Segments {
+    held: mem::List[Segment]
+    free: u32
+    lowest: u32
+    plain: u32
+    pkg live: u64
+    emptied: mem::List[Emptied]
+    sparse: mem::Set[u32]
+    changed: mem::Set[u32]
+} Segments
+
+/// `count` free segments.
+pkg fn Segments.of(count: u32, alloc: mem::Alloc) -> Segments {
+    var held = mem::List[Segment].empty(alloc)
+    mut held.reserve(usize.widen(count))
+    for _ in 0..<count {
+        mut held.push(FREE_SEGMENT)
+    }
+    return Segments(held: take held, free: count, lowest: 1, plain: 0, live: 0, emptied: mem::List.empty(alloc), sparse: mem::Set.empty(alloc), changed: mem::Set.empty(alloc))
+} Segments.of
+
+/// Whether `number` names a segment.
+pkg fn Segments.names(self, number: u32) -> bool = number > 0 and usize.widen(number) <= self.held.len()
+
+/// The segment numbered `number`.
+pkg fn Segments.at(self, number: u32) -> Segment {
+    return self.held[usize.widen(number) - 1]
+} Segments.at
+
+/// Makes the segment numbered `number` what `segment` says.
+pkg fn Segments.put(mut self, number: u32, segment: Segment) {
+    let former = self.held[usize.widen(number) - 1]
+    self.held[usize.widen(number) - 1] = segment
+    self.live = self.live.saturating_sub(u64.widen(former.live)).saturating_add(u64.widen(segment.live))
+    if former.state == SegmentState.Free {
+        self.free = self.free.saturating_sub(1)
+    }
+    if segment.state == SegmentState.Free {
+        self.free = self.free.saturating_add(1)
+        self.lowest = self.lowest.min(number)
+    }
+    if former.plain != segment.plain {
+        self.plain = match segment.plain {
+            true => self.plain.saturating_add(1)
+            false => self.plain.saturating_sub(1)
+        }
+    }
+    if former.is_sparse() != segment.is_sparse() {
+        discard match segment.is_sparse() {
+            true => mut self.sparse.insert(number)
+            false => mut self.sparse.remove(number)
+        }
+    }
+    if not self.changed.contains(number) {
+        discard mut self.changed.insert(number)
+    }
+} Segments.put
+
+/// Whether the cleaner may empty the segment: a full one of less than a quarter of live data, or holding plain records.
+fn Segment.is_sparse(self) -> bool = self.state == SegmentState.Full and (self.plain or u64.widen(self.live) * 4 < CAPACITY)
+
+/// Has segment `number` be of `state`.
+pkg fn Segments.set_state(mut self, number: u32, state: SegmentState) {
+    var segment = self.at(number)
+    segment.state = state
+    mut self.put(number, segment)
+} Segments.set_state
+
+/// The number of free segments, `reserved` not counted when it is one.
+pkg fn Segments.free_beside(self, reserved: u32) -> u32 {
+    if self.names(reserved) and self.at(reserved).state == SegmentState.Free {
+        return self.free.saturating_sub(1)
+    }
+    return self.free
+} Segments.free_beside
+
+/// The lowest free segment other than `one` and `other`.
+pkg fn Segments.lowest_free(mut self, one: u32, other: u32) -> Option[u32] {
+    var lowest: Option[u32] = None
+    for at in (usize.widen(self.lowest) - 1)..<self.held.len() {
+        if self.held[at].state != SegmentState.Free {
+            continue
+        }
+        let number = u32.truncate(at + 1)
+        if lowest.is_none() {
+            lowest = Some(number)
+            self.lowest = number
+        }
+        if number != one and number != other {
+            return Some(number)
+        }
+    }
+    return None
+} Segments.lowest_free
+
+/// Marks segment `number` freed by the cleaner, free once the second index flush after flush `flush` is durable.
+pkg fn Segments.freed(mut self, number: u32, flush: u64) {
+    mut self.put(number, segment: Segment(state: SegmentState.Freed, plain: false, live: 0, written: 0))
+    mut self.emptied.push(Emptied(segment: number, flush: flush + 1))
+} Segments.freed
+
+/// How many segments the cleaner freed that are not free yet.
+pkg fn Segments.awaiting(self) -> usize = self.emptied.len()
+
+/// Frees each segment the cleaner freed once the second index flush after its freeing, flush `flushed`, is durable, and gives them.
+pkg fn Segments.free_freed(mut self, flushed: u64, alloc: mem::Alloc) -> mem::List[u32] {
+    var due = mem::List[u32].empty(alloc)
+    for emptied in self.emptied {
+        if emptied.flush + 1 <= flushed {
+            mut due.push(emptied.segment)
+        }
+    }
+    mut self.emptied.retain(fn(emptied: Emptied) => emptied.flush + 1 > flushed)
+    for number in due {
+        mut self.put(number, segment: FREE_SEGMENT)
+    }
+    return due
+} Segments.free_freed
+
+/// The full segment the cleaner takes next at time `now`, `skipped` aside: one holding plain records first, the one of least live data; else of live fraction u below a quarter, the highest (1 − u) · age / (1 + u); `None` when no segment is one.
+pkg fn Segments.cleaning_candidate(self, now: i64, skipped: mem::Set[u32]) -> Option[u32] {
+    var best: Option[u32] = None
+    var best_score: u64 = 0
+    for number in self.sparse {
+        if skipped.contains(number) {
+            continue
+        }
+        let segment = self.at(number)
+        let live = u64.widen(segment.live)
+        let age = u64.saturate(now.saturating_sub(segment.written)) / 1_000_000 + 1
+        var score = (CAPACITY - live.min(CAPACITY)).saturating_mul(age) / (CAPACITY + live)
+        if segment.plain {
+            score = 0xFFFF_FFFF_FFFF_FFFF - live
+        }
+        if best.is_none() or score > best_score {
+            best = Some(number)
+            best_score = score
+        }
+    }
+    return best
+} Segments.cleaning_candidate
+
+/// Marks every segment holding records as holding plain ones, as the volume's encryption begins.
+pkg fn Segments.mark_plain(mut self) {
+    for at in 0..<self.held.len() {
+        var segment = self.held[at]
+        if segment.state == SegmentState.Open or segment.state == SegmentState.Full {
+            segment.plain = true
+            mut self.put(u32.truncate(at + 1), segment)
+        }
+    }
+} Segments.mark_plain
+
+/// Whether a segment holds plain records.
+pkg fn Segments.holds_plain(self) -> bool = self.plain > 0
+
+/// The segments changed since the last call.
+pkg fn Segments.take_changed(mut self, alloc: mem::Alloc) -> mem::List[u32] {
+    var changed = mem::List[u32].empty(alloc)
+    for number in self.changed {
+        mut changed.push(number)
+    }
+    mut self.changed.retain(fn(number: u32) => false)
+    return changed
+} Segments.take_changed
+
+/// Takes segment `number` for what the volume's catalog says it is, one the cleaner freed as free from the next index flush on.
+pkg fn Segments.load(mut self, number: u32, segment: Segment) {
+    mut self.put(number, segment)
+    if segment.state == SegmentState.Freed {
+        mut self.emptied.push(Emptied(segment: number, flush: 0))
+    }
+    discard mut self.changed.remove(number)
+} Segments.load

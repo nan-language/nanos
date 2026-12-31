@@ -1,19 +1,16 @@
-//! Retention: at index flushes, the commits no tier, pin or head keeps thinned with their records, trees and path changes, a retained commit that would lose the records it is read through first given a tree of its own.
+//! Retention: recorded commits cross the boundaries between the retention's tiers in number order as they age. At each, a flush commit takes over the commits of its branch that crossed since the flush commit before it, which are thinned with their records and path changes, and that one with its tree unless the tier it entered keeps it: a retained commit never loses the commits it is read through.
 
 /// The nanoseconds of a second.
 const SECOND_NS: i64 = 1_000_000_000
 
-/// A commit as thinning weighs it: its number, branch, time, whether it is recorded, its record and tree, whether a branch owns it, and whether it is kept.
-struct Weighed {
-    number: u64
-    branch: text::String
-    time: i64
-    recorded: bool
-    record: Option[disk::Pointer]
-    tree: Option[disk::Pointer]
-    owned: bool
-    kept: bool
-} Weighed
+/// The commits looked at at once.
+const AT_ONCE: usize = 64
+
+/// The fewest commits that may cross boundaries at an index flush; twice those made since the one before may when they are more.
+const LEAST_CROSSING: u64 = 1_024
+
+/// What a pass without a bound takes as one.
+pkg const UNBOUNDED: u64 = 0xFFFF_FFFF_FFFF_FFFF
 
 /// What thinning freed: the commits thinned and the oldest of them.
 pub closed struct Thinned derives Copy, Eq {
@@ -21,85 +18,153 @@ pub closed struct Thinned derives Copy, Eq {
     pub oldest: u64
 } Thinned
 
+/// How far thinning has come: the boundaries between tiers, that of the greatest age last; the unrecorded commits the next index flush thins; and the number the next commit had at the last.
+pkg struct Aging {
+    pkg fronts: mem::List[Front]
+    pkg passing: mem::List[u64]
+    pkg since: u64
+} Aging
+
+/// A boundary between tiers: the age at which commits cross it; the length of the intervals the tier beyond keeps the latest flush commit of, `None` without a tier; the number from which commits are still to cross, and the time before which none does; and what each branch left there.
+pkg struct Front {
+    age_ns: i64
+    every_ns: Option[i64]
+    next: u64
+    due: i64
+    left: mem::Map[text::String, Left]
+} Front
+
+/// The commits of a branch that crossed a boundary last: a flush commit, and those since, which the next one takes over.
+struct Left {
+    flush: Option[Crossed]
+    since: mem::List[u64]
+} Left
+
+/// A flush commit that crossed a boundary: its number and time.
+struct Crossed derives Copy {
+    number: u64
+    time: i64
+} Crossed
+
+/// A commit about to cross a boundary: its number, branch and time, whether it is recorded, and whether it is a flush commit or the index flush under way makes it one.
+struct Weighed {
+    number: u64
+    branch: text::String
+    time: i64
+    recorded: bool
+    flushed: bool
+} Weighed
+
+/// How far a pass goes: the commits it may still let cross, those it thins before it stops, and what it thinned.
+pkg struct Pass derives Copy {
+    pkg crossing: u64
+    most: u64
+    pkg thinned: Thinned
+} Pass
+
+/// The boundaries between the tiers of `retention`, no commit having crossed them.
+pkg fn Aging.of(retention: Retention, since: u64, alloc: mem::Alloc) -> Aging {
+    var tiers = mem::List[Tier].empty(alloc)
+    for tier in retention.tiers {
+        if tier.age_s > 0 and tiers.position(fn(known: Tier) => known.age_s == tier.age_s).is_none() {
+            mut tiers.push(tier)
+        }
+    }
+    mut tiers.sort_by(fn(left: Tier, right: Tier) => left.age_s.cmp(right.age_s))
+    var fronts = mem::List[Front].empty(alloc)
+    var age_ns: i64 = 0
+    for tier in tiers {
+        if tier.every_s != 0 {
+            mut fronts.push(Front.at(age_ns, every_ns: Some(seconds_ns(tier.every_s)), alloc))
+        }
+        age_ns = seconds_ns(tier.age_s)
+    }
+    mut fronts.push(Front.at(age_ns, every_ns: None, alloc))
+    return Aging(fronts: take fronts, passing: mem::List.empty(alloc), since: since)
+} Aging.of
+
+/// A boundary at `age_ns` that no commit has crossed.
+fn Front.at(age_ns: i64, every_ns: Option[i64], alloc: mem::Alloc) -> Front {
+    return Front(age_ns: age_ns, every_ns: every_ns, next: 0, due: 0, left: mem::Map.empty(alloc))
+} Front.at
+
+/// `seconds` in nanoseconds.
+pkg fn seconds_ns(seconds: u64) -> i64 {
+    return i64.saturate(seconds).saturating_mul(SECOND_NS)
+} seconds_ns
+
 /// Sets the retention the store keeps history by.
-pub fn Store.retain_by(mut self, take retention: Retention) {
+pub fn Store.retain_by(mut self, take retention: Retention, alloc: mem::Alloc) {
+    let aging = Aging.of(retention, since: 0, alloc)
+    self.aging.fronts = aging.fronts
     self.retention = retention
 } Store.retain_by
 
-/// Sets how many request keys of each session the store keeps, as `PlanConfig.key_results` gives it.
-pub fn Store.keep_keys(mut self, count: u32) {
-    self.request_window = count
-} Store.keep_keys
-
-/// Thins, from the oldest, at most `most` commits no head or pin keeps, nor a retention tier at `now` when `tiers` holds, nothing but a head keeping one no branch owns, giving each kept commit read through a thinned one a tree of its own first.
+/// Thins the unrecorded commits made since the last index flush, and what the commits old enough at `now` take over as they cross the boundaries between tiers, at most `crossing` of them, and gives the pass, which may let none cross any more when some may be left.
 pkg fn Store.thin[D: disk::Device](
     mut self,
     device: D,
     now: ident::WallTime,
-    tiers: bool,
-    most: u64,
+    crossing: u64,
     alloc: mem::Alloc,
-    ) -> Thinned fails StoreError uses wait {
-    var weighed = try await mut self.weigh(device, now, tiers, alloc)
-    var unkept: u64 = 0
-    for at in 0..<weighed.len() {
-        if not weighed[at].kept {
-            unkept += 1
-            weighed[at].kept = unkept > most
+    ) -> Pass fails StoreError uses wait {
+    var pass = Pass(crossing: crossing, most: UNBOUNDED, thinned: Thinned(commits: 0, oldest: 0))
+    try await mut self.thin_passing(device, mut pass, alloc)
+    var passed = mem::List[Front].empty(alloc)
+    var failure: Option[StoreError] = None
+    while failure.is_none() {
+        let Some(held) = mut self.aging.fronts.pop() else {
+            break
         }
-    }
-    var thinned = Thinned(commits: 0, oldest: 0)
-    for at in 0..<weighed.len() {
-        if not weighed[at].kept or not weighed[at].owned or weighed[at].tree.is_some() or self.is_head(weighed[at].number) {
-            continue
-        }
-        if reads_through_thinned(weighed.view(), at) {
-            let head = try self.head_named(weighed[at].branch.as_str())
-            let snapshot = try await mut self.snapshot(device, head, at: weighed[at].number, alloc)
-            try await mut self.give_tree(device, head, take snapshot, alloc)
-            weighed[at].tree = Some(disk::Pointer.none())
-        }
-    }
-    for commit in weighed {
-        if commit.kept {
-            continue
-        }
-        try await mut self.thin_commit(device, commit, alloc)
-        if thinned.commits == 0 {
-            thinned.oldest = commit.number
-        }
-        thinned.commits += 1
-    }
-    var records: u64 = 0
-    for commit in weighed {
-        if not commit.kept or self.is_head(commit.number) {
-            continue
-        }
-        match commit.record {
-            Some(pointer) => {
-                records += u64.widen(pointer.length)
+        var front = held
+        match attempt await mut self.advance(device, mut front, now: now.utc_ns, mut pass, alloc) {
+            Ok(_) => {
             }
-            None => {
+            Err(met) => {
+                failure = Some(take met)
             }
         }
+        mut passed.push(take front)
     }
-    self.history_records = records
-    if thinned.commits > 0 and not tiers {
-        if self.thinning.commits == 0 {
-            self.thinning.oldest = thinned.oldest
+    loop {
+        let Some(front) = mut passed.pop() else {
+            break
         }
-        self.thinning.commits += thinned.commits
+        mut self.aging.fronts.push(take front)
     }
-    return thinned
+    return match failure {
+        Some(met) => fail met
+        None => pass
+    }
 } Store.thin
 
-/// Thins unpinned commits other than heads from the oldest, in rounds of doubling size, while the bytes only past commits reach exceed `max_pct` of the capacity.
-pkg fn Store.thin_history[D: disk::Device](mut self, device: D, now: ident::WallTime, alloc: mem::Alloc) fails StoreError uses wait {
+/// The commits the index flush under way may let cross: twice those made since the one before, or the fewest when they are more.
+pkg fn Store.crossing_now(mut self) -> u64 {
+    let made = self.counters.commit.saturating_sub(self.aging.since)
+    self.aging.since = self.counters.commit
+    return made.saturating_mul(2).max(LEAST_CROSSING)
+} Store.crossing_now
+
+/// Thins from the oldest at least `most` commits that a later flush commit of their branch takes over and no pin holds, all when there are fewer, and gives how many.
+pkg fn Store.thin_oldest[D: disk::Device](mut self, device: D, most: u64, alloc: mem::Alloc) -> u64 fails StoreError uses wait {
+    var front = Front.at(0, every_ns: None, alloc)
+    var pass = Pass(crossing: UNBOUNDED, most: most, thinned: Thinned(commits: 0, oldest: 0))
+    try await mut self.advance(device, mut front, now: 0x7FFF_FFFF_FFFF_FFFF, mut pass, alloc)
+    if pass.thinned.commits > 0 {
+        if self.thinning.commits == 0 {
+            self.thinning.oldest = pass.thinned.oldest
+        }
+        self.thinning.commits += pass.thinned.commits
+    }
+    return pass.thinned.commits
+} Store.thin_oldest
+
+/// Thins commits from the oldest, in rounds of doubling size, while the bytes only past commits reach exceed `max_pct` of the capacity.
+pkg fn Store.thin_history[D: disk::Device](mut self, device: D, alloc: mem::Alloc) fails StoreError uses wait {
     let limit = self.share_of(self.retention.max_pct)
     var most: u64 = 1
     while self.history_settled() > limit {
-        let thinned = try await mut self.thin(device, now, tiers: false, most, alloc)
-        if thinned.commits == 0 {
+        if (try await mut self.thin_oldest(device, most, alloc)) == 0 {
             return
         }
         try await mut self.settle_references(device, alloc)
@@ -109,43 +174,193 @@ pkg fn Store.thin_history[D: disk::Device](mut self, device: D, now: ident::Wall
 
 /// The bytes only past commits reach, with what the reference changes settled since the last index flush freed.
 fn Store.history_settled(self) -> u64 {
-    return u64.saturate(i64.saturate(self.history_in_use()) + self.index.history_change)
+    return u64.saturate(i64.saturate(self.history_bytes) + self.index.history_change)
 } Store.history_settled
 
-/// Every commit the catalog holds, in number order, each marked kept when a head holds it, or when a branch owns it and a pin holds it or, when `tiers` holds, the retention tier of its age keeps it.
-fn Store.weigh[D: disk::Device](
-    mut self,
-    device: D,
-    now: ident::WallTime,
-    tiers: bool,
-    alloc: mem::Alloc,
-    ) -> mem::List[Weighed] fails StoreError uses wait {
-    let leaves = try await mut self.catalog_scan(device, kind: KIND_COMMIT, from: b"", limit: 0xFFFF_FFFF, alloc)
-    var weighed = mem::List[Weighed].empty(alloc)
-    for leaf in leaves {
-        let entry = try decode_commit_entry(leaf.value.view(), alloc)
-        let record = match entry.record {
-            Some(bytes) => disk::Pointer.of_bytes(bytes.view())
-            None => None
-        }
-        let tree = match entry.tree {
-            Some(bytes) => disk::Pointer.of_bytes(bytes.view())
-            None => None
-        }
-        let number = entry.meta.number.number
-        let pinned = try await mut self.pins_of(device, commit: number, alloc)
-        let owned = self.is_owned(entry.meta.branch.as_str(), number)
-        let held = self.is_head(number) or (owned and pinned.len() > 0)
-        mut weighed.push(Weighed(number: number, branch: take entry.meta.branch, time: entry.meta.time.utc_ns, recorded: entry.meta.recorded, record: record, tree: tree, owned: owned, kept: held))
-    }
-    for at in 0..<weighed.len() {
-        if weighed[at].kept or not weighed[at].owned or not weighed[at].recorded or not tiers {
+/// Has the commits from `number` on cross again each boundary that commit crossed, with those the branches left there: what holds it, or its branch, changed.
+pkg fn Store.weigh_again(mut self, number: u64, alloc: mem::Alloc) {
+    for at in 0..<self.aging.fronts.len() {
+        if number >= self.aging.fronts[at].next {
             continue
         }
-        weighed[at].kept = self.tier_keeps(weighed.view(), at, now)
+        let from = self.aging.fronts[at].oldest_left().min(number)
+        self.aging.fronts[at].next = from
+        self.aging.fronts[at].due = 0
+        self.aging.fronts[at].left = mem::Map.empty(alloc)
+    }
+} Store.weigh_again
+
+/// The least number among the commits the branches left at the boundary, the greatest there is without any.
+fn Front.oldest_left(self) -> u64 {
+    var oldest = UNBOUNDED
+    for entry in self.left.cursor() {
+        let left = entry.value()
+        match left.flush {
+            Some(flush) => {
+                oldest = oldest.min(flush.number)
+            }
+            None => {
+            }
+        }
+        for number in left.since {
+            oldest = oldest.min(number)
+        }
+    }
+    return oldest
+} Front.oldest_left
+
+/// Forgets what branch `name`, which goes, left at the boundaries.
+pkg fn Store.forget_left(mut self, name: text::String) {
+    for at in 0..<self.aging.fronts.len() {
+        discard mut self.aging.fronts[at].left.remove(name)
+    }
+} Store.forget_left
+
+/// Thins each unrecorded commit made or let go of since the last index flush that no head is any more and no pin holds.
+fn Store.thin_passing[D: disk::Device](mut self, device: D, mut pass: Pass, alloc: mem::Alloc) fails StoreError uses wait {
+    var passing = mem::List[u64].empty(alloc)
+    loop {
+        let Some(number) = mut self.aging.passing.pop() else {
+            break
+        }
+        mut passing.push(number)
+    }
+    loop {
+        let Some(number) = mut passing.pop() else {
+            return
+        }
+        if self.is_head(number) {
+            mut self.aging.passing.push(number)
+            continue
+        }
+        let Some(entry) = try await mut self.commit_entry(device, number, alloc) else {
+            continue
+        }
+        if entry.meta.recorded or (entry.tree.is_some() and (try await mut self.is_pinned(device, commit: number, alloc))) {
+            continue
+        }
+        if try await mut self.thin_commit(device, number, alloc) {
+            mut pass.count(number)
+        }
+    }
+} Store.thin_passing
+
+/// Lets the commits of age at `now` cross `front` in number order, as far as `pass` goes. A commit dated after a later one crosses with it.
+fn Store.advance[D: disk::Device](
+    mut self,
+    device: D,
+    mut front: Front,
+    now: i64,
+    mut pass: Pass,
+    alloc: mem::Alloc,
+    ) fails StoreError uses wait {
+    while now >= front.due and pass.crossing > 0 and pass.thinned.commits < pass.most {
+        let window = try await mut self.weighed_from(device, number: front.next, alloc)
+        let aged = front.aged(window.view(), now)
+        for at in 0..<aged {
+            if pass.crossing == 0 or pass.thinned.commits >= pass.most {
+                return
+            }
+            pass.crossing -= 1
+            front.next = window[at].number + 1
+            try await mut self.cross(device, mut front, commit: window[at], mut pass, alloc)
+        }
+        if aged < window.len() {
+            front.due = match window[aged].time > now {
+                true => 0
+                false => window[aged].time.saturating_add(front.age_ns)
+            }
+            return
+        }
+        if window.len() < AT_ONCE {
+            return
+        }
+    }
+} Store.advance
+
+/// How many of the commits `window` holds cross the boundary at `now`: those up to the last of its age, or all when the window is full of commits dated after `now`.
+fn Front.aged(self, window: Slice[Weighed], now: i64) -> usize {
+    var aged: usize = 0
+    var ahead = window.len() == AT_ONCE
+    for at in 0..<window.len() {
+        if now.saturating_sub(window[at].time) >= self.age_ns {
+            aged = at + 1
+        }
+        ahead = ahead and window[at].time > now
+    }
+    if ahead {
+        return window.len()
+    }
+    return aged
+} Front.aged
+
+/// Lets `commit` cross `front`: a flush commit takes over the commits its branch left there.
+fn Store.cross[D: disk::Device](
+    mut self,
+    device: D,
+    mut front: Front,
+    commit: Weighed,
+    mut pass: Pass,
+    alloc: mem::Alloc,
+    ) fails StoreError uses wait {
+    if not commit.recorded {
+        return
+    }
+    let branch = text::String.of(commit.branch.as_str(), alloc)
+    var left = match mut front.left.remove(branch) {
+        Some(held) => held
+        None => Left(flush: None, since: mem::List.empty(alloc))
+    }
+    if not commit.flushed {
+        mut left.since.push(commit.number)
+        discard mut front.left.insert(take branch, value: take left)
+        return
+    }
+    match left.flush {
+        Some(former) => {
+            if front.drops(former, next: commit) and not (try await mut self.is_pinned(device, commit: former.number, alloc)) {
+                mut left.since.push(former.number)
+            }
+        }
+        None => {
+        }
+    }
+    for number in left.since {
+        if try await mut self.thin_commit(device, number, alloc) {
+            mut pass.count(number)
+            self.thinned_to = self.thinned_to.max(number)
+        }
+    }
+    left.flush = Some(Crossed(number: commit.number, time: commit.time))
+    mut left.since.truncate(0)
+    discard mut front.left.insert(take branch, value: take left)
+} Store.cross
+
+/// Whether the tier beyond the boundary drops the flush commit `former` once `next` of its branch crossed: always without such a tier, else when both lie in one of its intervals.
+fn Front.drops(self, former: Crossed, next: Weighed) -> bool {
+    return match self.every_ns {
+        Some(every) => former.time.div_trunc(every) == next.time.div_trunc(every)
+        None => true
+    }
+} Front.drops
+
+/// Counts commit `number` among those thinned.
+fn Pass.count(mut self, number: u64) {
+    if self.thinned.commits == 0 or number < self.thinned.oldest {
+        self.thinned.oldest = number
+    }
+    self.thinned.commits += 1
+} Pass.count
+
+/// The commits the catalog holds from `number` on, in number order, a window of them.
+fn Store.weighed_from[D: disk::Device](mut self, device: D, number: u64, alloc: mem::Alloc) -> mem::List[Weighed] fails StoreError uses wait {
+    var weighed = mem::List[Weighed].empty(alloc)
+    for entry in take (try await mut self.commits_from(device, number, limit: AT_ONCE, alloc)) {
+        let made = entry.meta.number.number
+        mut weighed.push(Weighed(number: made, branch: take entry.meta.branch, time: entry.meta.time.utc_ns, recorded: entry.meta.recorded, flushed: entry.tree.is_some() or self.is_due(made)))
     }
     return weighed
-} Store.weigh
+} Store.weighed_from
 
 /// Whether a branch's head is commit `number`.
 fn Store.is_head(self, number: u64) -> bool {
@@ -157,92 +372,67 @@ fn Store.is_head(self, number: u64) -> bool {
     return false
 } Store.is_head
 
-/// Whether the tier of the age of commit `weighed[at]` keeps it: one that keeps every commit, or one whose interval it is the latest flush commit of on its branch.
-fn Store.tier_keeps(self, weighed: Slice[Weighed], at: usize, now: ident::WallTime) -> bool {
-    let commit = weighed[at]
-    let age = now.utc_ns.saturating_sub(commit.time).div_trunc(SECOND_NS)
-    var youngest: Option[Tier] = None
-    for tier in self.retention.tiers {
-        let fits = match youngest {
-            Some(held) => tier.age_s < held.age_s
-            None => true
-        }
-        if i64.saturate(tier.age_s) > age and fits {
-            youngest = Some(tier)
-        }
-    }
-    let Some(tier) = youngest else {
-        return false
-    }
-    if tier.every_s == 0 {
-        return true
-    }
-    if commit.tree.is_none() {
-        return false
-    }
-    let span = i64.saturate(tier.every_s).saturating_mul(SECOND_NS)
-    let interval = commit.time.div_trunc(span)
-    for later in (at + 1)..<weighed.len() {
-        let other = weighed[later]
-        if other.branch == commit.branch and other.tree.is_some() and other.time.div_trunc(span) == interval {
-            return false
-        }
-    }
-    return true
-} Store.tier_keeps
-
-/// Whether the kept commit `weighed[at]`, read through the latest commit with a tree before it on its branch, would lose that commit or the record of a commit thinned between them.
-fn reads_through_thinned(weighed: Slice[Weighed], at: usize) -> bool {
-    var index = at
-    while index > 0 {
-        index -= 1
-        let earlier = weighed[index]
-        if earlier.branch != weighed[at].branch {
-            continue
-        }
-        if not earlier.kept {
+/// Whether the next index flush gives commit `number` a tree as the latest recorded commit of its branch.
+fn Store.is_due(self, number: u64) -> bool {
+    for head in self.heads {
+        if head.due == number {
             return true
-        }
-        if earlier.tree.is_some() {
-            return false
         }
     }
     return false
-} reads_through_thinned
+} Store.is_due
 
-/// Thins a commit: removes its entry, its pins and its path changes, releases what its record's node entries name, frees its record, and releases its tree.
-fn Store.thin_commit[D: disk::Device](mut self, device: D, commit: Weighed, alloc: mem::Alloc) fails StoreError uses wait {
+/// Thins commit `number`, when the catalog holds it: removes its entry, releases what a recorded commit's record names with its path changes, frees the record and releases its tree.
+pkg fn Store.thin_commit[D: disk::Device](mut self, device: D, number: u64, alloc: mem::Alloc) -> bool fails StoreError uses wait {
+    let Some(entry) = try await mut self.commit_entry(device, number, alloc) else {
+        return false
+    }
+    let commit = entry.retained()
     match commit.record {
         Some(pointer) => {
-            let record = try await mut self.commit_record(device, pointer, alloc)
-            for write in record.writes {
-                if commit.recorded and write.tree == TREE_VERSIONED {
-                    discard try await mut self.catalog_remove(device, key: path_change_key(write, number: commit.number, alloc).view(), alloc)
+            if commit.recorded {
+                match first attempt await mut self.release_writes(device, number, pointer, alloc) {
+                    Ok(_) => {
+                    }
+                    Err(StoreError.Corrupt) => {
+                    }
+                    Err(failure) => fail failure
                 }
-                let Some(written) = write.entry else {
-                    continue
-                }
-                mut self.refs.count(written, delta: -1, heads: false)
             }
-            mut self.settle_items()
-            mut self.log.release(pointer.target, bytes: u64.widen(disk::record_span(pointer.length)))
+            mut self.count_bytes(history: 0 - i64.widen(pointer.length), agents: 0)
+            mut self.log.release(pointer.target, length: pointer.length)
         }
         None => {
         }
     }
     match commit.tree {
-        Some(pointer) => {
-            if not pointer.is_none() {
-                mut self.index.release(pointer.target, tree: TREE_VERSIONED, pointer)
-            }
-        }
+        Some(pointer) => mut self.index.release(pointer.target, tree: TREE_VERSIONED, pointer)
         None => {
         }
     }
-    if not commit.owned {
-        for pin in try await mut self.pins_of(device, commit: commit.number, alloc) {
-            discard try await mut self.catalog_remove(device, key: pin.key.view(), alloc)
+    discard try await mut self.catalog_remove(device, key: number_key(KIND_COMMIT, number, width: 8, alloc).view(), alloc)
+    return true
+} Store.thin_commit
+
+/// Releases what the versioned node entries of the commit record `pointer` names name, and removes the path changes of its commit `number`.
+fn Store.release_writes[D: disk::Device](
+    mut self,
+    device: D,
+    number: u64,
+    pointer: disk::Pointer,
+    alloc: mem::Alloc,
+    ) fails StoreError uses wait {
+    let record = try await mut self.commit_record(device, pointer, alloc)
+    for write in record.writes {
+        if write.tree != TREE_VERSIONED {
+            continue
+        }
+        discard try await mut self.catalog_remove(device, key: path_change_key(write, number, alloc).view(), alloc)
+        match write.entry {
+            Some(written) => mut self.refs.count(written, delta: -1, heads: false)
+            None => {
+            }
         }
     }
-    discard try await mut self.catalog_remove(device, key: number_key(KIND_COMMIT, number: commit.number, width: 8, alloc).view(), alloc)
-} Store.thin_commit
+    mut self.settle_items()
+} Store.release_writes

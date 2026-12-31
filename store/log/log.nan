@@ -3,23 +3,6 @@
 /// The bytes past which a batch takes no further record.
 const BATCH_BYTES: usize = 1_048_576
 
-/// A segment's state: free, open for the log, full, or freed by the cleaner and free once the second index flush after its freeing is durable.
-pkg enum SegmentState derives Copy, Eq {
-    Free
-    Open
-    Full
-    Freed
-} SegmentState
-
-/// What the store keeps per segment: its state, its live bytes, the time of its newest batch, for a freed segment the index flush that freed it, and whether it holds records written before the volume's encryption began.
-pkg struct Segment derives Copy, Eq {
-    pkg state: SegmentState
-    pkg live: u64
-    pkg written: i64
-    pkg freed_at: u64
-    pkg plain: bool
-} Segment
-
 /// Where the log continues: the open segment, its header's sequence, its successor, the next block in it and the next batch's number.
 pkg struct Position derives Copy, Eq {
     pkg segment: u32
@@ -48,7 +31,7 @@ pkg struct Log {
     pkg volume_id: Array[u8, 16]
     pkg format: u32
     pkg sealing: Option[Sealing]
-    pkg segments: mem::List[Segment]
+    pkg segments: Segments
     pkg position: Position
     pkg appended: u64
     writes: mem::List[Write]
@@ -82,31 +65,20 @@ struct Write {
     bytes: mem::Bytes
 } Write
 
-/// A log over `segments`, continuing at `position`.
+/// A log over `count` free segments, continuing at `position`.
 pkg fn Log.of(
     volume_id: Array[u8, 16],
     format: u32,
-    take segments: mem::List[Segment],
+    count: u32,
     position: Position,
     alloc: mem::Alloc,
     ) -> Log {
-    return Log(volume_id: volume_id, format: format, sealing: None, segments: take segments, position: position, appended: 0, writes: mem::List.empty(alloc), batch: None, batch_block: 0, batch_records: 0, batch_time: 0)
+    return Log(volume_id: volume_id, format: format, sealing: None, segments: Segments.of(count, alloc), position: position, appended: 0, writes: mem::List.empty(alloc), batch: None, batch_block: 0, batch_records: 0, batch_time: 0)
 } Log.of
-
-/// The segment numbered `segment`, from 1.
-pkg fn Log.segment(self, segment: u32) -> Segment {
-    return self.segments[usize.widen(segment) - 1]
-} Log.segment
 
 /// The number of free segments, the open one's successor not counted.
 pkg fn Log.free_segments(self) -> u32 {
-    var free: u32 = 0
-    for at in 0..<self.segments.len() {
-        if self.segments[at].state == SegmentState.Free and u32.truncate(at + 1) != self.position.next {
-            free += 1
-        }
-    }
-    return free
+    return self.segments.free_beside(self.position.next)
 } Log.free_segments
 
 /// The bytes the open segment has room for after the batch being laid out.
@@ -125,8 +97,8 @@ pkg fn Log.has_pending(self) -> bool {
 
 /// Opens segment `segment` as the first of a new log, its header numbered `sequence`.
 pkg fn Log.open_first(mut self, segment: u32, sequence: u64, alloc: mem::Alloc) fails LogFailure {
-    mut self.set_state(segment, state: SegmentState.Open)
-    let next = try self.choose_free(not_segment: segment)
+    mut self.segments.set_state(segment, state: SegmentState.Open)
+    let next = try mut self.choose_free(not_segment: segment)
     self.position = Position(segment: segment, sequence: sequence, next: next, block: 1, batch: self.position.batch)
     mut self.write_header(alloc)
 } Log.open_first
@@ -160,9 +132,10 @@ pkg fn Log.append(
     let offset = mut self.place(kind, key, payload, alloc)
     let address = (disk::segment_start(self.position.segment) + u64.widen(self.batch_block)) * u64.widen(disk::BLOCK_BYTES) + u64.widen(offset)
     let pointer = disk::Pointer(target: address, length: length, kind: kind.code(), by_item: false, checksum: disk::record_checksum(key, payload, alloc))
-    let open = usize.widen(self.position.segment) - 1
-    self.segments[open].live += u64.widen(self.span_of(length))
-    self.segments[open].written = time
+    var open = self.segments.at(self.position.segment)
+    open.live += u32.saturate(self.span_of(length))
+    open.written = time
+    mut self.segments.put(self.position.segment, segment: open)
     self.appended += u64.widen(self.span_of(length))
     return Appended(address: address, pointer: pointer)
 } Log.append
@@ -181,69 +154,10 @@ pkg fn Log.continue_after(mut self, position: Position, time: i64, alloc: mem::A
     try mut self.end_segment(time, alloc)
 } Log.continue_after
 
-/// Frees each segment the cleaner freed once the second index flush after its freeing, flush `flushed`, is durable, and gives them.
-pkg fn Log.free_freed(mut self, flushed: u64, alloc: mem::Alloc) -> mem::List[u32] {
-    var freed = mem::List[u32].empty(alloc)
-    for at in 0..<self.segments.len() {
-        if self.segments[at].state == SegmentState.Freed and self.segments[at].freed_at + 1 <= flushed {
-            self.segments[at] = Segment(state: SegmentState.Free, live: 0, written: 0, freed_at: 0, plain: false)
-            mut freed.push(u32.truncate(at + 1))
-        }
-    }
-    return freed
-} Log.free_freed
-
-/// The full segment the cleaner takes next at time `now`, `skipped` aside: one holding plain records first, the one of least live data; else of live fraction u below a quarter, the highest (1 − u) · age / (1 + u); `None` when no segment is one.
-pkg fn Log.cleaning_candidate(self, now: i64, skipped: mem::Set[u32]) -> Option[u32] {
-    let capacity = disk::SEGMENT_BLOCKS * u64.widen(disk::BLOCK_BYTES)
-    var best: Option[u32] = None
-    var best_score: u64 = 0
-    for at in 0..<self.segments.len() {
-        let segment = self.segments[at]
-        if segment.state != SegmentState.Full or (segment.live * 4 >= capacity and not segment.plain) or skipped.contains(u32.truncate(at + 1)) {
-            continue
-        }
-        let age = u64.saturate(now.saturating_sub(segment.written)) / 1_000_000 + 1
-        var score = (capacity - segment.live.min(capacity)).saturating_mul(age) / (capacity + segment.live)
-        if segment.plain {
-            score = 0xFFFF_FFFF_FFFF_FFFF - segment.live
-        }
-        if best.is_none() or score > best_score {
-            best = Some(u32.truncate(at + 1))
-            best_score = score
-        }
-    }
-    return best
-} Log.cleaning_candidate
-
-/// Marks segment `segment` freed by the cleaner, free once the second index flush after flush `flush` is durable.
-pkg fn Log.freed(mut self, segment: u32, flush: u64) {
-    self.segments[usize.widen(segment) - 1] = Segment(state: SegmentState.Freed, live: 0, written: 0, freed_at: flush + 1, plain: false)
-} Log.freed
-
 /// Ends the open segment, its records then those of a full segment the cleaner may take.
 pkg fn Log.close_open(mut self, time: i64, alloc: mem::Alloc) fails LogFailure {
     try mut self.end_segment(time, alloc)
 } Log.close_open
-
-/// Marks every segment holding records as holding plain ones, as the volume's encryption begins.
-pkg fn Log.mark_plain(mut self) {
-    for at in 0..<self.segments.len() {
-        if self.segments[at].state == SegmentState.Open or self.segments[at].state == SegmentState.Full {
-            self.segments[at].plain = true
-        }
-    }
-} Log.mark_plain
-
-/// Whether a segment holds plain records.
-pkg fn Log.holds_plain(self) -> bool {
-    for segment in self.segments {
-        if segment.plain {
-            return true
-        }
-    }
-    return false
-} Log.holds_plain
 
 /// Writes the sealed batches and segment headers, then makes them durable.
 pkg fn Log.flush[D: disk::Device](mut self, device: D, alloc: mem::Alloc) fails LogFailure uses wait {
@@ -268,21 +182,38 @@ pkg fn Log.flush[D: disk::Device](mut self, device: D, alloc: mem::Alloc) fails 
     }
 } Log.flush
 
-/// Removes `bytes` from the live bytes of the segment holding the record at `address`.
-pkg fn Log.release(mut self, address: u64, bytes: u64) {
-    let block = address / u64.widen(disk::BLOCK_BYTES)
-    let segment = block / disk::SEGMENT_BLOCKS
-    if segment == 0 or segment > u64.widen(self.segments.len()) {
+/// Counts the record of `length` payload bytes at `address`, which replay found and an entry names, among the live bytes of its segment.
+pkg fn Log.retain(mut self, address: u64, length: u32) {
+    let number = segment_of(address)
+    if not self.segments.names(number) {
         return
     }
-    let index = usize.widen(segment) - 1
-    self.segments[index].live = self.segments[index].live.saturating_sub(bytes)
+    var segment = self.segments.at(number)
+    segment.live = segment.live.saturating_add(self.held_by(segment, length))
+    mut self.segments.put(number, segment)
+} Log.retain
+
+/// Counts the record of `length` payload bytes at `address`, which no entry names any more, no longer among the live bytes of its segment.
+pkg fn Log.release(mut self, address: u64, length: u32) {
+    let number = segment_of(address)
+    if not self.segments.names(number) {
+        return
+    }
+    var segment = self.segments.at(number)
+    segment.live = segment.live.saturating_sub(self.held_by(segment, length))
+    mut self.segments.put(number, segment)
 } Log.release
 
-/// Sets the state of segment `segment`.
-pkg fn Log.set_state(mut self, segment: u32, state: SegmentState) {
-    self.segments[usize.widen(segment) - 1].state = state
-} Log.set_state
+/// The bytes a record of `length` payload bytes takes in `segment`, sealed unless the segment dates from before the volume's encryption.
+fn Log.held_by(self, segment: Segment, length: u32) -> u32 {
+    return match segment.plain {
+        true => u32.saturate(disk::record_span(length))
+        false => u32.saturate(self.span_of(length))
+    }
+} Log.held_by
+
+/// The number of the segment holding `address`.
+fn segment_of(address: u64) -> u32 = u32.saturate(address / u64.widen(disk::BLOCK_BYTES) / disk::SEGMENT_BLOCKS)
 
 /// The most bytes a record and its batch header can take in one segment.
 fn most_record_span() -> usize = usize.widen(disk::SEGMENT_BLOCKS - 1) * disk::BLOCK_BYTES - disk::BATCH_HEADER_BYTES
@@ -305,26 +236,23 @@ fn Log.fits(self, kind: disk::RecordKind, length: u32) -> bool {
 /// Ends the open segment: seals the batch being laid out as its last, or marks its end by an empty batch when one fits, then opens its successor; changes nothing when no free segment remains to follow that successor.
 fn Log.end_segment(mut self, time: i64, alloc: mem::Alloc) fails LogFailure {
     let opened = self.position.next
-    let next = try self.choose_free(not_segment: opened)
+    let next = try mut self.choose_free(not_segment: opened)
     if self.batch.is_some() or u64.widen(self.position.block) < disk::SEGMENT_BLOCKS {
         mut self.start_batch(time, alloc)
         mut self.seal_batch(ends_segment: true, alloc)
     }
-    mut self.set_state(self.position.segment, state: SegmentState.Full)
-    mut self.set_state(opened, state: SegmentState.Open)
+    mut self.segments.set_state(self.position.segment, state: SegmentState.Full)
+    mut self.segments.set_state(opened, state: SegmentState.Open)
     self.position = Position(segment: opened, sequence: self.position.sequence + 1, next: next, block: 1, batch: self.position.batch)
     mut self.write_header(alloc)
 } Log.end_segment
 
 /// The lowest free segment other than `not_segment` and the open one's successor.
-fn Log.choose_free(self, not_segment: u32) -> u32 fails LogFailure {
-    for at in 0..<self.segments.len() {
-        let number = u32.truncate(at + 1)
-        if self.segments[at].state == SegmentState.Free and number != not_segment and number != self.position.next {
-            return number
-        }
+fn Log.choose_free(mut self, not_segment: u32) -> u32 fails LogFailure {
+    let Some(chosen) = mut self.segments.lowest_free(not_segment, other: self.position.next) else {
+        fail LogFailure.Full
     }
-    fail LogFailure.Full
+    return chosen
 } Log.choose_free
 
 /// Queues the open segment's header, written before its first batch.
@@ -351,15 +279,25 @@ fn Log.seal_batch(mut self, ends_segment: bool, alloc: mem::Alloc) {
     }
     var sealed = laid
     let blocks = (sealed.len() + disk::BLOCK_BYTES - 1) / disk::BLOCK_BYTES
-    while sealed.len() < blocks * disk::BLOCK_BYTES {
-        mut sealed.push(0)
-    }
+    append_zeros(mut sealed, count: blocks * disk::BLOCK_BYTES - sealed.len())
     let header = disk::BatchHeader(batch: self.position.batch, blocks: u32.truncate(blocks), ends_segment: ends_segment, records: self.batch_records, time: self.batch_time)
     disk::seal_batch(mut sealed, header)
     mut self.writes.push(Write(block: disk::segment_start(self.position.segment) + u64.widen(self.batch_block), bytes: take sealed))
     self.position.batch += 1
     self.position.block = self.batch_block + u32.truncate(blocks)
 } Log.seal_batch
+
+/// Appends `count` zero bytes.
+fn append_zeros(mut bytes: mem::Bytes, count: usize) {
+    let zeros = Array[u8, 512].filled(0)
+    mut bytes.reserve(count)
+    for _ in 0..<(count / 512) {
+        mut bytes.append(zeros.view())
+    }
+    for _ in 0..<(count % 512) {
+        mut bytes.push(0)
+    }
+} append_zeros
 
 /// Places a record at the end of the batch being laid out, after a pad record when its payload must begin at a block boundary, and gives its offset in the batch.
 fn Log.place(
@@ -377,19 +315,12 @@ fn Log.place(
     let start = self.placed_start(at, kind)
     if start > at {
         let pad = start - at
-        mut bytes.reserve(pad)
-        for _ in 0..<pad {
-            mut bytes.push(0)
-        }
+        append_zeros(mut bytes, count: pad)
         disk::put_record_header(mut bytes, at, kind: disk::RecordKind.Pad, key: Array[u8, 32].filled(0), length: u32.truncate(pad - disk::RECORD_HEADER_BYTES))
         self.batch_records += 1
     }
     let length = u32.truncate(payload.len())
-    let span = self.span_of(length)
-    mut bytes.reserve(span)
-    for _ in 0..<span {
-        mut bytes.push(0)
-    }
+    append_zeros(mut bytes, count: self.span_of(length))
     match self.sealing {
         Some(drawing) => {
             var sealing = drawing

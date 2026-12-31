@@ -1,4 +1,4 @@
-//! What index flushes tend besides the index: streams' retention, which appends also apply, nodes past their expiry, branches past theirs, and when a flush is due.
+//! When an index flush is due, the retention of streams, applied to each a commit changes and to each whose oldest entries grow too old, and the end of branches past their expiry.
 
 /// The log bytes after the latest flush record past which an index flush is due, and the nanoseconds after the earliest batch since.
 const FLUSH_LOG_BYTES: u64 = 8_388_608
@@ -8,13 +8,30 @@ const FLUSH_WAIT_NS: i64 = 30_000_000_000
 /// The most log bytes a log flush leaves after the latest flush record.
 const LOG_BOUND_BYTES: u64 = 16_777_216
 
-/// Whether an index flush is due at `now`: 8 MiB of log, or 30 s, after the latest flush record, or as soon as the wall clock stepped back past the earliest batch since.
+/// The bytes of memory of the index nodes changed since the latest flush record past which an index flush is due, and the most a transaction finds.
+const DUE_NODE_BYTES: u64 = 8_388_608
+
+const NODE_BOUND_BYTES: u64 = 16_777_216
+
+/// Whether an index flush is due at `now`: 8 MiB of log, or of index nodes changed, or 30 s, after the latest flush record, or as soon as the wall clock stepped back past the earliest batch since.
 pub fn Store.flush_due(self, now: ident::WallTime) -> bool {
-    if self.first_logged == 0 {
-        return false
+    return match self.flush_in(now) {
+        Some(ns) => ns == 0
+        None => false
     }
-    return self.log.appended >= FLUSH_LOG_BYTES or now.utc_ns < self.first_logged or now.utc_ns.saturating_sub(self.first_logged) >= FLUSH_WAIT_NS
 } Store.flush_due
+
+/// The nanoseconds from `now` until an index flush is due though nothing more is written, `None` while the log has not grown since the latest one.
+pub fn Store.flush_in(self, now: ident::WallTime) -> Option[u64] {
+    if self.read_only or self.first_logged == 0 {
+        return None
+    }
+    let waited = now.utc_ns.saturating_sub(self.first_logged)
+    if self.log.appended >= FLUSH_LOG_BYTES or self.index.dirty >= DUE_NODE_BYTES or waited < 0 {
+        return Some(0)
+    }
+    return Some(u64.saturate(FLUSH_WAIT_NS - waited))
+} Store.flush_in
 
 /// Notes a log batch written at `now`.
 pkg fn Store.logged(mut self, now: ident::WallTime) {
@@ -23,7 +40,7 @@ pkg fn Store.logged(mut self, now: ident::WallTime) {
     }
 } Store.logged
 
-/// Performs an index flush first when a transaction adding `adding` bytes would leave more log than the bound after the latest flush record, and no commit awaits its log flush.
+/// Performs an index flush first when a transaction adding `adding` bytes would leave more log than the bound after the latest flush record, or finds more changed index nodes than theirs, and no commit awaits its log flush.
 pkg fn Store.bound_log[D: disk::Device](
     mut self,
     device: D,
@@ -31,65 +48,40 @@ pkg fn Store.bound_log[D: disk::Device](
     now: ident::WallTime,
     alloc: mem::Alloc,
     ) fails StoreError uses wait {
-    if self.sealed.len() == 0 and self.log.appended > 0 and self.log.appended.saturating_add(adding) > LOG_BOUND_BYTES {
+    if self.sealed.len() == 0 and self.past_bounds(adding) {
         try await mut self.index_flush(device, now, alloc)
     }
 } Store.bound_log
 
-/// Whether the commits awaiting their log flush must be made durable before a transaction adding `adding` bytes, for which the log bound or the space it needs would take an index flush.
+/// Whether the log grown since the latest flush record passes its bound with `adding` bytes more, or the index nodes changed since pass theirs.
+fn Store.past_bounds(self, adding: u64) -> bool {
+    return (self.log.appended > 0 and self.log.appended.saturating_add(adding) > LOG_BOUND_BYTES) or self.index.dirty > NODE_BOUND_BYTES
+} Store.past_bounds
+
+/// Whether the commits awaiting their log flush must be made durable before a transaction adding `adding` bytes, for which the bounds of the log and of changed index nodes, or the space it needs, would take an index flush.
 pkg fn Store.must_flush_before(self, adding: u64) -> bool {
-    return self.sealed.len() > 0 and (self.log.appended.saturating_add(adding) > LOG_BOUND_BYTES or self.free_bytes() < adding)
+    return self.sealed.len() > 0 and (self.past_bounds(adding) or self.free_bytes() < adding)
 } Store.must_flush_before
 
-/// Applies stream retention to the streams appended to or trimmed since the last flush, and removes the nodes past their expiry.
-pkg fn Store.tend[D: disk::Device](mut self, device: D, now: ident::WallTime, alloc: mem::Alloc) fails StoreError uses wait {
-    var tended = mem::List[Tended].empty(alloc)
-    loop {
-        let Some(held) = mut self.tended.pop() else {
-            break
-        }
-        mut tended.push(take held)
-    }
-    for node in tended {
-        if node.place.head >= self.heads.len() {
-            continue
-        }
-        let key = entry_key(node.place.dir, name: node.place.name.view(), alloc)
-        let Some(bytes) = try await mut self.tree_get(device, root: self.root_at(node.place.head, tree: node.place.tree), key: key.view(), alloc) else {
-            continue
-        }
-        let entry = try NodeEntry.decode_from(bytes.view(), alloc)
-        if entry.expires != 0 and entry.expires <= now.utc_ns {
-            var staged = Staged.empty(alloc)
-            discard try await mut self.set_entry(device, place: node.place.copied(alloc), entry: None, mut staged, alloc)
-            continue
-        }
-        if node.expires != 0 {
-            mut self.tended.push(Tended(place: node.place.copied(alloc), expires: node.expires))
-            continue
-        }
-        try await mut self.keep_stream(device, place: node.place, entry, now, alloc)
-    }
-} Store.tend
+/// How many runs of a stream are read at once.
+pkg const RUNS_AT_ONCE: usize = 16
 
-/// Applies the retention of the stream at `place`, which a commit appended to.
-pkg fn Store.keep_appended[D: disk::Device](
+/// Applies the retention of the stream at `place`, which a commit changed.
+pkg fn Store.keep_changed[D: disk::Device](
     mut self,
     device: D,
     place: Place,
     now: ident::WallTime,
     alloc: mem::Alloc,
     ) fails StoreError uses wait {
-    let key = entry_key(place.dir, name: place.name.view(), alloc)
-    let Some(bytes) = try await mut self.tree_get(device, root: self.root_at(place.head, tree: place.tree), key: key.view(), alloc) else {
+    let Some(entry) = try await mut self.entry_at(device, place, alloc) else {
         return
     }
-    let entry = try NodeEntry.decode_from(bytes.view(), alloc)
     try await mut self.keep_stream(device, place, entry, now, alloc)
-} Store.keep_appended
+} Store.keep_changed
 
-/// Drops the runs of a stream below its earliest entry, older than its `max_age_s` or beyond its `max_bytes`, from the oldest, for every head holding it.
-fn Store.keep_stream[D: disk::Device](
+/// Drops the runs of a stream below its earliest entry, older than its `max_age_s` or beyond its `max_bytes`, from the oldest, for every head holding it, and has an index flush look at it again once the oldest it keeps is too old.
+pkg fn Store.keep_stream[D: disk::Device](
     mut self,
     device: D,
     place: Place,
@@ -105,43 +97,49 @@ fn Store.keep_stream[D: disk::Device](
     }
     var entries = count
     var bytes = size
-    let runs = try await mut self.runs_of(device, stream: id, alloc)
-    for run in runs {
-        let end = run.earliest + u64.widen(run.run.count)
-        let below = end <= next - entries
-        let aged = match stream.max_age_s {
-            Some(age) => now.utc_ns.saturating_sub(run.run.time) > i64.saturate(age).saturating_mul(SECOND_NS)
-            None => false
+    var oldest: Option[i64] = None
+    loop {
+        let runs = try await mut self.runs_from(device, stream: id, earliest: 1, limit: RUNS_AT_ONCE, alloc)
+        for run in runs {
+            let end = run.earliest + u64.widen(run.run.count)
+            let below = end <= next - entries
+            let aged = match stream.max_age_s {
+                Some(age) => now.utc_ns.saturating_sub(run.run.time) > seconds_ns(age)
+                None => false
+            }
+            let beyond = match stream.max_bytes {
+                Some(most) => bytes > most
+                None => false
+            }
+            if not below and not aged and not beyond {
+                oldest = Some(run.run.time)
+                break
+            }
+            if not below {
+                let dropped = end - (next - entries)
+                entries -= dropped
+                bytes = bytes.saturating_sub(u64.widen(run.run.bytes))
+            }
+            try await mut self.drop_run(device, stream: id, run, alloc)
         }
-        let beyond = match stream.max_bytes {
-            Some(most) => bytes > most
-            None => false
-        }
-        if not below and not aged and not beyond {
+        if oldest.is_some() or runs.len() < RUNS_AT_ONCE {
             break
         }
-        if not below {
-            let dropped = end - (next - entries)
-            entries -= dropped
-            bytes = bytes.saturating_sub(u64.widen(run.run.bytes))
-        }
-        discard try await mut self.catalog_remove(device, key: run_key(id, earliest: run.earliest, alloc).view(), alloc)
-        if run.run.agent {
-            mut self.count_bytes(history: 0, agents: 0 - i64.widen(run.run.bytes))
-        }
-        let Some(pointer) = disk::Pointer.of_bytes(run.run.record.view()) else {
-            continue
-        }
-        mut self.log.release(pointer.target, bytes: u64.widen(disk::record_span(pointer.length)))
     }
-    if entries == count {
+    if entries != count {
+        for holder in try await mut self.stream_holders(device, place, id, alloc) {
+            var kept = try entry.copied(alloc)
+            kept.content = Content.Stream(id: id, declaration: copied_bytes(declared.view(), alloc), next: next, entries: entries, bytes: bytes)
+            discard try await mut self.put_entry(device, place: Place(head: holder, tree: place.tree, dir: place.dir, name: copied_bytes(place.name.view(), alloc)), entry: Some(take kept), alloc)
+        }
+    }
+    let Some(age) = stream.max_age_s else {
         return
     }
-    for holder in try await mut self.stream_holders(device, place, id, alloc) {
-        var kept = try entry.copied(alloc)
-        kept.content = Content.Stream(id: id, declaration: copied_bytes(declared.view(), alloc), next: next, entries: entries, bytes: bytes)
-        discard try await mut self.put_entry(device, place: Place(head: holder, tree: place.tree, dir: place.dir, name: copied_bytes(place.name.view(), alloc)), entry: Some(take kept), alloc)
+    let Some(time) = oldest else {
+        return
     }
+    try await mut self.list_stream(device, place, stream: id, time: time.saturating_add(seconds_ns(age)).saturating_add(1), alloc)
 } Store.keep_stream
 
 /// Deletes each branch but `main` whose expiry has passed.

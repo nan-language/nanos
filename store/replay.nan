@@ -17,6 +17,7 @@ pkg fn Store.replay[D: disk::Device](
     }
     var replay = begun
     var applied: u64 = 0
+    var pieces = mem::List[Array[u8, 32]].empty(alloc)
     var passed = mem::List[u32].empty(alloc)
     mut passed.push(record.segment)
     loop {
@@ -30,13 +31,18 @@ pkg fn Store.replay[D: disk::Device](
         if passed[passed.len() - 1] != batch.segment {
             mut passed.push(batch.segment)
         }
-        mut self.log.set_state(batch.segment, state: log::SegmentState.Open)
+        mut self.log.segments.set_state(batch.segment, state: log::SegmentState.Open)
         let base = (disk::segment_start(batch.segment) + u64.widen(batch.block)) * u64.widen(disk::BLOCK_BYTES)
         for placed in batch.records {
             self.replayed += u64.widen(disk::record_span(u32.truncate(placed.record.payload.byte_len())))
             let address = base + u64.widen(placed.offset)
+            let kind = placed.record.kind
             if try await mut self.replay_record(device, record: placed.record, address, alloc) {
                 applied += 1
+                mut self.log.retain(address, length: u32.truncate(placed.record.payload.byte_len()))
+                if kind == disk::RecordKind.Piece {
+                    mut pieces.push(placed.record.key)
+                }
             }
         }
     }
@@ -45,9 +51,10 @@ pkg fn Store.replay[D: disk::Device](
     }
     for segment in passed {
         if segment != replay.segment {
-            mut self.log.set_state(segment, state: log::SegmentState.Full)
+            mut self.log.segments.set_state(segment, state: log::SegmentState.Full)
         }
     }
+    try await mut self.drop_unmapped(device, keys: pieces.view(), alloc)
     let ended = log::Position(segment: replay.segment, sequence: replay.sequence, next: replay.next, block: replay.block, batch: replay.batch)
     match attempt mut self.log.continue_after(ended, time: now.utc_ns, alloc) {
         Ok(_) => {
@@ -57,7 +64,7 @@ pkg fn Store.replay[D: disk::Device](
     try await mut self.index_flush(device, now, alloc)
 } Store.replay
 
-/// Registers or applies one replayed record lying at `address`, and gives whether it is one a commit names; the copy the cleaner made of an earlier commit's record is neither.
+/// Registers or applies one replayed record lying at `address`, and gives whether an entry then names it; none names the copy the cleaner made of the record of an earlier commit or of a piece held.
 fn Store.replay_record[D: disk::Device](
     mut self,
     device: D,
@@ -78,11 +85,11 @@ fn Store.replay_record[D: disk::Device](
         disk::RecordKind.Value => {
             let item = record.key.view().u64_le(0)
             mut self.index.reserve(item)
-            mut self.index.place(item, address, length, kind: record.kind.code())
+            mut self.index.place(item, address, length, kind: record.kind.code(), checksum: pointer.checksum)
         }
-        disk::RecordKind.Piece => try await mut self.register_piece(device, key: record.key, pointer, alloc)
+        disk::RecordKind.Piece => return try await mut self.register_piece(device, key: record.key, pointer, alloc)
         disk::RecordKind.Stream => try await mut self.register_run(device, record, pointer, alloc)
-        disk::RecordKind.Blob => try await mut self.register_blob(device, record, pointer, alloc)
+        disk::RecordKind.Blob => try await mut self.register_map(device, record, pointer, alloc)
         disk::RecordKind.Index or disk::RecordKind.Pad => return false
     }
     return true
@@ -104,13 +111,17 @@ fn Store.reapply[D: disk::Device](
         mut self.count_ids(write)
         mut self.describe_value(write.entry, agent)
         let place = Place(head: head, tree: write.tree, dir: write.dir, name: copied_bytes(write.name.view(), alloc))
-        mut self.tend_replayed(place, entry: write.entry, alloc)
         discard try await mut self.set_entry(device, place, entry: copied_entry(write.entry, alloc), mut staged, alloc)
     }
     for write in catalog {
         mut self.count_catalog_ids(write.key.view())
         match write.value {
-            Some(value) => try await mut self.catalog_put(device, key: write.key.view(), value: value.view(), alloc)
+            Some(value) => {
+                try await mut self.catalog_put(device, key: write.key.view(), value: value.view(), alloc)
+                if write.key[0] == KIND_REQUEST {
+                    try await mut self.list_request(device, key: write.key.view(), entry: try decode_request_entry(value.view(), alloc), mut staged, alloc)
+                }
+            }
             None => {
                 discard try await mut self.catalog_remove(device, key: write.key.view(), alloc)
             }
@@ -118,9 +129,13 @@ fn Store.reapply[D: disk::Device](
     }
     let number = meta.number.number
     let commit = meta.number
+    let time = meta.time
     try await mut self.record_commit(device, take meta, record: pointer, writes: staged.writes.view(), changes: staged.changes.view(), alloc)
     self.counters.commit = number + 1
     self.heads[head].branch.head = commit
+    for place in staged.streams {
+        try await mut self.keep_changed(device, place, now: time, alloc)
+    }
 } Store.reapply
 
 /// Moves the dir and stream counters past the ids a replayed write creates.
@@ -138,22 +153,6 @@ fn Store.describe_value(mut self, entry: Option[NodeEntry], agent: bool) {
     mut self.index.describe(pointer.target, tree: 0, agent)
 } Store.describe_value
 
-/// Has the index flush after replay revisit a replayed node that expires or a stream, as the commit writing it had.
-fn Store.tend_replayed(mut self, place: Place, entry: Option[NodeEntry], alloc: mem::Alloc) {
-    let Some(written) = entry else {
-        return
-    }
-    if written.expires != 0 {
-        mut self.tended.push(Tended(place: place.copied(alloc), expires: written.expires))
-        return
-    }
-    match written.content {
-        Content.Stream(id: _, declaration: _, next: _, entries: _, bytes: _) => mut self.tended.push(Tended(place: place.copied(alloc), expires: 0))
-        else => {
-        }
-    }
-} Store.tend_replayed
-
 fn Store.count_ids(mut self, write: LogWrite) {
     let Some(entry) = write.entry else {
         return
@@ -163,8 +162,9 @@ fn Store.count_ids(mut self, write: LogWrite) {
     }
     match entry.content {
         Content.Dir(id: id, declaration: _, digest: _, next: _) => {
-            if id >= self.counters.dir {
-                self.counters.dir = id + 1
+            let count = dir_count(id)
+            if count >= self.counters.dir {
+                self.counters.dir = count + 1
             }
         }
         Content.Stream(id: id, declaration: _, next: _, entries: _, bytes: _) => {
@@ -191,21 +191,22 @@ fn Store.count_catalog_ids(mut self, key: Slice[u8]) {
     }
 } Store.count_catalog_ids
 
-/// Registers a replayed piece record, unless its piece is held already.
+/// Registers a replayed piece record, whose index the map record naming it gives, unless its piece is held already, and gives whether it did.
 fn Store.register_piece[D: disk::Device](
     mut self,
     device: D,
     key: Array[u8, 32],
     pointer: disk::Pointer,
     alloc: mem::Alloc,
-    ) fails StoreError uses wait {
+    ) -> bool fails StoreError uses wait {
     let catalog = catalog_key(KIND_PIECE, key: key.view(), alloc)
     let held = try await mut self.catalog_get(device, key: catalog.view(), alloc)
     if held.is_some() {
-        return
+        return false
     }
-    let entry = PieceEntry(record: pointer.to_list(alloc), refcount: 0)
+    let entry = PieceEntry(record: pointer.to_list(alloc), index: 0, refcount: 0)
     try await mut self.catalog_put(device, key: catalog.view(), value: wire_of(entry, alloc).view(), alloc)
+    return true
 } Store.register_piece
 
 /// Registers a replayed stream record as its stream's run.

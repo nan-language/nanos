@@ -28,24 +28,22 @@ pub fn Store.branch[D: disk::Device](
     }
     let source = try self.head_named(from)
     let source_head = self.heads[source].branch.head.number
-    let fork = match at {
+    let asked = match at {
         Some(commit) => commit.number
         None => source_head
     }
-    let snapshot = try await mut self.snapshot(device, head: source, at: fork, alloc)
+    let snapshot = try await mut self.snapshot(device, head: source, at: asked, alloc)
+    let fork = snapshot.commit
     let unversioned = self.heads[source].unversioned
     mut self.hold_head_tree(snapshot.root)
     mut self.hold_head_tree(unversioned)
     let branch = Branch(name: text::String.of(name, alloc), head: ident::CommitId(number: fork), fork: ident::CommitId(number: fork), parent: Some(text::String.of(from, alloc)), created_by: ident::Principal(text: by.text), expires: expires)
     let created = branch.copied(alloc)
-    mut self.heads.push(Head(branch: take branch, versioned: snapshot.root, unversioned: unversioned, written: 0))
+    mut self.heads.push(Head(branch: take branch, versioned: snapshot.root, unversioned: unversioned, written: 0, due: 0))
     let head = self.heads.len() - 1
     var staged = Staged.empty(alloc)
     for laid in snapshot.overlay.cursor() {
-        let Some(parts) = laid.key().view().split_at(8) else {
-            continue
-        }
-        let place = Place(head: head, tree: TREE_VERSIONED, dir: laid.key().view().u64_be(0), name: copied_bytes(parts.tail, alloc))
+        let place = Place(head: head, tree: TREE_VERSIONED, dir: laid.key().view().u64_be(0), name: child_name(laid.key().view(), alloc))
         discard try await mut self.set_entry(device, place, entry: copied_entry(laid.value(), alloc), mut staged, alloc)
     }
     try await mut self.add_pin(device, pin: Pin(commit: ident::CommitId(number: fork), reason: PinReason.Branch, by: ident::Principal(text: by.text), note: None), alloc)
@@ -203,7 +201,7 @@ pub fn Store.keep_branch[D: disk::Device](
     try await mut self.index_flush(device, now, alloc)
 } Store.keep_branch
 
-/// Pins commit `commit` of `branch` for `by` with reason `reason`, giving it a tree of its own when it has none; `store.thinned` when it is not retained.
+/// Pins commit `commit` of `branch` for `by` with reason `reason`; `store.thinned` when it is not retained. For a plan, a commit no longer retained that its number reads as is pinned in its place, and the recorded commit before it too, and the pins reach the volume with the next index flush.
 pub fn Store.pin[D: disk::Device](
     mut self,
     device: D,
@@ -217,14 +215,41 @@ pub fn Store.pin[D: disk::Device](
     ) fails StoreError uses wait {
     let head = try self.head_named(branch)
     let snapshot = try await mut self.snapshot(device, head, at: commit.number, alloc)
-    if not snapshot.live {
-        try await mut self.give_tree(device, head, take snapshot, alloc)
+    let number = snapshot.commit
+    let PinReason.Plan(of: _) = reason else {
+        if number != commit.number {
+            fail StoreError.Thinned(retained: try await mut self.retained_after(device, head, number: commit.number, alloc))
+        }
+        try await mut self.hold(device, head, take snapshot, pin: Pin(commit: commit, reason: reason, by: ident::Principal(text: by.text), note: take note), alloc)
+        try await mut self.index_flush(device, now, alloc)
+        return
     }
-    try await mut self.add_pin(device, pin: Pin(commit: commit, reason: reason, by: ident::Principal(text: by.text), note: take note), alloc)
-    try await mut self.index_flush(device, now, alloc)
+    try await mut self.hold(device, head, take snapshot, pin: Pin(commit: ident::CommitId(number: number), reason: reason, by: ident::Principal(text: by.text), note: take note), alloc)
+    let Some(before) = try await mut self.line_before(device, head, below: number, recorded: true, alloc) else {
+        return
+    }
+    let earlier = try await mut self.snapshot(device, head, at: before.meta.number.number, alloc)
+    try await mut self.hold(device, head, snapshot: take earlier, pin: Pin(commit: before.meta.number, reason: reason, by: ident::Principal(text: by.text), note: None), alloc)
 } Store.pin
 
-/// Removes the pins of reason `reason` of commit `commit`; `store.not-found` when it has none.
+/// Adds `pin` to its commit, whose versioned nodes `snapshot` shows, of the line of the branch at `head`, giving the commit a tree of its own when it has none.
+fn Store.hold[D: disk::Device](
+    mut self,
+    device: D,
+    head: usize,
+    take snapshot: Snapshot,
+    take pin: Pin,
+    alloc: mem::Alloc,
+    ) fails StoreError uses wait {
+    if snapshot.live {
+        self.heads[head].written = 0
+    } else {
+        try await mut self.give_tree(device, head, take snapshot, alloc)
+    }
+    try await mut self.add_pin(device, take pin, alloc)
+} Store.hold
+
+/// Removes the pins of reason `reason` made with commit `commit`; `store.not-found` when there are none.
 pub fn Store.unpin[D: disk::Device](
     mut self,
     device: D,
@@ -233,19 +258,34 @@ pub fn Store.unpin[D: disk::Device](
     now: ident::WallTime,
     alloc: mem::Alloc,
     ) fails StoreError uses wait {
-    let pins = try await mut self.pins_of(device, commit: commit.number, alloc)
+    let among = match reason {
+        PinReason.Plan(of: _) => catalog_key(KIND_PIN, key: b"", alloc)
+        else => number_key(KIND_PIN, number: commit.number, width: 8, alloc)
+    }
+    let pins = try await mut self.pins_below(device, prefix: among.view(), alloc)
     var removed = false
     for pin in pins {
         if pin.pin.reason == reason {
             discard try await mut self.catalog_remove(device, key: pin.key.view(), alloc)
+            mut self.weigh_unpinned(pin.pin.commit.number, alloc)
             removed = true
         }
     }
     if not removed {
         fail StoreError.NotFound
     }
-    try await mut self.index_flush(device, now, alloc)
+    match reason {
+        PinReason.Plan(of: _) => {
+        }
+        else => try await mut self.index_flush(device, now, alloc)
+    }
 } Store.unpin
+
+/// Has commit `number`, which a pin no longer holds, weighed anew at the next index flush.
+fn Store.weigh_unpinned(mut self, number: u64, alloc: mem::Alloc) {
+    mut self.aging.passing.push(number)
+    mut self.weigh_again(number, alloc)
+} Store.weigh_unpinned
 
 /// The branch named `name`.
 pub fn Store.branch_named(self, name: Str, alloc: mem::Alloc) -> Branch fails StoreError {
@@ -259,10 +299,22 @@ pkg struct Held {
     pkg pin: Pin
 } Held
 
+/// Whether a pin holds commit `commit`.
+pkg fn Store.is_pinned[D: disk::Device](mut self, device: D, commit: u64, alloc: mem::Alloc) -> bool fails StoreError uses wait {
+    let prefix = number_key(KIND_PIN, number: commit, width: 8, alloc)
+    let found = try await mut self.tree_scan(device, root: self.catalog, prefix: prefix.view(), from: prefix.view(), limit: 1, alloc)
+    return found.len() > 0
+} Store.is_pinned
+
 /// The pins of commit `commit`.
 pkg fn Store.pins_of[D: disk::Device](mut self, device: D, commit: u64, alloc: mem::Alloc) -> mem::List[Held] fails StoreError uses wait {
     let prefix = number_key(KIND_PIN, number: commit, width: 8, alloc)
-    let leaves = try await mut self.tree_scan(device, root: self.catalog, prefix: prefix.view(), from: prefix.view(), limit: 0xFFFF_FFFF, alloc)
+    return try await mut self.pins_below(device, prefix: prefix.view(), alloc)
+} Store.pins_of
+
+/// The pins whose keys in the catalog start with `prefix`.
+fn Store.pins_below[D: disk::Device](mut self, device: D, prefix: Slice[u8], alloc: mem::Alloc) -> mem::List[Held] fails StoreError uses wait {
+    let leaves = try await mut self.tree_scan(device, root: self.catalog, prefix, from: prefix, limit: 0xFFFF_FFFF, alloc)
     var pins = mem::List[Held].empty(alloc)
     for leaf in take leaves {
         let pin = match attempt mem::wire::Codec[Pin].decode(Untrusted.of(leaf.value.view()), alloc) {
@@ -272,7 +324,7 @@ pkg fn Store.pins_of[D: disk::Device](mut self, device: D, commit: u64, alloc: m
         mut pins.push(Held(key: take leaf.key, pin: take pin))
     }
     return pins
-} Store.pins_of
+} Store.pins_below
 
 /// Adds `pin`, numbered after the pins its commit has.
 pkg fn Store.add_pin[D: disk::Device](mut self, device: D, take pin: Pin, alloc: mem::Alloc) fails StoreError uses wait {
@@ -286,6 +338,7 @@ pkg fn Store.add_pin[D: disk::Device](mut self, device: D, take pin: Pin, alloc:
     mut number.view_mut().write_u64_be(0, value: next)
     mut key.append(number.view())
     try await mut self.catalog_put(device, key: key.view(), value: wire_of(pin, alloc).view(), alloc)
+    mut self.weigh_again(pin.commit.number, alloc)
 } Store.add_pin
 
 /// Removes one pin of `reason` from commit `commit`.
@@ -300,6 +353,7 @@ pkg fn Store.remove_pin[D: disk::Device](
     for pin in pins {
         if pin.pin.reason == reason {
             discard try await mut self.catalog_remove(device, key: pin.key.view(), alloc)
+            mut self.weigh_unpinned(commit, alloc)
             return
         }
     }
@@ -313,14 +367,13 @@ fn Store.give_tree[D: disk::Device](
     take snapshot: Snapshot,
     alloc: mem::Alloc,
     ) fails StoreError uses wait {
-    let commit_key = number_key(KIND_COMMIT, number: snapshot.commit, width: 8, alloc)
-    let Some(held) = try await mut self.catalog_get(device, key: commit_key.view(), alloc) else {
+    let Some(held) = try await mut self.commit_entry(device, number: snapshot.commit, alloc) else {
         fail StoreError.Thinned(retained: 0)
     }
-    var entry = try decode_commit_entry(held.view(), alloc)
-    if entry.tree.is_some() {
+    if held.tree.is_some() {
         return
     }
+    var entry = held
     var root = snapshot.root
     mut self.index.retain(root.node)
     let saved = self.heads[head].versioned
@@ -328,10 +381,7 @@ fn Store.give_tree[D: disk::Device](
     self.building = true
     var staged = Staged.empty(alloc)
     for laid in snapshot.overlay.cursor() {
-        let Some(parts) = laid.key().view().split_at(8) else {
-            continue
-        }
-        let place = Place(head: head, tree: TREE_VERSIONED, dir: laid.key().view().u64_be(0), name: copied_bytes(parts.tail, alloc))
+        let place = Place(head: head, tree: TREE_VERSIONED, dir: laid.key().view().u64_be(0), name: child_name(laid.key().view(), alloc))
         match attempt await mut self.set_entry(device, place, entry: copied_entry(laid.value(), alloc), mut staged, alloc) {
             Ok(_) => {
             }
@@ -347,7 +397,7 @@ fn Store.give_tree[D: disk::Device](
     self.heads[head].versioned = saved
     let written = try mut self.write_tree(root, flush: self.flush + 1, now: entry.meta.time, alloc)
     entry.tree = Some(written.pointer.to_list(alloc))
-    try await mut self.catalog_put(device, key: commit_key.view(), value: wire_of(entry, alloc).view(), alloc)
+    try await mut self.put_commit_entry(device, entry, alloc)
 } Store.give_tree
 
 /// `store.branch-reserved` for a malformed branch name, or a name the system reserves when the branch is not the system's.

@@ -1,0 +1,266 @@
+//! Tests of scrubs and collections, made in steps between which the store goes on.
+
+/// The report of a scrub nothing else runs beside.
+fn scrub_whole(mut store: Store, device: disk::MemoryVolume, alloc: mem::Alloc) -> ScrubReport fails StoreError uses wait {
+    var scrubbing = try await mut store.begin_scrub(device, clock_ns: 0, now: at_second(100), alloc)
+    loop {
+        match try await mut store.scrub_step(device, mut scrubbing, clock_ns: 5_000_000, alloc) {
+            Some(report) => return report
+            None => {
+            }
+        }
+    }
+} scrub_whole
+
+/// What a collection at `second` freed, nothing else running beside it.
+fn collect_whole(mut store: Store, device: disk::MemoryVolume, second: i64, alloc: mem::Alloc) -> Collected fails StoreError uses wait {
+    var collecting = try store.begin_collecting()
+    loop {
+        match try await mut store.collect_step(device, mut collecting, now: at_second(second), alloc) {
+            Some(collected) => return collected
+            None => {
+            }
+        }
+    }
+} collect_whole
+
+/// The item of the record holding the value of the node `text` of `main`, 0 for a node of another content.
+fn item_of(mut store: Store, device: disk::MemoryVolume, text: Str, alloc: mem::Alloc) -> u64 fails StoreError uses wait {
+    let segments = path_of(text, alloc).segments(alloc)
+    let resolution = try await mut store.resolve(device, head: 0, segments: segments.view(), now: at_second(10), alloc)
+    let Some(found) = resolution.node() else {
+        return 0
+    }
+    return match found.entry.content {
+        Content.Value(bytes) => disk::Pointer.of_bytes(bytes.view()).value_or(disk::Pointer.none()).target
+        else => 0
+    }
+} item_of
+
+/// The record the item `item` of the index lies in.
+fn item_record(mut store: Store, device: disk::MemoryVolume, item: u64, alloc: mem::Alloc) -> disk::Pointer fails StoreError uses wait {
+    let Ok(Some(entry)) = attempt await mut store.index.item_entry(device, item, alloc) else {
+        fail StoreError.NotFound
+    }
+    return disk::Pointer(target: entry.address, length: entry.length, kind: entry.kind, by_item: false, checksum: entry.checksum)
+} item_record
+
+/// Damages the record `record` names, and gives its address.
+fn damage_record(device: disk::MemoryVolume, record: disk::Pointer, alloc: mem::Alloc) -> u64 fails task::Cancelled uses wait {
+    try await device.damage(offset: record.target + u64.widen(record.length) / 2, alloc)
+    return record.target
+} damage_record
+
+/// The kind of each error of `report` and the paths it names.
+fn told_damage(report: ScrubReport, alloc: mem::Alloc) -> text::String {
+    var told = text::String.empty(alloc)
+    for error in report.errors {
+        mut told.write(Dyn[Render].view(error.kind), budget: 4)
+        for path in error.paths {
+            mut told.push(' ')
+            mut told.append(path.text.as_str())
+        }
+        mut told.push('\n')
+    }
+    return told
+} told_damage
+
+test a_scrub_finds_nothing_wrong_in_a_store_that_goes_on for Store.scrub_step {
+    let alloc = testing::world().alloc
+    let device = test_volume(alloc)
+    var store = try await genesis_store(device, alloc)
+    discard try await put_file(mut store, device, content: patterned(alloc).view(), alloc)
+    for number in 0..<20u32 {
+        discard try await commit_at(mut store, device, writes: single(Write.Put(path: numbered_path(number, alloc), value: doubled_setting(number, doublings: 14, alloc)), alloc), second: 11, alloc)
+    }
+    while store.log.position.segment == 1 {
+        discard try await commit_at(mut store, device, writes: single(Write.Put(path: path_of("/state/junk", alloc), value: doubled_setting(1, doublings: 18, alloc)), alloc), second: 12, alloc)
+    }
+    try await mut store.index_flush(device, now: at_second(13), alloc)
+    var scrubbing = try await mut store.begin_scrub(device, clock_ns: 0, now: at_second(14), alloc)
+    let free = store.log.free_segments()
+    var round: u32 = 0
+    var ended: Option[ScrubReport] = None
+    while ended.is_none() {
+        ended = try await mut store.scrub_step(device, mut scrubbing, clock_ns: 5_000_000, alloc)
+        expect scrubbing.read < STEP_BYTES + 300_000
+        round += 1
+        discard try await commit_at(mut store, device, writes: single(Write.Put(path: numbered_path(round % 20, alloc), value: doubled_setting(round, doublings: 14, alloc)), alloc), second: 15, alloc)
+        discard try await mut store.clean(device, now: at_second(15), alloc)
+        if round % 4 == 0 {
+            try await mut store.index_flush(device, now: at_second(16), alloc)
+        }
+    }
+    let Some(report) = ended else {
+        return
+    }
+    expect report.errors.len() == 0 and report.more == 0 and report.pieces == 3 and report.blobs == 1
+    expect report.records > 40 and report.bytes > 1_000_000 and report.duration_ms == 5
+    expect store.log.free_segments() > free
+} a_scrub_finds_nothing_wrong_in_a_store_that_goes_on
+
+/// The record of the first catalog entry of `kind` past the key `from`.
+fn catalogued(
+    mut store: Store,
+    device: disk::MemoryVolume,
+    kind: u8,
+    from: Slice[u8],
+    alloc: mem::Alloc,
+    ) -> disk::Pointer fails StoreError uses wait {
+    for leaf in try await mut store.catalog_scan(device, kind, from, limit: 1, alloc) {
+        let record = match kind == KIND_PIECE {
+            true => (try decode_piece_entry(leaf.value.view(), alloc)).record
+            false => (try decode_stream_run(leaf.value.view(), alloc)).record
+        }
+        return disk::Pointer.of_bytes(record.view()).value_or(disk::Pointer.none())
+    }
+    fail StoreError.NotFound
+} catalogued
+
+/// Writes a file, a stream of one entry and a record of its own bytes to `main`, then another record past an index flush, and gives the commit that wrote the record.
+fn fill(mut store: Store, device: disk::MemoryVolume, alloc: mem::Alloc) -> Retained fails StoreError uses wait {
+    discard try await put_file(mut store, device, content: patterned(alloc).view(), alloc)
+    discard try await commit_at(mut store, device, writes: single(Write.Make(path: path_of("/data/events", alloc), declaration: setting_stream(alloc)), alloc), second: 10, alloc)
+    try await append_on(mut store, device, branch: "main", level: 1, alloc)
+    let made = try await commit_at(mut store, device, writes: single(Write.Put(path: path_of("/data/deep/large", alloc), value: large_setting(5, size: 3_000, alloc)), alloc), second: 10, alloc)
+    try await mut store.index_flush(device, now: at_second(21), alloc)
+    discard try await commit_at(mut store, device, writes: single(put("/data/x", level: 1, alloc), alloc), second: 10, alloc)
+    try await mut store.index_flush(device, now: at_second(22), alloc)
+    let Some(entry) = try await mut store.commit_entry(device, number: made.number.number, alloc) else {
+        fail StoreError.NotFound
+    }
+    return entry.retained()
+} fill
+
+/// Damages the record `fill` wrote at the commit `filled`, the tree of that commit, a piece of the file, the stream's entry and the commit's record, and gives their addresses.
+fn damage_filled(mut store: Store, device: disk::MemoryVolume, filled: Retained, alloc: mem::Alloc) -> mem::List[u64] fails StoreError uses wait {
+    var addresses = mem::List[u64].empty(alloc)
+    let value = try await item_of(mut store, device, text: "/data/deep/large", alloc)
+    mut addresses.push(try await damage_record(device, record: try await item_record(mut store, device, item: value, alloc), alloc))
+    let tree = filled.tree.value_or(disk::Pointer.none())
+    mut addresses.push(try await damage_record(device, record: try await item_record(mut store, device, item: tree.target, alloc), alloc))
+    mut addresses.push(try await damage_record(device, record: try await catalogued(mut store, device, kind: KIND_PIECE, from: b"", alloc), alloc))
+    let stream = try await stream_id(mut store, device, text: "/data/events", alloc)
+    let entries = entry_key(stream, name: b"\x00\x00\x00\x00\x00\x00\x00\x01", alloc)
+    mut addresses.push(try await damage_record(device, record: try await catalogued(mut store, device, kind: KIND_STREAM_RUN, from: entries.view(), alloc), alloc))
+    mut addresses.push(try await damage_record(device, record: filled.record.value_or(disk::Pointer.none()), alloc))
+    return addresses
+} damage_filled
+
+test a_scrub_tells_each_damaged_record_and_the_paths_read_from_it for Store.name_damage {
+    let alloc = testing::world().alloc
+    let device = test_volume(alloc)
+    var store = try await genesis_store(device, alloc)
+    let filled = try await fill(mut store, device, alloc)
+    let addresses = try await damage_filled(mut store, device, filled, alloc)
+    let report = try await scrub_whole(mut store, device, alloc)
+    let told = told_damage(report, alloc)
+    expect told.as_str() == "4\n2 /data/deep/large\n3 /data/file\n5 /data/events\n1 /history/commits/5\n"
+    for error in report.errors {
+        expect addresses.position(fn(damaged: u64) => damaged == error.address).is_some()
+    }
+} a_scrub_tells_each_damaged_record_and_the_paths_read_from_it
+
+/// The address of each corrupt structure the store tells of since the last events it gave.
+fn told_addresses(mut store: Store, alloc: mem::Alloc) -> mem::List[u64] {
+    var addresses = mem::List[u64].empty(alloc)
+    for event in mut store.take_events(alloc) {
+        match event {
+            Event.Corruption(error) => mut addresses.push(error.address)
+            else => {
+            }
+        }
+    }
+    return addresses
+} told_addresses
+
+test reads_tell_a_damaged_record_once_and_each_scrub_tells_it_again for Store.corrupted {
+    let alloc = testing::world().alloc
+    let device = test_volume(alloc)
+    var store = try await genesis_store(device, alloc)
+    discard try await fill(mut store, device, alloc)
+    let value = try await item_of(mut store, device, text: "/data/deep/large", alloc)
+    let record = try await item_record(mut store, device, item: value, alloc)
+    let address = try await damage_record(device, record, alloc)
+    discard told_addresses(mut store, alloc)
+    for _ in 0..<2u32 {
+        let refused = match attempt await mut store.get(device, branch: "main", path: path_of("/data/deep/large", alloc), at: None, now: at_second(23), alloc) {
+            Err(StoreError.Corrupt) => true
+            else => false
+        }
+        expect refused
+    }
+    let by_reads = told_addresses(mut store, alloc)
+    expect by_reads.len() == 1 and by_reads[0] == address
+    for _ in 0..<2u32 {
+        discard try await scrub_whole(mut store, device, alloc)
+        let by_scrub = told_addresses(mut store, alloc)
+        expect by_scrub.len() == 1 and by_scrub[0] == address
+    }
+} reads_tell_a_damaged_record_once_and_each_scrub_tells_it_again
+
+test a_scrub_tells_a_blob_whose_pieces_are_not_its_own for Store.gives_id {
+    let alloc = testing::world().alloc
+    let device = test_volume(alloc)
+    var store = try await genesis_store(device, alloc)
+    let content = patterned(alloc)
+    let whole = try await put_file(mut store, device, content: content.view(), alloc)
+    let part = disk::copy_range(content.view(), at: 0, count: 100_000, alloc)
+    let draft = try await drafted(mut store, device, bytes: part.view(), by: system_stamp(alloc).principal, second: 10, alloc)
+    let other = try await mut store.draft_close(device, draft, expected: None, now: at_second(10), alloc)
+    discard try await commit_at(mut store, device, writes: single(Write.Put(path: path_of("/data/other", alloc), value: Value.Blob(other.id)), alloc), second: 10, alloc)
+    try await mut store.index_flush(device, now: at_second(21), alloc)
+    let key = catalog_key(KIND_BLOB, key: whole.id.bytes.view(), alloc)
+    let beside = catalog_key(KIND_BLOB, key: other.id.bytes.view(), alloc)
+    let Some(entry) = try await mut store.catalog_get(device, key: beside.view(), alloc) else {
+        fail StoreError.NotFound
+    }
+    try await mut store.catalog_put(device, key: key.view(), value: entry.view(), alloc)
+    let report = try await scrub_whole(mut store, device, alloc)
+    let told = told_damage(report, alloc)
+    expect told.as_str() == "6 /data/file\n" and report.errors[0].address == 0
+} a_scrub_tells_a_blob_whose_pieces_are_not_its_own
+
+test a_scrub_rewrites_the_damaged_copies_of_the_head_area for Store.mend_keyring {
+    let alloc = testing::world().alloc
+    let device = test_volume(alloc)
+    var store = try await genesis_store(device, alloc)
+    discard try await commit_plainly(mut store, device, writes: single(secret_put("/data/token", level: 3, alloc), alloc), alloc)
+    let block_bytes = u64.widen(disk::BLOCK_BYTES)
+    try await device.damage(offset: disk::SUPERBLOCK_A * block_bytes + 100, alloc)
+    try await device.damage(offset: disk::KEYRING_COPY_0 * block_bytes + 100, alloc)
+    let found = try await scrub_whole(mut store, device, alloc)
+    let mended = try await scrub_whole(mut store, device, alloc)
+    let told = told_damage(found, alloc)
+    expect told.as_str() == "0\n0\n" and mended.errors.len() == 0
+    expect found.errors[0].address == disk::SUPERBLOCK_A * block_bytes and found.errors[1].address == disk::KEYRING_COPY_0 * block_bytes
+    try await device.damage(offset: disk::SUPERBLOCK_B * block_bytes + 100, alloc)
+    try await device.damage(offset: disk::KEYRING_COPY_1 * block_bytes + 100, alloc)
+    var mounted = try await Store.mount(device, volume_id: Array[u8, 16].filled(9), now: at_second(101), alloc)
+    let token = try await mut mounted.get(device, branch: "main", path: path_of("/data/token", alloc), at: None, now: at_second(101), alloc)
+    expect token.secret and token.size > 0
+} a_scrub_rewrites_the_damaged_copies_of_the_head_area
+
+test a_collection_thins_and_frees_while_the_store_goes_on for Store.collect_step {
+    let alloc = testing::world().alloc
+    let device = test_volume(alloc)
+    var store = try await genesis_store(device, alloc)
+    mut store.retain_by(short_retention(alloc), alloc)
+    for level in 1..=6u32 {
+        discard try await put_large(mut store, device, text: "/data/x", level, stamp: system_stamp(alloc), alloc)
+    }
+    var collecting = try store.begin_collecting()
+    var round: u32 = 0
+    var ended: Option[Collected] = None
+    while ended.is_none() {
+        ended = try await mut store.collect_step(device, mut collecting, now: at_second(1_000), alloc)
+        round += 1
+        discard try await commit_at(mut store, device, writes: single(put("/data/y", level: round, alloc), alloc), second: 1_000, alloc)
+    }
+    let Some(collected) = ended else {
+        return
+    }
+    let level = try await level_at(mut store, device, text: "/data/x", alloc)
+    let last = try await level_at(mut store, device, text: "/data/y", alloc)
+    expect collected.commits >= 5 and collected.bytes > 0 and level == 6 and last == round
+} a_collection_thins_and_frees_while_the_store_goes_on

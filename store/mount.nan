@@ -67,6 +67,7 @@ pub fn Store.unlocked[D: disk::Device](
             Err(failure) => fail failure
         }
         try await mut store.replay(device, record: records[at], now, alloc)
+        try await mut store.recall_maps(device, now, alloc)
         try await mut store.load_keyring(device, alloc)
         return store
     }
@@ -113,7 +114,7 @@ pub fn Store.encrypt[D: disk::Device](
     let Some(binding) = disk::binding_of(sealed) else {
         fail StoreError.Locked
     }
-    mut self.log.mark_plain()
+    mut self.log.segments.mark_plain()
     match attempt mut self.log.close_open(now.utc_ns, alloc) {
         Ok(_) => {
         }
@@ -133,9 +134,28 @@ pub fn Store.encrypt[D: disk::Device](
     try await mut self.index_flush(device, now, alloc)
 } Store.encrypt
 
+/// Checks both superblocks, rewriting each that does not hold the volume's, unless the store is read-only, and gives where those lie.
+pkg fn Store.mend_superblocks[D: disk::Device](mut self, device: D, alloc: mem::Alloc) -> mem::List[u64] fails StoreError uses wait {
+    var damaged = mem::List[u64].empty(alloc)
+    var copies = Array[u64, 2].filled(disk::SUPERBLOCK_A)
+    copies[1] = disk::SUPERBLOCK_B
+    for block in copies {
+        let held = try await read_blocks(device, block, count: 1, alloc)
+        if disk::Superblock.read(held.view()) == disk::Found.Valid(self.superblock) {
+            continue
+        }
+        mut damaged.push(block * u64.widen(disk::BLOCK_BYTES))
+        if not self.read_only {
+            try await mut self.guarded_write(device, block, data: self.superblock.to_block(alloc), alloc)
+            try await mut self.guarded_flush(device, alloc)
+        }
+    }
+    return damaged
+} Store.mend_superblocks
+
 /// Marks the volume encrypted once no segment holds plain records.
 pkg fn Store.finish_converting[D: disk::Device](mut self, device: D, alloc: mem::Alloc) fails StoreError uses wait {
-    if (self.superblock.flags & disk::CONVERTING) == 0 or self.log.holds_plain() {
+    if (self.superblock.flags & disk::CONVERTING) == 0 or self.log.segments.holds_plain() {
         return
     }
     var encrypted = self.superblock
@@ -188,7 +208,7 @@ pub fn Store.genesis[D: disk::Device](
     mut self.hold_head_tree(versioned)
     let unversioned = mut self.index.new_tree(TREE_UNVERSIONED, alloc)
     mut self.hold_head_tree(unversioned)
-    mut self.heads.push(Head(branch: take branch, versioned: versioned, unversioned: unversioned, written: 0))
+    mut self.heads.push(Head(branch: take branch, versioned: versioned, unversioned: unversioned, written: 0, due: 0))
     let transaction = Transaction(base: None, reads: mem::List.empty(alloc), expects: mem::List.empty(alloc), writes: take writes, key: None, plan: None, intent: Some(take intent))
     let committed = try await mut self.commit_as(device, branch: "main", take transaction, take stamp, kind: CommitKind.Genesis, secrets: Unsealed(), now, alloc)
     try await mut self.index_flush(device, now, alloc)
@@ -257,13 +277,11 @@ fn Store.load_flushed[D: disk::Device](mut self, device: D, record: disk::FlushR
         Err(failure) => fail StoreError.of_tree(take failure)
     }
     self.flush = record.flush
-    var preview = record.next_preview
-    if preview == 0 {
-        preview = 1
-    }
-    self.counters = Counters(commit: record.commit + 1, dir: record.next_dir, stream: record.next_stream, secret: record.next_secret, origin: 1, type: 1, preview: preview)
+    self.counters = Counters(commit: record.commit + 1, dir: record.next_dir, stream: record.next_stream, secret: record.next_secret, origin: 1, type: 1, preview: record.next_preview.max(1), map: record.next_map.max(1))
     self.history_bytes = record.history
     self.agent_bytes = record.agents
+    self.thinned_to = record.thinned
+    self.aging.since = self.counters.commit
     self.flushed = ident::WallTime(utc_ns: record.time, uncertainty_ns: 0)
     try await mut self.load_branches(device, alloc)
     try await mut self.load_segments(device, alloc)
@@ -297,7 +315,8 @@ fn Store.load_branches[D: disk::Device](mut self, device: D, alloc: mem::Alloc) 
             fail StoreError.Corrupt
         }
         let written = entry.branch.head.number
-        mut self.heads.push(Head(branch: take entry.branch, versioned: tree::Root(tree: TREE_VERSIONED, node: versioned.target, pointer: versioned), unversioned: tree::Root(tree: TREE_UNVERSIONED, node: unversioned.target, pointer: unversioned), written: written))
+        mut self.heads.push(Head(branch: take entry.branch, versioned: tree::Root(tree: TREE_VERSIONED, node: versioned.target, pointer: versioned), unversioned: tree::Root(tree: TREE_UNVERSIONED, node: unversioned.target, pointer: unversioned), written: written, due: 0))
+        mut self.aging.passing.push(written)
     }
 } Store.load_branches
 
@@ -307,15 +326,10 @@ fn Store.load_segments[D: disk::Device](mut self, device: D, alloc: mem::Alloc) 
     for leaf in leaves {
         let entry = try decode_segment_entry(leaf.value.view(), alloc)
         let segment = leaf.key.view().u32_be(1)
-        if segment == 0 or usize.widen(segment) > self.log.segments.len() {
+        if not self.log.segments.names(segment) {
             fail StoreError.Corrupt
         }
-        let at = usize.widen(segment) - 1
-        self.log.segments[at] = log::Segment(state: state_of_code(entry.state & ~PLAIN_CODE), live: entry.live, written: entry.written, freed_at: 0, plain: (entry.state & PLAIN_CODE) != 0)
-    }
-    mut self.segments_written.truncate(0)
-    for segment in self.log.segments {
-        mut self.segments_written.push(segment)
+        mut self.log.segments.load(segment, segment: log::Segment(state: state_of_code(entry.state & ~PLAIN_CODE), plain: (entry.state & PLAIN_CODE) != 0, live: u32.saturate(entry.live), written: entry.written))
     }
 } Store.load_segments
 

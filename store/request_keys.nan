@@ -1,0 +1,197 @@
+//! Request keys: the commit made under each, kept for the latest keyed commits of its session, or of its principal for commits no session makes, and for 90 days at most.
+
+/// How many request keys of a session, or of a principal's commits no session makes, are kept.
+const KEYS_KEPT: u64 = 1_024
+
+/// How long a request key is kept, in seconds.
+const KEY_LIFE_S: u64 = 7_776_000
+
+/// The digest a request key keeps: the hash of `transaction`, a line feed and the wire bytes of the transaction's writes, expectations, plan and intent.
+fn request_digest(transaction: Transaction, alloc: mem::Alloc) -> ident::HashValue {
+    var bytes = wire_of(transaction.writes, alloc)
+    mut bytes.append(wire_of(transaction.expects, alloc).view())
+    mut bytes.append(wire_of(transaction.plan, alloc).view())
+    mut bytes.append(wire_of(transaction.intent, alloc).view())
+    return ident::HashValue.of_object(ident::Kind.Transaction, bytes: bytes.view())
+} request_digest
+
+/// The commit made earlier under the transaction's request key for the same principal, when its digest is the same; `request.key-reused` when it differs.
+pkg fn Store.earlier_commit[D: disk::Device](
+    mut self,
+    device: D,
+    transaction: Transaction,
+    stamp: Stamp,
+    alloc: mem::Alloc,
+    ) -> Option[Committed] fails StoreError uses wait {
+    let Some(held) = transaction.key else {
+        return None
+    }
+    let Some(entry) = try await mut self.kept_request(device, principal: stamp.principal, key: held.as_str(), alloc) else {
+        return None
+    }
+    if entry.digest != request_digest(transaction, alloc) {
+        fail StoreError.KeyReused
+    }
+    return Some(take entry.made())
+} Store.earlier_commit
+
+/// The commit made under the request key `key` of `principal`, `None` when the store keeps no such key.
+pub fn Store.keyed_commit[D: disk::Device](
+    mut self,
+    device: D,
+    principal: ident::Principal,
+    key: Str,
+    alloc: mem::Alloc,
+    ) -> Option[Committed] fails StoreError uses wait {
+    let Some(entry) = try await mut self.kept_request(device, principal, key, alloc) else {
+        return None
+    }
+    return Some(take entry.made())
+} Store.keyed_commit
+
+/// What the store keeps of the request key `key` of `principal`.
+fn Store.kept_request[D: disk::Device](
+    mut self,
+    device: D,
+    principal: ident::Principal,
+    key: Str,
+    alloc: mem::Alloc,
+    ) -> Option[RequestEntry] fails StoreError uses wait {
+    let Some(bytes) = try await mut self.catalog_get(device, key: request_key(principal, key, alloc).view(), alloc) else {
+        return None
+    }
+    return Some(try decode_request_entry(bytes.view(), alloc))
+} Store.kept_request
+
+/// The commit this request key made.
+fn RequestEntry.made(take self) -> Committed {
+    let RequestEntry(session: _, commit: commit, digest: _, branch: branch, time: time) = self
+    return Committed(number: ident::CommitId(number: commit), branch: take branch, time: time)
+} RequestEntry.made
+
+/// Records the transaction's request key, when it has one, for its principal, with the commit it makes.
+pkg fn Store.request_entry[D: disk::Device](
+    mut self,
+    device: D,
+    transaction: Transaction,
+    stamp: Stamp,
+    writing: Writing,
+    mut staged: Staged,
+    alloc: mem::Alloc,
+    ) fails StoreError uses wait {
+    let Some(held) = transaction.key else {
+        return
+    }
+    let entry = RequestEntry(session: stamp.session, commit: writing.number, digest: request_digest(transaction, alloc), branch: text::String.of(self.heads[writing.head].branch.name.as_str(), alloc), time: writing.now)
+    let request = request_key(stamp.principal, key: held.as_str(), alloc)
+    try await mut self.stage_catalog(device, key: request.view(), value: wire_of(entry, alloc).view(), mut staged, alloc)
+    try await mut self.list_request(device, key: request.view(), entry, mut staged, alloc)
+} Store.request_entry
+
+/// Lists the request key written at `key`, whose entry is `entry`, in the order of its group's commits and at the time it is forgotten, and drops the oldest of the group beyond those kept.
+pkg fn Store.list_request[D: disk::Device](
+    mut self,
+    device: D,
+    key: Slice[u8],
+    entry: RequestEntry,
+    mut staged: Staged,
+    alloc: mem::Alloc,
+    ) fails StoreError uses wait {
+    try await mut self.derive_catalog(device, key: request_order(key, entry, alloc).view(), value: Some(copied_bytes(key, alloc)), mut staged, alloc)
+    self.due_from = self.due_from.min(entry.forgotten())
+    try await mut self.derive_catalog(device, key: due_key(entry.forgotten(), tree: TREE_NONE, dir: 0, name: key, alloc).view(), value: Some(mem::Bytes.empty(alloc)), mut staged, alloc)
+    let group = request_group(key, session: entry.session, alloc)
+    var end = copied_bytes(group.view(), alloc)
+    mut end.append(Array[u8, 8].filled(0xFF).view())
+    loop {
+        let listed = try await mut self.tree_count(device, root: self.catalog, from: group.view(), to: end.view(), alloc)
+        if listed.count <= KEYS_KEPT {
+            return
+        }
+        for leaf in try await mut self.tree_scan(device, root: self.catalog, prefix: group.view(), from: group.view(), limit: 1, alloc) {
+            try await mut self.drop_request(device, key: leaf.value.view(), mut staged, alloc)
+        }
+    }
+} Store.list_request
+
+/// Forgets the request key kept at `key` when it was kept long enough at `now`; one written again since it was listed is not.
+pkg fn Store.forget_request[D: disk::Device](
+    mut self,
+    device: D,
+    key: Slice[u8],
+    now: ident::WallTime,
+    alloc: mem::Alloc,
+    ) fails StoreError uses wait {
+    let Some(bytes) = try await mut self.catalog_get(device, key, alloc) else {
+        return
+    }
+    let entry = try decode_request_entry(bytes.view(), alloc)
+    if entry.forgotten() > now.utc_ns {
+        return
+    }
+    var staged = Staged.empty(alloc)
+    try await mut self.drop_request(device, key, mut staged, alloc)
+} Store.forget_request
+
+/// Drops the request key kept at `key`, listed no longer.
+fn Store.drop_request[D: disk::Device](
+    mut self,
+    device: D,
+    key: Slice[u8],
+    mut staged: Staged,
+    alloc: mem::Alloc,
+    ) fails StoreError uses wait {
+    let Some(bytes) = try await mut self.catalog_get(device, key, alloc) else {
+        fail StoreError.Corrupt
+    }
+    let entry = try decode_request_entry(bytes.view(), alloc)
+    try await mut self.derive_catalog(device, key: request_order(key, entry, alloc).view(), value: None, mut staged, alloc)
+    try await mut self.derive_catalog(device, key: due_key(entry.forgotten(), tree: TREE_NONE, dir: 0, name: key, alloc).view(), value: None, mut staged, alloc)
+    try await mut self.derive_catalog(device, key, value: None, mut staged, alloc)
+} Store.drop_request
+
+/// The time a request key is forgotten at.
+fn RequestEntry.forgotten(self) -> i64 {
+    return self.time.utc_ns.saturating_add(seconds_ns(KEY_LIFE_S))
+} RequestEntry.forgotten
+
+/// The catalog key listing the request key kept at `key` among those of its group, in the order of their commits.
+fn request_order(key: Slice[u8], entry: RequestEntry, alloc: mem::Alloc) -> mem::Bytes {
+    var order = request_group(key, session: entry.session, alloc)
+    let at = order.len()
+    mut order.append(Array[u8, 8].filled(0).view())
+    mut order.view_mut().write_u64_be(at, value: entry.commit)
+    return order
+} request_order
+
+/// The catalog keys' prefix of the request keys counted together with the one kept at `key`: its session's, or its principal's for a commit no session makes.
+fn request_group(key: Slice[u8], session: Option[ident::SessionId], alloc: mem::Alloc) -> mem::Bytes {
+    var group = mem::Bytes.empty(alloc)
+    mut group.push(KIND_REQUEST_ORDER)
+    match session {
+        Some(held) => {
+            mut group.push(1)
+            mut group.append(Array[u8, 16].filled(0).view())
+            mut group.view_mut().write_u64_be(2, value: held.boot)
+            mut group.view_mut().write_u64_be(10, value: held.number)
+        }
+        None => {
+            mut group.push(0)
+            for at in 1..<key.len() {
+                mut group.push(key[at])
+                if key[at] == 0 {
+                    break
+                }
+            }
+        }
+    }
+    return group
+} request_group
+
+/// The catalog key of `key` as the request key of `principal`.
+fn request_key(principal: ident::Principal, key: Str, alloc: mem::Alloc) -> mem::Bytes {
+    var bytes = catalog_key(KIND_REQUEST, key: principal.text.as_bytes(), alloc)
+    mut bytes.push(0)
+    mut bytes.append(key.as_bytes())
+    return bytes
+} request_key

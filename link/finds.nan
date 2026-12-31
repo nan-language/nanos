@@ -1,0 +1,831 @@
+//! `find`: the rows a query keeps among a dir's children, a `/live` subtree's records or a stream's, read a page at a time and held only as far as its answer can show them.
+
+/// The most children one scan of a dir gives a query, and the most records one read of a stream.
+const READ_ROWS: u32 = 256
+
+/// The most bytes of the rows an answer skips that a query holds to sort them.
+const SORTED_BYTES: u64 = 1_048_576
+
+/// How far, in nanoseconds, the time a row shows lies from that of its record: times are written to the millisecond.
+const SHOWN_NS: i64 = 1_000_000
+
+/// `find <query>`: the rows of the query's path that its condition keeps, in its order, at most its limit, with its fields.
+fn find(
+    request: Request,
+    query: Str,
+    tree: store::service::View,
+    budget: os::SessionBudget,
+    reader: ident::Principal,
+    alloc: mem::Alloc,
+    ) -> Block fails task::Cancelled uses wait {
+    let id = request.id.as_str()
+    let verb = request.verb.as_str()
+    let Some(parsed) = Query.parse(query, alloc) else {
+        return failed_block(id, verb, operand: query, failure: Failure.of("request.malformed", subject: query, alloc).expecting("from <path> [where <condition>] [select <fields>] [order <field> [asc|desc]] [limit <n>]", found: query, alloc), alloc)
+    }
+    let Some(path) = path_of(parsed.from.as_str(), alloc) else {
+        let from = parsed.from.as_str()
+        return failed_block(id, verb, operand: query, failure: Failure.of("request.invalid-operand", subject: from, alloc).expecting("a path", found: from, alloc), alloc)
+    }
+    let node = match first attempt await tree.get(take path, at: None, alloc) {
+        Ok(found) => found
+        Err(store::service::ViewError.Cancelled(cancelled)) => fail cancelled
+        Err(failed) => return failed_block(id, verb, operand: query, failure: Failure.of(failed.code().as_str(), subject: parsed.from.as_str(), alloc), alloc)
+    }
+    var finding = Finding.of(parsed, kind: node.kind, cut: request_cut(request, budget, alloc), alloc)
+    let search = Search(tree: tree, query: take parsed, budget: budget, reader: ident::Principal(text: reader.text))
+    let refused_by = match first node.kind {
+        store::NodeKind.Stream => try await mut finding.records(search, stream: node, alloc)
+        store::NodeKind.Dir or store::NodeKind.Record if path_below(search.query.from.as_str(), prefix: "/live") => try await mut finding.subtree(search, top: node, alloc)
+        store::NodeKind.Dir => try await mut finding.children(search, dir: node, alloc)
+        else => Some(Failure.of("store.kind", subject: search.query.from.as_str(), alloc))
+    }
+    match refused_by {
+        Some(failure) => return failed_block(id, verb, operand: query, take failure, alloc)
+        None => {
+        }
+    }
+    var block = Block.of(Verdict.Ok, id, verb, operand: query, alloc)
+    take finding.show(mut block)
+    return block
+} find
+
+/// What a query reads through, its text, the budget it reads within and whom it reads for.
+struct Search {
+    tree: store::service::View
+    query: Query
+    budget: os::SessionBudget
+    reader: ident::Principal
+} Search
+
+/// What a query has read: the rows its answer can show, the bytes of those added since they were last sorted and of those the answer skips, how many rows its condition keeps, and how many records it read, whose values have how many bytes.
+struct Finding {
+    order: Option[Order]
+    limit: u64
+    cut: Cut
+    rows: mem::List[Kept]
+    added: u64
+    skipped: u64
+    kept: u64
+    read: u64
+    bytes: u64
+} Finding
+
+/// A row an answer may show: the record it prints as, the bytes it prints, what it is ordered by and how many rows were kept before it.
+struct Kept {
+    record: Record
+    size: u64
+    key: text::String
+    at: u64
+} Kept
+
+/// The finding of the rows of `query`, whose path holds a node of kind `kind`, for an answer `cut` cuts: its order is `None` when the rows are read in it, a stream's records by their numbers or their times and a dir's children by ascending names.
+fn Finding.of(query: Query, kind: store::NodeKind, take cut: Cut, alloc: mem::Alloc) -> Finding {
+    var order: Option[Order] = None
+    match query.order {
+        Some(asked) => {
+            let field = asked.field.as_str()
+            let read_so = match kind {
+                store::NodeKind.Stream => field == "seq" or field == "time"
+                else => field == "name" and not asked.descending
+            }
+            if not read_so {
+                order = Some(Order(field: text::String.of(field, alloc), descending: asked.descending))
+            }
+        }
+        None => {
+        }
+    }
+    return Finding(order: take order, limit: query.limit.value_or(0xFFFF_FFFF_FFFF_FFFF), cut: take cut, rows: mem::List.empty(alloc), added: 0, skipped: 0, kept: 0, read: 0, bytes: 0)
+} Finding.of
+
+/// Takes the row of a record read, whose value has `bytes` bytes, when the condition of `query` keeps it.
+fn Finding.add(
+    mut self,
+    take row: Row,
+    bytes: u64,
+    query: Query,
+    alloc: mem::Alloc,
+    ) {
+    self.read += 1
+    self.bytes = self.bytes.saturating_add(bytes)
+    if not kept(row, condition: query.condition) {
+        return
+    }
+    let at = self.kept
+    self.kept += 1
+    if self.order.is_none() and (at < self.cut.skip or self.added > self.cut.room()) {
+        return
+    }
+    let key = match self.order {
+        Some(order) => row_key(row, field: order.field.as_str(), alloc)
+        None => text::String.empty(alloc)
+    }
+    let record = row_record(take row, select: query.select, alloc)
+    let size = match self.cut.fields.len() {
+        0 => u64.widen(record.size())
+        else => u64.widen(record.narrowed(fields: self.cut.fields, alloc).size())
+    }
+    self.added += size + u64.widen(key.byte_len())
+    mut self.rows.push(Kept(record: take record, size: size, key: take key, at: at))
+    if self.added > SORTED_BYTES + self.cut.room() {
+        mut self.sort()
+    }
+} Finding.add
+
+/// Sorts the rows held when the query has an order they are not read in, and drops those past the ones the answer has room for.
+fn Finding.sort(mut self) {
+    let Some(order) = self.order else {
+        return
+    }
+    let descending = order.descending
+    mut self.rows.sort_by(fn(left: Kept, right: Kept) => placed(left, right, descending))
+    var count: usize = 0
+    var printed: u64 = 0
+    self.added = 0
+    self.skipped = 0
+    for row in self.rows {
+        if u64.widen(count) >= self.limit or printed > self.cut.room() {
+            break
+        }
+        if u64.widen(count) < self.cut.skip {
+            self.skipped += row.size + u64.widen(row.key.byte_len())
+        } else {
+            printed += row.size
+        }
+        count += 1
+    }
+    mut self.rows.truncate(count)
+} Finding.sort
+
+/// The order of two rows by their keys, `descending` or not, a row without one having the least, and else as they were read.
+fn placed(left: Kept, right: Kept, descending: bool) -> core::Ordering {
+    return match first compare_values(left.key.as_str(), right: right.key.as_str()) {
+        core::Ordering.Equal => left.at.cmp(right.at)
+        order if not descending => order
+        core::Ordering.Less => core::Ordering.Greater
+        core::Ordering.Greater => core::Ordering.Less
+    }
+} placed
+
+/// Whether nothing more is to be read: the rows wanted are all found, `budget` is passed, or the rows skipped are too many to sort.
+fn Finding.done(self, budget: os::SessionBudget) -> bool {
+    return self.skipped > SORTED_BYTES or self.read > budget.query_records or self.bytes > budget.query_bytes or (self.order.is_none() and self.kept >= self.limit)
+} Finding.done
+
+/// The `budget.query` failure of a query that reads `count` records of `node`, or as few as its limit when it keeps each, `whole`, and reads them in its order; `None` within the budget.
+fn Finding.refused(
+    self,
+    search: Search,
+    node: store::Node,
+    count: u64,
+    whole: bool,
+    alloc: mem::Alloc,
+    ) -> Option[Failure] {
+    var scanned = count
+    if whole and self.order.is_none() {
+        scanned = scanned.min(self.limit)
+    }
+    if scanned > search.budget.query_records {
+        return Some(over_records(search.query, node, scanned, budget: search.budget, alloc))
+    }
+    return None
+} Finding.refused
+
+/// The `budget.query` failure of a query that has read more than its budget or has too many rows to sort, `None` otherwise.
+fn Finding.passed(self, search: Search, node: store::Node, alloc: mem::Alloc) -> Option[Failure] {
+    if self.read > search.budget.query_records {
+        return Some(over_records(search.query, node, scanned: self.read, budget: search.budget, alloc))
+    }
+    if self.bytes > search.budget.query_bytes {
+        return Some(over_bytes(search.query, most: search.budget.query_bytes, bytes: self.bytes, alloc))
+    }
+    if self.skipped > SORTED_BYTES {
+        return Some(over_bytes(search.query, most: SORTED_BYTES, bytes: self.skipped, alloc))
+    }
+    return None
+} Finding.passed
+
+/// Adds to `block` the records of the rows the answer can show, and the counts of the others.
+fn Finding.show(take self, mut block: Block) {
+    mut self.sort()
+    let total = self.kept.min(self.limit)
+    var before: u64 = 0
+    if self.order.is_some() {
+        before = self.cut.skip
+    }
+    var at: u64 = 0
+    for row in take self.rows {
+        if at >= before {
+            mut block.records.push(take row.record)
+        }
+        at += 1
+    }
+    block.skipped = self.cut.skip.min(total)
+    block.more = total.saturating_sub(block.skipped).saturating_sub(u64.widen(block.records.len()))
+} Finding.show
+
+/// Reads the records of the stream `stream` that the query's condition bounds, the latest first when its order says so; the failure of a query its budget refuses.
+fn Finding.records(mut self, search: Search, stream: store::Node, alloc: mem::Alloc) -> Option[Failure] fails task::Cancelled uses wait {
+    var sources = Sources.of(search.reader, alloc)
+    let bounds = try await dated_bounds(stream_bounds(search.query, node: stream), search, stream, mut sources, alloc)
+    match self.refused(search, node: stream, count: bounds.count(), whole: bounds.whole, alloc) {
+        Some(failure) => return Some(take failure)
+        None => {
+        }
+    }
+    let latest_first = match search.query.order {
+        Some(order) => order.descending and self.order.is_none()
+        None => false
+    }
+    let path = stream.path.text.as_str()
+    var low = bounds.low
+    var end = bounds.low + bounds.count()
+    var length = u64.widen(READ_ROWS)
+    while low < end and not self.done(search.budget) {
+        length = length.min(end - low)
+        var from = low
+        if latest_first {
+            from = end - length
+        }
+        let read = match first attempt await search.tree.read_stream(path_named(path, alloc), from, limit: u32.saturate(length), alloc) {
+            Ok(found) => found
+            Err(store::service::ViewError.Cancelled(cancelled)) => fail cancelled
+            Err(failed) => return Some(Failure.of(failed.code().as_str(), subject: path, alloc))
+        }
+        let given = u64.widen(read.entries.len())
+        let next = read.next.value_or(end)
+        if latest_first and next < end and given < length {
+            length = given.max(1)
+            continue
+        }
+        var entries = read.entries
+        if latest_first {
+            end = from
+            entries = turned(take entries, alloc)
+            length = (2 * length).min(u64.widen(READ_ROWS))
+        } else {
+            low = next.max(from + 1)
+        }
+        for entry in take entries {
+            if self.done(search.budget) or (entry.seq >= end and not latest_first) {
+                break
+            }
+            let bytes = u64.widen(entry.value.len())
+            var row = try await mut sources.row(search.tree, path, take entry, declared: stream.declared, origins: stream.origins, alloc)
+            row.record.shows = Some(ShownNode.of(stream, alloc))
+            mut self.add(take row, bytes, query: search.query, alloc)
+        }
+    }
+    return self.passed(search, node: stream, alloc)
+} Finding.records
+
+/// The entries `entries`, the last first.
+fn turned(take entries: mem::List[store::StreamEntry], alloc: mem::Alloc) -> mem::List[store::StreamEntry] {
+    var given = entries
+    var backwards = mem::List[store::StreamEntry].empty(alloc)
+    loop {
+        let Some(entry) = mut given.pop() else {
+            return backwards
+        }
+        mut backwards.push(take entry)
+    }
+} turned
+
+/// Reads the children of the dir `dir` that the query's condition bounds; the failure of a query its budget refuses.
+fn Finding.children(mut self, search: Search, dir: store::Node, alloc: mem::Alloc) -> Option[Failure] fails task::Cancelled uses wait {
+    let counted = match dir.declaration {
+        Some(store::Declaration.Dir(declared)) => declared.numbered
+        else => false
+    }
+    let stretch = Stretch.of(search.query, numbered: counted, alloc)
+    var count = dir.size
+    if stretch.from.is_some() or stretch.to.is_some() {
+        count = match first attempt await search.tree.count(path_named(dir.path.text.as_str(), alloc), from: copied_name(stretch.from, alloc), to: copied_name(stretch.to, alloc), alloc) {
+            Ok(found) => found.children
+            Err(store::service::ViewError.Cancelled(cancelled)) => fail cancelled
+            Err(failed) => return Some(Failure.of(failed.code().as_str(), subject: dir.path.text.as_str(), alloc))
+        }
+    }
+    match self.refused(search, node: dir, count, whole: stretch.whole, alloc) {
+        Some(failure) => return Some(take failure)
+        None => {
+        }
+    }
+    var from = copied_name(stretch.from, alloc)
+    loop {
+        let store::Scanned(nodes: nodes, next: next) = match first attempt await search.tree.scan(path_named(dir.path.text.as_str(), alloc), take from, to: copied_name(stretch.to, alloc), limit: READ_ROWS, alloc) {
+            Ok(found) => found
+            Err(store::service::ViewError.Cancelled(cancelled)) => fail cancelled
+            Err(failed) => return Some(Failure.of(failed.code().as_str(), subject: dir.path.text.as_str(), alloc))
+        }
+        mut self.nodes(take nodes, search, alloc)
+        from = next
+        if from.is_none() or self.done(search.budget) {
+            return self.passed(search, node: dir, alloc)
+        }
+    }
+} Finding.children
+
+/// Takes the rows of `nodes` as far as the query reads on.
+fn Finding.nodes(mut self, take nodes: mem::List[store::Node], search: Search, alloc: mem::Alloc) {
+    for node in take nodes {
+        if self.done(search.budget) {
+            return
+        }
+        let bytes = bytes_held(node)
+        mut self.add(node_row(node, reader: search.reader, alloc), bytes, query: search.query, alloc)
+    }
+} Finding.nodes
+
+/// How many bytes the value of `node` has.
+fn bytes_held(node: store::Node) -> u64 {
+    return match node.value {
+        Some(value) => u64.widen(value.byte_len())
+        None => 0
+    }
+} bytes_held
+
+/// Reads the records of the subtree of `/live` at `top`, a node's before those below it; the failure of a query its budget refuses.
+fn Finding.subtree(mut self, search: Search, top: store::Node, alloc: mem::Alloc) -> Option[Failure] fails task::Cancelled uses wait {
+    var parents = mem::List[ident::Path].empty(alloc)
+    mut parents.push(path_named(top.path.text.as_str(), alloc))
+    if top.kind == store::NodeKind.Record {
+        var own = mem::List[store::Node].empty(alloc)
+        match first attempt await search.tree.get(path_named(top.path.text.as_str(), alloc), at: None, alloc) {
+            Ok(node) => mut own.push(take node)
+            Err(store::service::ViewError.Cancelled(cancelled)) => fail cancelled
+            Err(_) => {
+            }
+        }
+        mut self.nodes(take own, search, alloc)
+    }
+    loop {
+        let Some(parent) = mut parents.pop() else {
+            break
+        }
+        var nested = mem::List[ident::Path].empty(alloc)
+        var from: Option[text::String] = None
+        loop {
+            let store::Scanned(nodes: nodes, next: next) = match first attempt await search.tree.scan(path_named(parent.text.as_str(), alloc), take from, to: None, limit: READ_ROWS, alloc) {
+                Ok(found) => found
+                Err(store::service::ViewError.Cancelled(cancelled)) => fail cancelled
+                Err(_) => break
+            }
+            var held = mem::List[store::Node].empty(alloc)
+            for node in take nodes {
+                if node.subtree.is_some() {
+                    mut nested.push(path_named(node.path.text.as_str(), alloc))
+                }
+                if node.kind == store::NodeKind.Record {
+                    mut held.push(take node)
+                }
+            }
+            mut self.nodes(take held, search, alloc)
+            from = next
+            if self.done(search.budget) {
+                return self.passed(search, node: top, alloc)
+            }
+            if from.is_none() {
+                break
+            }
+        }
+        loop {
+            let Some(path) = mut nested.pop() else {
+                break
+            }
+            mut parents.push(take path)
+        }
+    }
+    return self.passed(search, node: top, alloc)
+} Finding.subtree
+
+fn copied_name(name: Option[text::String], alloc: mem::Alloc) -> Option[text::String] {
+    return match name {
+        Some(text) => Some(text::String.of(text.as_str(), alloc))
+        None => None
+    }
+} copied_name
+
+/// The `budget.query` failure of a query whose records pass the session's query budget, with the fix narrowing a stream to its latest records or a dir to its first children.
+fn over_records(
+    query: Query,
+    node: store::Node,
+    scanned: u64,
+    budget: os::SessionBudget,
+    alloc: mem::Alloc,
+    ) -> Failure {
+    var expected = text::String.of("at most ", alloc)
+    mut expected.write(Dyn[Render].view(budget.query_records), budget: 24)
+    mut expected.append(" records")
+    var found = text::String.empty(alloc)
+    mut found.write(Dyn[Render].view(scanned), budget: 24)
+    mut found.append(" records")
+    var failure = Failure.of("budget.query", subject: query.from.as_str(), alloc).expecting(expected.as_str(), found: found.as_str(), alloc)
+    if node.kind == store::NodeKind.Stream {
+        var fix = text::String.of("find from ", alloc)
+        mut fix.append(query.from.as_str())
+        mut fix.append(" where seq > ")
+        mut fix.write(Dyn[Render].view(node.next.saturating_sub(budget.query_records)), budget: 24)
+        mut failure.fixes.push(take fix)
+    } else if not path_below(query.from.as_str(), prefix: "/live") {
+        var fix = text::String.of("find from ", alloc)
+        mut fix.append(query.from.as_str())
+        mut fix.append(" limit ")
+        mut fix.write(Dyn[Render].view(budget.query_records), budget: 24)
+        mut failure.fixes.push(take fix)
+    }
+    return failure
+} over_records
+
+/// The `budget.query` failure of a query whose `bytes` bytes read or sorted pass the `most` it may.
+fn over_bytes(query: Query, most: u64, bytes: u64, alloc: mem::Alloc) -> Failure {
+    var expected = text::String.of("at most ", alloc)
+    mut expected.write(Dyn[Render].view(most), budget: 24)
+    mut expected.append(" bytes")
+    return Failure.of("budget.query", subject: query.from.as_str(), alloc).expecting(expected.as_str(), found: bytes_text(bytes, alloc).as_str(), alloc)
+} over_bytes
+
+/// The sequence numbers a query of a stream reads, from `low` to `high` included, none when `low` passes `high`, and whether its condition asks for nothing else.
+struct Bounds derives Copy, Eq {
+    low: u64
+    high: u64
+    whole: bool
+} Bounds
+
+/// How many records the bounds hold.
+fn Bounds.count(self) -> u64 {
+    if self.low > self.high {
+        return 0
+    }
+    return self.high - self.low + 1
+} Bounds.count
+
+/// The records of the stream `node` narrowed by the `seq` comparisons the condition of `query` holds only with.
+fn stream_bounds(query: Query, node: store::Node) -> Bounds {
+    var bounds = Bounds(low: node.next.saturating_sub(node.size), high: node.next.saturating_sub(1), whole: true)
+    if node.size == 0 {
+        bounds.low = 1
+        bounds.high = 0
+    }
+    let Some(condition) = query.condition else {
+        return bounds
+    }
+    for at in 0..<condition.steps.len() {
+        let Judging.Compare(comparison) = condition.steps[at] else {
+            continue
+        }
+        let narrowed = match condition.needed[at] {
+            true => bounded(bounds, comparison)
+            false => None
+        }
+        bounds.whole = bounds.whole and narrowed.is_some()
+        bounds = narrowed.value_or(bounds)
+    }
+    return bounds
+} stream_bounds
+
+/// `bounds` narrowed by `comparison`, unchanged by one of the record's time, `None` when it bounds neither.
+fn bounded(bounds: Bounds, comparison: Comparison) -> Option[Bounds] {
+    if time_bound(comparison).is_some() {
+        return Some(bounds)
+    }
+    if comparison.field.as_str() != "seq" {
+        return None
+    }
+    let Some(value) = number_of(comparison.literal.as_str()) else {
+        return None
+    }
+    var narrowed = bounds
+    match comparison.comparator {
+        Comparator.Greater => {
+            narrowed.low = narrowed.low.max(value.saturating_add(1))
+        }
+        Comparator.GreaterOrEqual => {
+            narrowed.low = narrowed.low.max(value)
+        }
+        Comparator.Less => {
+            narrowed.high = narrowed.high.min(value.saturating_sub(1))
+        }
+        Comparator.LessOrEqual => {
+            narrowed.high = narrowed.high.min(value)
+        }
+        Comparator.Equal => {
+            narrowed.low = narrowed.low.max(value)
+            narrowed.high = narrowed.high.min(value)
+        }
+        else => return None
+    }
+    return Some(narrowed)
+} bounded
+
+/// The time in nanoseconds since 1970 that `comparison` bounds a record's `time` by, `None` for any other comparison.
+fn time_bound(comparison: Comparison) -> Option[i64] {
+    if comparison.field.as_str() != "time" {
+        return None
+    }
+    match comparison.comparator {
+        Comparator.Different or Comparator.Prefix or Comparator.Contains => return None
+        else => {
+        }
+    }
+    return match ident::WallTime.of_text(comparison.literal.as_str()) {
+        Some(time) => Some(time.utc_ns)
+        None => None
+    }
+} time_bound
+
+/// `bounds` narrowed by the `time` comparisons the query's condition holds only with, a record's time taken to grow with its number, and a time its value has, `sources` telling whether it does, never to come after its own.
+fn dated_bounds(
+    bounds: Bounds,
+    search: Search,
+    stream: store::Node,
+    mut sources: Sources,
+    alloc: mem::Alloc,
+    ) -> Bounds fails task::Cancelled uses wait {
+    var narrowed = bounds
+    let Some(condition) = search.query.condition else {
+        return narrowed
+    }
+    let path = stream.path.text.as_str()
+    for at in 0..<condition.steps.len() {
+        let Judging.Compare(comparison) = condition.steps[at] else {
+            continue
+        }
+        let Some(time) = time_bound(comparison) else {
+            continue
+        }
+        if not condition.needed[at] {
+            continue
+        }
+        if narrowed.count() == 0 {
+            return narrowed
+        }
+        let since = comparison.comparator == Comparator.Greater or comparison.comparator == Comparator.GreaterOrEqual or comparison.comparator == Comparator.Equal
+        let until = comparison.comparator == Comparator.Less or comparison.comparator == Comparator.LessOrEqual or comparison.comparator == Comparator.Equal
+        if since {
+            narrowed.low = try await record_since(search.tree, path, from: narrowed.low, until: narrowed.high + 1, since: time.saturating_sub(SHOWN_NS), alloc)
+        }
+        if until and not (try await dates_itself(search, stream, at: bounds.low, mut sources, alloc)) {
+            narrowed.high = (try await record_since(search.tree, path, from: narrowed.low, until: narrowed.high + 1, since: time.saturating_add(SHOWN_NS), alloc)).saturating_sub(1)
+        }
+    }
+    return narrowed
+} dated_bounds
+
+/// Whether the values of the records of `stream`, as the one numbered `at` shows, have a `time` of their own.
+fn dates_itself(
+    search: Search,
+    stream: store::Node,
+    at: u64,
+    mut sources: Sources,
+    alloc: mem::Alloc,
+    ) -> bool fails task::Cancelled uses wait {
+    var entries = try await entries_from(search.tree, path: stream.path.text.as_str(), from: at, limit: 1, alloc)
+    let Some(entry) = mut entries.pop() else {
+        return false
+    }
+    let row = try await mut sources.row(search.tree, path: stream.path.text.as_str(), take entry, declared: stream.declared, origins: stream.origins, alloc)
+    return field_span(row.value.as_str(), path: "time").is_some()
+} dates_itself
+
+/// The children of a dir a query reads: those named from `from` on and before `to` in the dir's order, by number in a numbered one, and whether its condition asks for nothing else.
+struct Stretch {
+    from: Option[text::String]
+    to: Option[text::String]
+    numbered: bool
+    whole: bool
+} Stretch
+
+/// The stretch of a dir, `numbered` or not, the `name` comparisons the condition of `query` holds only with leave.
+fn Stretch.of(query: Query, numbered: bool, alloc: mem::Alloc) -> Stretch {
+    var stretch = Stretch(from: None, to: None, numbered: numbered, whole: true)
+    let Some(condition) = query.condition else {
+        return stretch
+    }
+    for at in 0..<condition.steps.len() {
+        let Judging.Compare(comparison) = condition.steps[at] else {
+            continue
+        }
+        let narrowed = condition.needed[at] and mut stretch.narrow(comparison, alloc)
+        stretch.whole = stretch.whole and narrowed
+    }
+    return stretch
+} Stretch.of
+
+/// Narrows the stretch to the names `comparison` keeps; `false`, changing nothing, when it does not compare `name`, or not in the dir's order.
+fn Stretch.narrow(mut self, comparison: Comparison, alloc: mem::Alloc) -> bool {
+    let bare = inner_span(comparison.literal.as_str())
+    let Some(name) = comparison.literal.as_str().slice_bytes(bare.start, end: bare.end) else {
+        return false
+    }
+    if comparison.field.as_str() != "name" {
+        return false
+    }
+    let number = store::decimal_value(name.as_bytes())
+    let in_order = match comparison.comparator {
+        Comparator.Prefix => not self.numbered
+        Comparator.Equal => (self.numbered and number.is_some()) or (not self.numbered and ident::HashText.parse(name).is_none())
+        else => (self.numbered and number.is_some()) or (not self.numbered and Scalar.of(name).is_none())
+    }
+    if not in_order {
+        return false
+    }
+    match comparison.comparator {
+        Comparator.Equal => {
+            mut self.start(text::String.of(name, alloc))
+            mut self.stop(self.past(name, number, alloc))
+        }
+        Comparator.Greater => mut self.start(self.past(name, number, alloc))
+        Comparator.GreaterOrEqual => mut self.start(text::String.of(name, alloc))
+        Comparator.Less => mut self.stop(text::String.of(name, alloc))
+        Comparator.LessOrEqual => mut self.stop(self.past(name, number, alloc))
+        Comparator.Prefix => {
+            mut self.start(text::String.of(name, alloc))
+            match past_prefix(name, alloc) {
+                Some(end) => mut self.stop(take end)
+                None => {
+                }
+            }
+        }
+        else => return false
+    }
+    return true
+} Stretch.narrow
+
+/// The least name after `name`, which writes `number` in a numbered dir, in the dir's order.
+fn Stretch.past(self, name: Str, number: Option[u64], alloc: mem::Alloc) -> text::String {
+    if self.numbered {
+        var next = text::String.empty(alloc)
+        mut next.write(Dyn[Render].view(number.value_or(0).saturating_add(1)), budget: 24)
+        return next
+    }
+    var next = text::String.of(name, alloc)
+    mut next.push(char.checked_from_bits(0).value_or(' '))
+    return next
+} Stretch.past
+
+/// Whether `left` comes before `right` in the dir's order.
+fn Stretch.precedes(self, left: Str, right: Str) -> bool {
+    if self.numbered and left.byte_len() != right.byte_len() {
+        return left.byte_len() < right.byte_len()
+    }
+    return left.as_bytes() < right.as_bytes()
+} Stretch.precedes
+
+/// Has the stretch start at `name` at the earliest.
+fn Stretch.start(mut self, take name: text::String) {
+    let later = match self.from {
+        Some(held) => self.precedes(held.as_str(), right: name.as_str())
+        None => true
+    }
+    if later {
+        self.from = Some(take name)
+    }
+} Stretch.start
+
+/// Has the stretch end before `name` at the latest.
+fn Stretch.stop(mut self, take name: text::String) {
+    let earlier = match self.to {
+        Some(held) => self.precedes(name.as_str(), right: held.as_str())
+        None => true
+    }
+    if earlier {
+        self.to = Some(take name)
+    }
+} Stretch.stop
+
+/// The least name after every one `prefix` begins, `None` when there is none.
+fn past_prefix(prefix: Str, alloc: mem::Alloc) -> Option[text::String] {
+    var chars = mem::List[char].empty(alloc)
+    for c in prefix.cursor() {
+        mut chars.push(c)
+    }
+    loop {
+        let Some(last) = mut chars.pop() else {
+            return None
+        }
+        let bits: u32 = match last.to_bits() == 0xD7FF {
+            true => 0xE000
+            false => last.to_bits() + 1
+        }
+        let Some(next) = char.checked_from_bits(bits) else {
+            continue
+        }
+        var name = text::String.empty(alloc)
+        for c in chars {
+            mut name.push(c)
+        }
+        mut name.push(next)
+        return Some(take name)
+    }
+} past_prefix
+
+test a_condition_bounds_the_records_and_the_children_read for stream_bounds {
+    let alloc = testing::world().alloc
+    let latest = bounds_of("from /journal/events order seq desc limit 2", alloc)
+    let numbered = bounds_of("from /journal/events where seq > 3 and time >= 2026-10-29T12:00:00Z", alloc)
+    let filtered = bounds_of("from /journal/events where seq > 3 and kind == \"plan.applied\"", alloc)
+    let either = bounds_of("from /journal/events where seq > 3 or seq < 2", alloc)
+    expect latest == Some(Bounds(low: 1, high: 9, whole: true)) and numbered == Some(Bounds(low: 4, high: 9, whole: true))
+    expect filtered == Some(Bounds(low: 4, high: 9, whole: false))
+    expect either == Some(Bounds(low: 1, high: 9, whole: false))
+} a_condition_bounds_the_records_and_the_children_read
+
+/// The bounds of the query `text` of a stream holding the records 1 to 9.
+fn bounds_of(text: Str, alloc: mem::Alloc) -> Option[Bounds] {
+    let Some(query) = Query.parse(text, alloc) else {
+        return None
+    }
+    let stream = store::Node(path: ident::Path(text: text::String.of("/journal/events", alloc)), kind: store::NodeKind.Stream, version: ident::CommitId(number: 1), subtree: None, declared: None, hash: None, size: 9, next: 10, origins: mem::List.empty(alloc), secret: false, expires: None, declaration: None, value: None)
+    return Some(stream_bounds(query, node: stream))
+} bounds_of
+
+test names_bound_the_children_read_in_the_order_of_their_dir for Stretch.of {
+    let alloc = testing::world().alloc
+    let hash = ident::HashValue.of_content(b"a plan").short_form()
+    var hashed = text::String.of("from /data where name == ", alloc)
+    mut hashed.append(hash.as_str())
+    let between = names_read("from /data where name >= \"b\" and name < d", numbered: false, alloc)
+    let begun = names_read("from /data where name prefix \"ab\" and size > 3", numbered: false, alloc)
+    let named_by_number = names_read("from /data where name > 9", numbered: false, alloc)
+    let named_by_hash = names_read(hashed.as_str(), numbered: false, alloc)
+    let counted = names_read("from /history/commits where name > 9 and name <= 11 and name > 2", numbered: true, alloc)
+    let begun_by_digit = names_read("from /history/commits where name prefix 1", numbered: true, alloc)
+    expect testing::same(between.as_bytes(), expected: b"b..d all") and testing::same(begun.as_bytes(), expected: b"ab..ac")
+    expect testing::same(named_by_number.as_bytes(), expected: b"..") and testing::same(named_by_hash.as_bytes(), expected: b"..")
+    expect testing::same(counted.as_bytes(), expected: b"10..12 all") and testing::same(begun_by_digit.as_bytes(), expected: b"..")
+} names_bound_the_children_read_in_the_order_of_their_dir
+
+/// The stretch of a dir the query `text` reads, as `<from>..<to>`, then ` all` when its condition asks for nothing else.
+fn names_read(text: Str, numbered: bool, alloc: mem::Alloc) -> text::String {
+    var written = text::String.empty(alloc)
+    let Some(query) = Query.parse(text, alloc) else {
+        return written
+    }
+    let stretch = Stretch.of(query, numbered, alloc)
+    match stretch.from {
+        Some(name) => mut written.append(name.as_str())
+        None => {
+        }
+    }
+    mut written.append("..")
+    match stretch.to {
+        Some(name) => mut written.append(name.as_str())
+        None => {
+        }
+    }
+    if stretch.whole {
+        mut written.append(" all")
+    }
+    return written
+} names_read
+
+test a_query_holds_only_the_rows_its_answer_can_show for Finding.add {
+    let alloc = testing::world().alloc
+    let read_so = rows_shown("from /data limit 900", skip: 2, alloc)
+    let sorted = rows_shown("from /data order size desc limit 900", skip: 2, alloc)
+    let filtered = rows_shown("from /data where size >= 995 order size", skip: 0, alloc)
+    expect read_so.as_str() == "2 to 19, skipped 2, more 880"
+    expect sorted.as_str() == "997 to 981, skipped 2, more 881"
+    expect filtered.as_str() == "995 to 999, skipped 0, more 0"
+} a_query_holds_only_the_rows_its_answer_can_show
+
+/// What the query `text` over a thousand rows of the sizes 0 to 999 puts in a block of 100 units that skips `skip` records: the sizes of its first and last records and what it counts besides them.
+fn rows_shown(text: Str, skip: u64, alloc: mem::Alloc) -> text::String {
+    var written = text::String.empty(alloc)
+    let Some(query) = Query.parse(text, alloc) else {
+        return written
+    }
+    let cut = Cut(budget: 100, sized: false, skip: skip, rest: text::String.empty(alloc), fields: mem::List.empty(alloc), json: false)
+    var finding = Finding.of(query, kind: store::NodeKind.Dir, take cut, alloc)
+    for size in 0..<1_000u64 {
+        var value = text::String.of("File(size: ", alloc)
+        mut value.write(Dyn[Render].view(size), budget: 24)
+        mut value.push(')')
+        let row = Row(record: Record.of("node", alloc), value: take value, payload: None, labels: mem::List.empty(alloc), name: text::String.empty(alloc), path: text::String.empty(alloc), commit: text::String.empty(alloc), seq: text::String.empty(alloc), time: text::String.empty(alloc))
+        mut finding.add(take row, bytes: 2, query, alloc)
+    }
+    var block = Block.of(Verdict.Ok, id: "1", verb: "find", operand: text, alloc)
+    take finding.show(mut block)
+    if block.records.len() == 0 {
+        return written
+    }
+    mut written.append(size_shown(block.records[0], alloc).as_str())
+    mut written.append(" to ")
+    mut written.append(size_shown(block.records[block.records.len() - 1], alloc).as_str())
+    mut written.append(", skipped ")
+    mut written.write(Dyn[Render].view(block.skipped), budget: 24)
+    mut written.append(", more ")
+    mut written.write(Dyn[Render].view(block.more), budget: 24)
+    return written
+} rows_shown
+
+/// The size the value of `record` gives.
+fn size_shown(record: Record, alloc: mem::Alloc) -> text::String {
+    let value = record.lines[0].as_str()
+    return match field_span(value, path: "size") {
+        Some(span) => string_part(value, from: span.start, end: span.end, alloc)
+        None => text::String.empty(alloc)
+    }
+} size_shown

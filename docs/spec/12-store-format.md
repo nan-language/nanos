@@ -9,7 +9,7 @@ This chapter defines how the store lies on a volume: conventions, placement, the
 - A **checksum** is XXH3-128 with seed 0 and the default secret, stored as 16 bytes: the low 64 bits, then the high 64 bits.
 - Hashes are NaN hash values; BLAKE3 is BLAKE3-256; "wire" is `mem::wire` ([NaN 13 §Wire format](https://github.com/nan-language/nan/blob/main/docs/spec/13-text-encode.md#wire-format)). A pointer inside a wire record is its 32 bytes as `mem::Bytes`.
 - Reserved and padding bytes are zero when written and ignored when read.
-- The store reads every structure from the device through a validator ([NaN 15 §Validators](https://github.com/nan-language/nan/blob/main/docs/spec/15-untrusted.md#validators)). A structure failing its magic, checksum or decoding is corrupt: the read fails with `store.corrupt` and the store emits `store.corruption`, once per structure from one mount to the next.
+- The store reads every structure from the device through a validator ([NaN 15 §Validators](https://github.com/nan-language/nan/blob/main/docs/spec/15-untrusted.md#validators)). A structure failing its magic, checksum or decoding is corrupt: the read fails with `store.corrupt` and the store emits `store.corruption`, once per structure from one mount to the next, and again at each [scrub](#scrub) that finds it.
 
 ## Placement
 
@@ -115,14 +115,14 @@ Records follow from offset 56, each starting at a multiple of 8; padding fills t
 | 3 piece | the piece key | up to 64 KiB of blob bytes |
 | 4 index | the item id in bytes 0–7, zero for an item-table node | one 16 KiB index node |
 | 5 stream | the stream id in bytes 0–7, its earliest sequence number in bytes 8–15, and 1 in byte 16 when an agent or child principal appended it | wire `mem::List[StreamEntry]` |
-| 6 blob | the blob id's 32-byte digest | wire `BlobMap { size: u64, pieces: mem::Bytes, agent: bool }`, the piece keys in order, `agent` when an agent or child principal drafted it |
+| 6 map | the map's number in bytes 0–7, the index of its first piece in bytes 8–15 | wire `BlobMap { keys: mem::Bytes, blob: Option[MappedBlob] }`, the keys the [map](#blob-pieces) gains, in order, and, in its last record, `MappedBlob { id: HashValue, size: u64, agent: bool }`, the blob it is closed into, `agent` when an agent or child principal drafted it |
 | 7 pad | zero | ignored |
 
-On a volume without encryption, a piece or index record is placed so that its payload begins at a block boundary, after a pad record when needed; a space too short for a pad record moves it one block further. `CommitRecord` is `{ meta: CommitMeta, writes: mem::List[LogWrite], catalog: mem::List[CatalogWrite] }`, with `LogWrite { tree: u8, dir: u64, name: mem::Bytes, entry: Option[NodeEntry] }`, `None` deleting the entry, and `CatalogWrite { key: mem::Bytes, value: Option[mem::Bytes] }` for each catalog entry the commit writes besides its own, such as its request key, origin sets and types, `None` removing it. The value, piece, stream and blob records a commit references precede its commit record, and a commit exists once its commit record is durable. A record the cleaner moves keeps its kind and key.
+On a volume without encryption, a piece or index record is placed so that its payload begins at a block boundary, after a pad record when needed; a space too short for a pad record moves it one block further. `CommitRecord` is `{ meta: CommitMeta, writes: mem::List[LogWrite], catalog: mem::List[CatalogWrite] }`, with `LogWrite { tree: u8, dir: u64, name: mem::Bytes, entry: Option[NodeEntry] }`, `None` deleting the entry, and `CatalogWrite { key: mem::Bytes, value: Option[mem::Bytes] }` for each catalog entry the commit writes besides its own, such as its request key, origin sets and types, `None` removing it. The value, piece, stream and map records a commit references precede its commit record, and a commit exists once its commit record is durable. A record the cleaner moves keeps its kind and key.
 
 ## Items
 
-An **item** is a log record reached through the item table: the index nodes of trees 1 to 4 and the value records. Item ids come from the counter `next_item` and are never reused. The **item table**, tree 5, maps an item id to `ItemEntry { address: u64, length: u32, kind: u8, refcount: u32, heads: u32, tree: u8, agent: bool }`, `address` being the record's byte offset in the volume, `heads` the references from what branch heads reach, `tree` a node's tree or 0 for a value record, and `agent` set for a value record an agent or child principal added. Pointers inside the item table are byte offsets, so moving an item changes only its entry. Pieces, commit records and stream runs are reached by byte offset from the one catalog entry naming each, and item-table nodes from their parent or the flush record.
+An **item** is a log record reached through the item table: the index nodes of trees 1 to 4 and the value records. Item ids come from the counter `next_item` and are never reused. The **item table**, tree 5, maps an item id to `ItemEntry { address: u64, length: u32, kind: u8, checksum: Array[u8, 16], refcount: u32, heads: u32, tree: u8, agent: bool }`, `address` being the record's byte offset in the volume, `checksum` that of the pointers naming it, `heads` the references from what branch heads reach, `tree` a node's tree or 0 for a value record, and `agent` set for a value record an agent or child principal added. Pointers inside the item table are byte offsets, so moving an item changes only its entry. Pieces, commit records and stream runs are reached by byte offset from the one catalog entry naming each, and item-table nodes from their parent or the flush record.
 
 ## Index trees
 
@@ -130,13 +130,13 @@ Copy-on-write B+trees index the volume:
 
 | Tree | Key | Leaf value |
 | --- | --- | --- |
-| 1 versioned, one per branch | dir id (8) ‖ name | `NodeEntry` |
-| 2 unversioned, one per branch | dir id (8) ‖ name | `NodeEntry` |
-| 3 machine | dir id (8) ‖ name | `NodeEntry` |
+| 1 versioned, one per branch | node key | `NodeEntry` |
+| 2 unversioned, one per branch | node key | `NodeEntry` |
+| 3 machine | node key | `NodeEntry` |
 | 4 catalog | kind (1) ‖ key | [The catalog](#the-catalog) |
 | 5 item table | item id (8) | `ItemEntry` |
 
-Dir ids come from the counter `next_dir`; the top dir is 1. A node lies in tree 2 when it is below `/state` or an ephemeral dir, in tree 3 below `/journal`, else in tree 1. An index node is 16 KiB:
+A **node key** is dir id (8) ‖ name, or in a numbered dir dir id (8) ‖ the name's length (1) ‖ name, so that children lie in the order their dir lists them. Dir ids come from the counter `next_dir`, a numbered dir's with bit 63 set besides; the top dir is 1. A node lies in tree 2 when it is below `/state` or an ephemeral dir, in tree 3 below `/journal`, else in tree 1. An index node is 16 KiB:
 
 | Field | Offset | Size | Meaning |
 | --- | --- | --- | --- |
@@ -176,11 +176,11 @@ Entries fill the node from its end downwards. A leaf entry is a key length (2 by
 | 2 commit | number (8) | `CommitEntry { meta: CommitMeta, record: Option[pointer], tree: Option[pointer] }` |
 | 3 pin | commit (8) ‖ pin number (8) | `Pin` |
 | 4 request key | principal ‖ `0x00` ‖ the key's bytes | `RequestEntry { session: Option[SessionId], commit: u64, digest: HashValue, branch: text::String, time: WallTime }`, the branch and time of its commit |
-| 5 stream run | stream id (8) ‖ earliest sequence number (8) | `StreamRun { record: pointer, count: u32, bytes: u32, time: i64, agent: bool }`, `time` being its newest entry's wall time; under sequence number 0, `StreamHead { heads: u64 }`, the references from what branch heads reach to the stream |
-| 6 blob | blob id (33) | `BlobEntry { size: u64, refcount: u64, heads: u64, agent: bool }` |
-| 7 blob piece | blob id (33) ‖ piece index (8) | the piece key, 32 bytes |
-| 8 piece | piece key (32) | `PieceEntry { record: pointer, refcount: u64 }` |
-| 9 path change | tree (1) ‖ dir id (8) ‖ name ‖ `0x00` ‖ commit (8) | `PathChange { change: u8 }`: 1 created, 2 changed, 3 deleted |
+| 5 stream run | stream id (8) ‖ earliest sequence number (8) | `StreamRun { record: pointer, count: u32, bytes: u32, time: i64, agent: bool }`, `time` being its newest entry's wall time; under sequence number 0, `StreamHead { heads: u64, due: i64 }`, the references from what branch heads reach to the stream, and the time it is listed as due at, 0 for none |
+| 6 blob | blob id (33) | `BlobEntry { size: u64, refcount: u64, heads: u64, agent: bool, map: u64 }`, `map` being its map's number |
+| 7 blob piece | map number (8) ‖ piece index (8) | the piece key, 32 bytes |
+| 8 piece | piece key (32) | `PieceEntry { record: pointer, index: u64, refcount: u64 }`, `index` being its index in every blob |
+| 9 path change | tree (1) ‖ node key ‖ `0x00` ‖ commit (8) | `PathChange { change: u8 }`: 1 created, 2 changed, 3 deleted |
 | 10 secret | secret id (8) | `SecretEntry { slot: u32 }` |
 | 11 segment | segment (4) | `SegmentEntry { state: u8, live: u64, written: i64 }`: state 0 free, 1 open, 2 full, 3 freed; live bytes; time of its newest batch |
 | 12 origin set | id (4) | `OriginSet { labels: mem::List[OriginLabel], refcount: u64 }` |
@@ -189,12 +189,17 @@ Entries fill the node from its end downwards. A leaf entry is a key length (2 by
 | 15 type lookup | schema hash (33) ‖ name | the type id (4) |
 | 16 origin lookup | hash of the set's wire bytes (33) | the origin set id (4) |
 | 17 schema | schema hash (33) ‖ part (2) | up to 3,072 bytes of the wire encoding of the schema tree, whose last part alone is shorter; kept for good |
+| 18 due | time (8) ‖ tree (1) ‖ node key | empty; the node expires at that time, or is a stream whose oldest entries pass its `max_age_s` then. With tree 0, dir id 0 and a request key's catalog key as the name, the time that key is forgotten |
+| 19 request order | `0x01` ‖ session boot (8) ‖ session number (8) ‖ commit (8), or for a commit no session makes `0x00` ‖ principal ‖ `0x00` ‖ commit (8) | the catalog key of the request key |
+| 20 loose map | map number (8) | the 32-byte digest of the map's blob, or empty for a map without one; the map is that of a draft, or of a blob no node names |
 
 A commit entry keeps `record`, the commit record, while the commit is retained without a tree of its own, and `tree`, the versioned tree's top node, for a flush commit. The `Branch`, `CommitMeta` and `Pin` records are those of [11-store.md](11-store.md).
 
 ## Blob pieces
 
-A blob of n bytes has ⌈n / 64 KiB⌉ pieces; piece i holds bytes 65,536·i to 65,536·(i + 1) − 1. Its **piece key** is the chaining value, computed without the root flag, of the subtree of the blob's BLAKE3 tree that covers chunks 64·i to 64·i + 63, or the chunks that remain for the last piece. A blob id thus follows from its piece keys alone. Pieces with equal keys, which hold equal bytes at equal offsets in any blobs, are stored once. `draft_append` writes each piece but the last, `draft_close` the last piece and the blob record. The blob cache holds pieces in block-aligned frames that `map` maps read-only ([05-memory.md](05-memory.md#mapped-blobs)).
+A blob of n bytes has ⌈n / 64 KiB⌉ pieces; piece i holds bytes 65,536·i to 65,536·(i + 1) − 1. Its **piece key** is the chaining value, computed without the root flag, of the subtree of the blob's BLAKE3 tree that covers chunks 64·i to 64·i + 63, or the chunks that remain for the last piece. A blob id thus follows from its piece keys alone. Pieces with equal keys, which hold equal bytes at equal offsets in any blobs, are stored once.
+
+A blob's **map** lists its piece keys: numbered from the counter `next_map`, one catalog entry per piece. `draft_append` writes each piece that bytes follow, then a map record with the keys the map gains; `draft_close` writes the last piece and the map record naming the blob, whose id also names an equal blob the store holds already. A loose map whose draft is gone and that no node's blob has is freed 64 pieces at a time, between requests. The blob cache holds pieces in block-aligned frames that `map` maps read-only ([05-memory.md](05-memory.md#mapped-blobs)).
 
 ## Group commit
 
@@ -202,14 +207,13 @@ A **log flush** writes one or more batches and makes them durable with a device 
 
 ## Index flushes
 
-An **index flush** writes the index nodes changed since the previous one and a flush record. It starts when 8 MiB of log follow the latest flush record's replay position, 30 s after the earliest log batch written since that record, under memory pressure of level 1 or more ([05-memory.md](05-memory.md#pressure)), and before power off and reboot ([08-scheduling.md](08-scheduling.md#power-off-and-reboot)); it never starts when the log has not grown. A log flush starts only when its batches leave at most 16 MiB of log after the latest durable flush record, and otherwise waits for the index flush in progress, so recovery from the latest durable flush record replays 16 MiB at most.
+An **index flush** writes the index nodes changed since the previous one and a flush record. It starts when 8 MiB of log follow the latest flush record's replay position or the index nodes changed since take 8 MiB of memory, 30 s after the earliest log batch written since that record, under memory pressure of level 1 or more ([05-memory.md](05-memory.md#pressure)), and before power off and reboot ([08-scheduling.md](08-scheduling.md#power-off-and-reboot)); it never starts when the log has not grown. A log flush starts only when its batches leave at most 16 MiB of log after the latest durable flush record, and a transaction only when changed index nodes take less than 16 MiB of memory; each otherwise waits for the index flush in progress, so recovery from the latest durable flush record replays 16 MiB at most.
 
-1. Fix the set of dirty nodes; the replay position is the next log batch.
-2. Write the dirty nodes of the machine tree and of the trees of each branch whose head changed; that head becomes a **flush commit**, whose versioned tree its commit entry records. Write likewise the versioned trees of commits pinned since the previous flush.
-3. Compute the root hash of each new flush commit, reusing the digests of unchanged dirs.
-4. Apply the pending reference count changes, thinning, stream retention, expiries and the retention of request keys: those of each session's latest `PlanConfig.key_results` keyed commits, and likewise of each principal's commits no session makes.
-5. Write the catalog's and the item table's dirty nodes, then perform a log flush.
-6. Write the flush record to ring slot (flush − 1) mod 64 and flush the device cache.
+1. Delete the branches whose expiry has passed, [thin](11-store.md#thinning), and visit what is [due](#the-catalog): remove expired nodes, drop the oldest entries of streams and forget request keys ([11-store.md](11-store.md#expectations-and-request-keys)).
+2. Apply the pending reference count changes.
+3. Write the dirty nodes of the trees of each branch changed since the previous flush. The branch's latest recorded commit becomes a **flush commit**, whose versioned tree its commit entry records and whose root hash is computed, reusing the digests of unchanged dirs. Write likewise the versioned tree of a head pinned since.
+4. Write the dirty nodes of the machine tree, then of the catalog and of the item table, and perform a log flush; the replay position is the next log batch.
+5. Write the flush record to ring slot (flush − 1) mod 64 and flush the device cache.
 
 A device failure at any step fails the index flush with `store.io` and leaves the store read-only. A commit other than a flush commit is read through the tree of the latest flush commit before it of its [line](11-store.md#lines) and the commit records written since, one flush interval at most. The flush record:
 
@@ -231,7 +235,9 @@ A device failure at any step fails the index flush with `store.io` and leaves th
 | next_preview | 144 | 8 | the number of the next preview branch |
 | history | 152 | 8 | the [history bytes](11-store.md#thinning) of items and blobs |
 | agents | 160 | 8 | the [agent bytes](11-store.md#thinning) of items, blobs and stream runs |
-| reserved | 168 | 3,912 | |
+| thinned | 168 | 8 | the highest number of a recorded commit thinned |
+| next_map | 176 | 8 | the next map number |
+| reserved | 184 | 3,896 | |
 | checksum | 4,080 | 16 | of bytes 0 to 4,079 |
 
 ## Mounting and recovery
@@ -242,7 +248,7 @@ A device failure at any step fails the index flush with `store.io` and leaves th
 4. On a volume whose superblock flag bit 0 or 2 is set, have `keys` unseal the volume key ([Volumes](#volumes)): `store.locked`.
 5. Read the flush ring and take the valid record with the highest flush number whose catalog and item-table nodes verify, or else the valid record before it: `store.corrupt`.
 6. Replay the log from its position, following batches in sequence through segments by `next`, checking each batch's checksum and stopping before any invalid or out-of-sequence batch; register every record and apply every commit record numbered after those applied, a copy the cleaner moved being passed over, reading 16 MiB at most from the latest record and 32 MiB at most from the one before it. A read failure: `store.io`.
-7. Free the records that no replayed commit or flushed structure references.
+7. Free the pieces no map lists; the loose maps are freed once the store serves ([blob pieces](#blob-pieces)).
 8. When replay applied any record, perform an index flush; the log continues in a new segment.
 9. Rewrite the stale copy of each keyring block whose copies differ ([Secret records](#secret-records)), and emit `store.mounted`.
 
@@ -250,15 +256,15 @@ A mount failure halts the kernel with its code as the cause ([04-kernel.md](04-k
 
 ## Reference counting
 
-Every item, blob entry, piece entry, origin set and type entry carries a reference count: the number of index and catalog entries of retained structures, and of node entries in the commit records of retained commits, that name it. An item and a blob entry also count the references from what branch heads reach: their roots, and the nodes those references reach; a node that heads come to reach, or cease to, adds or removes one such reference to each of its children and the values its leaves name. History bytes are those of the value records, versioned-tree nodes and blobs that something names but no head reaches, and of the commit records of retained commits other than heads; agent bytes are those of the value records, blobs and stream runs agents and child principals added, while something names them, and of their drafts. An agent's or child principal's record is always a value record.
+Every item, blob entry, piece entry, origin set and type entry carries a reference count: the number of index and catalog entries of retained structures, and of node entries in the commit records of retained commits, that name it. An item and a blob entry also count the references from what branch heads reach: their roots, and the nodes those references reach; a node that heads come to reach, or cease to, adds or removes one such reference to each of its children and the values its leaves name. A map counts one reference to each piece it lists. History bytes are those of the value records, versioned-tree nodes and blobs that something names but no head reaches, and of the commit records of retained commits other than heads; agent bytes are those of the value records, blobs and stream runs agents and child principals added, while something names them, and of their drafts. An agent's or child principal's record is always a value record.
 
-- When the store changes a node that more than one tree references, it writes a copy: each item, blob, origin set and type the copy names gains a reference, and the shared node loses the reference of the tree that changed. A blob entry holds one reference to each of its pieces.
+- When the store changes a node that more than one tree references, it writes a copy: each item, blob, origin set and type the copy names gains a reference, and the shared node loses the reference of the tree that changed.
 - Thinning a commit removes the references of its commit record's node entries and of its tree's top node; deleting a branch, those of its trees' top nodes.
-- An entry whose count reaches zero is freed, and everything it names loses one reference.
+- An entry whose count reaches zero is freed, and everything it names loses one reference; a blob's map becomes a loose one.
 
 A stream's entries live under its id while a head reaches it; when they reach it no more, its runs are freed. A commit changing a stream that another head's tree holds at the same path, as branches share one from a fork, gives its branch's stream a new id, the runs copied under it.
 
-Count changes collect in memory and apply at index flushes. Space freed at flush k is reused only after flush k + 1 is durable, so a mount from the latest durable flush record or the one before it stays possible. Commit records and stream runs have one naming catalog entry and are freed with it; blob records are freed at the index flush after them.
+Count changes collect in memory and apply at index flushes. Space freed at flush k is reused only after flush k + 1 is durable, so a mount from the latest durable flush record or the one before it stays possible. Commit records and stream runs have one naming catalog entry and are freed with it; map records are freed at the index flush after them.
 
 ## The cleaner
 
@@ -275,7 +281,7 @@ The cleaner turns segments holding little live data into free ones. A segment mo
 2. Read its batches in order, one at a time; a record is live when its item table, piece or catalog entry points at it. A batch failing its checksum emits `store.corruption`, and the segment stays full.
 3. Append each live record unchanged to the log and point its entry at the copy; mark live item-table nodes dirty, so that the next index flush rewrites them.
 
-The cleaner runs at the `background` class ([08-scheduling.md](08-scheduling.md#cpu-classes)) while the log grows and a candidate exists, and at the `normal` class when free segments fall to 4 plus 1% of all segments; an idle store never cleans. [21-performance.md](21-performance.md#requirements) bounds its write amplification. The store keeps 2 segments plus 0.5% of all segments free for itself: a write adding data that needs them fails with `store.full` as thinning states ([11-store.md](11-store.md#thinning)).
+The cleaner reads 256 KiB in a step, and the store serves requests between two of its steps. While the log grows and a candidate exists, it rests after a step for as long as the step took; when free segments fall to 4 plus 1% of all segments, it does not rest; an idle store never cleans. [21-performance.md](21-performance.md#requirements) bounds its write amplification. The store keeps 2 segments plus 0.5% of all segments free for itself: a write adding data that needs them fails with `store.full` as thinning states ([11-store.md](11-store.md#thinning)).
 
 ## Discards
 
@@ -283,14 +289,16 @@ The store discards the 8 MiB of a segment when it becomes free, and every segmen
 
 ## Scrub
 
-`scrub`, which the `scrub` job runs ([20-base.md](20-base.md#jobs)), verifies the volume online at the `background` class:
+`scrub`, which the `scrub` job runs ([20-base.md](20-base.md#jobs)), verifies the volume online, in steps of 256 KiB as the cleaner's, each followed by a rest as long as the step:
 
-1. Read every live record through its pointer and check its checksum.
-2. Recompute each piece's key from its bytes and offset, and each blob's id from its piece keys.
-3. Check both superblocks and both keyring copies, and rewrite a damaged copy from the valid one.
-4. Return `ScrubReport { records: u64, pieces: u64, blobs: u64, bytes: u64, errors: mem::List[ScrubError], duration_ms: u64 }`, with `ScrubError { address: u64, kind: u8, paths: mem::List[Path] }`, and emit `store.scrubbed` and one `store.corruption` per error.
+1. Perform an index flush, then read the record of every entry of the item table, node or value, once each, and check its checksum.
+2. Read every piece, check its checksum and recompute its key from its bytes and index, and recompute each blob's id from the keys its map lists.
+3. Read every stream run and every commit record, and check its checksum.
+4. Check both superblocks and both keyring copies, and rewrite a damaged copy from the valid one.
+5. Find the paths, on the heads of the branches, of the nodes read from what is damaged.
+6. Return `ScrubReport { records: u64, pieces: u64, blobs: u64, bytes: u64, errors: mem::List[ScrubError], more: u64, duration_ms: u64 }`, with `ScrubError { address: u64, kind: u8, paths: mem::List[Path] }`, and emit `store.scrubbed` and one `store.corruption` per error.
 
-A device read failure ends the scrub with `store.io`. Scrub repairs only the head area; the paths of a corrupt record fail to read with `store.corrupt`.
+The report lists 256 errors at most, `more` counting the others, with at most 16 paths each and 32 KiB of paths in all. `kind` is that of the damaged record, 0 for a batch or a rewritten copy; a blob whose keys do not give its id has kind 6 and address 0. The scrub passes over what is written or freed while it runs. A device read failure ends the scrub with `store.io`. Scrub repairs only the head area; the paths of a corrupt record fail to read with `store.corrupt`.
 
 ## Encryption
 
