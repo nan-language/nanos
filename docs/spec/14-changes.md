@@ -480,7 +480,7 @@ pub closed enum PlanState derives Copy, Eq, Encode {
 
 ## Health windows
 
-A span's **health window** starts when its activations complete and lasts `--health` seconds. The [runner](06-execution.md#runner) asks `Health` of each activated [instance](06-execution.md#instances) at the start and every 10 s, and counts its traps. A trap, an `Unhealthy` reply, no reply within 1 s, the instance entering `failed`, or the abort of its [live update](10-code.md#live-update) is a failure; an abort counts at the window's start. A span without activations has an empty window.
+A span's **health window** starts when its activations complete and lasts `--health` seconds. The [runner](06-execution.md#runner) asks `Health` of each activated [instance](06-execution.md#instances) at the start and every 10 s, and counts its traps. A trap, an `Unhealthy` reply, no reply within 1 s, the instance entering `failed`, or the abort of its [live update](10-code.md#live-update) is a failure; an abort, or an instance already in `failed`, counts at the window's start. A span without activations has an empty window.
 
 **Revert by blame**: a failure reverts the [commit](11-store.md#transactions) of one span whose open window covers the failing instance: the one that updated the instance when the failure reverts that [update](10-code.md#probation), else the most recent. `link` commits the revert, `supervisor` reconciles, the span's outbox entries become `Cancelled`, and that span's plan alone ends `reverted` with `plan.unhealthy`. A revert that conflicts with the commits after it fails with `conflict.revert` ([revert](11-store.md#revert-and-diff)) and ends the plan `failed`.
 

@@ -6,9 +6,6 @@ const STOP_GRACE_MS: u64 = 5_000
 /// How long an update waits for the keyed tasks of the code it replaces before it is aborted.
 const UPDATE_GRACE_MS: u64 = 1_000
 
-/// The code of a start whose cell no pool has room for.
-const MEMORY_PRESSURE: Str = "budget.memory-pressure"
-
 /// What follows the stop of the running incarnation.
 enum Then derives Copy, Eq {
     /// Nothing: the instance is `stopped`, and a job has ended.
@@ -143,7 +140,7 @@ fn Shared.create_or_start[J: Journal](
     try await self.start(mut driver, sender, journal, s)
 } Shared.create_or_start
 
-/// Stops the instance, `then` following: its queued calls stay when it starts again and are dropped or failed otherwise, and unless an update moves it, its probation ends and, but for a rebuild of its Env, what a hibernation left it is dropped. A stop asked for while an update is under way waits until the update completes or aborts, a rebuild giving way to any other.
+/// Stops the instance, `then` following: its queued calls stay when it starts again and are dropped or failed otherwise, and unless an update moves it, its probation ends and, but for a rebuild of its Env, what no restart keeps is dropped, and the requests a hibernated instance postponed fail. A stop asked for while an update or a hibernation is under way waits until it ends, a rebuild giving way to any other.
 fn Shared.stop[J: Journal](
     self,
     mut driver: Driver,
@@ -153,7 +150,7 @@ fn Shared.stop[J: Journal](
     s: task::Scope,
     ) fails task::Cancelled uses wait {
     if then != Then.Update {
-        if driver.updates() {
+        if driver.updates() or driver.hibernation_ordered {
             if then != Then.Rebuild or driver.pending.is_none() {
                 driver.pending = Some(then)
             }
@@ -165,7 +162,7 @@ fn Shared.stop[J: Journal](
         }
         try await self.end_probation(mut driver, ended, journal)
         if then != Then.Rebuild {
-            mut driver.forget_hibernation()
+            mut driver.forget_state()
         }
     }
     if then == Then.Stop {
@@ -197,6 +194,7 @@ fn Shared.stop[J: Journal](
             return
         }
         if sleeping {
+            try await mut driver.end_postponed(Ending.ServerStopped)
             try await self.tell_released(driver)
         }
         mut driver.stopped(journal, abandoned: false)
@@ -215,7 +213,7 @@ fn Shared.stop[J: Journal](
     discard attempt await domain.deliveries.send(Delivery.Stop(hand: hand))
 } Shared.stop
 
-/// Carries out what waited for the update under way to complete or abort, or for the instance to run: the stop or the restart asked for meanwhile, then the update to another bundle.
+/// Carries out what waited for the update under way to complete or abort, for the hibernation under way to end, or for the instance to run: the stop, the restart or the rebuild of its Env asked for meanwhile, then the update to another bundle.
 fn Shared.take_pending[J: Journal](
     self,
     mut driver: Driver,
@@ -223,14 +221,12 @@ fn Shared.take_pending[J: Journal](
     journal: J,
     s: task::Scope,
     ) fails task::Cancelled uses wait {
-    if driver.updates() {
+    if driver.updates() or driver.hibernation_ordered {
         return
     }
-    match driver.pending {
-        Some(then) => {
-            driver.pending = None
-            try await self.stop(mut driver, then, sender, journal, s)
-        }
+    match first mut driver.pending.extract() {
+        Some(Then.Rebuild) => try await self.rebuild(mut driver, sender, journal, s)
+        Some(then) => try await self.stop(mut driver, then, sender, journal, s)
         None => {
         }
     }
@@ -342,7 +338,10 @@ fn Shared.after_stop[J: Journal](
             let ns = mut driver.restarts.count(driver.spec.restart, started_ns: driver.started_ns, now_ns: now(self.config.clock))
             self.start_after(mut driver, ns, sender, s)
         }
-        Then.Abandon(kind: kind) => try await self.abandoned(mut driver, kind, cause: driver.changed_by, sender, journal, s)
+        Then.Abandon(kind: kind) => {
+            mut driver.showing.faulted(text::String.of(kind.code().as_str(), alloc: self.config.alloc))
+            try await self.abandoned(mut driver, kind, cause: driver.changed_by, sender, journal, s)
+        }
         Then.Ground => {
             driver.grounded = true
             driver.lifecycle = Some(os::Lifecycle.Starting)
@@ -350,7 +349,7 @@ fn Shared.after_stop[J: Journal](
     }
 } Shared.after_stop
 
-/// Ends the start of an incarnation that could not be drawn or built, for the reason `code`: an update under way goes back to its old code, a cell no pool has room for counts as a trap, a job ends, and any other instance enters `failed`.
+/// Ends the start of an incarnation that could not be drawn or built, for the reason `code`: an update under way goes back to its old code, a refused draw counts as a trap, a job ends, and any other instance enters `failed`.
 fn Shared.not_started[J: Journal](
     self,
     mut driver: Driver,
@@ -365,10 +364,10 @@ fn Shared.not_started[J: Journal](
         return
     }
     let alloc = self.config.alloc
-    let refused = code.as_str() == MEMORY_PRESSURE
+    let refused = counts_as_trap(code.as_str())
     if driver.job.is_some() {
         let outcome = match refused {
-            true => os::JobOutcome.Trapped(text: refusal_report(alloc))
+            true => os::JobOutcome.Trapped(text: refusal_report(code.as_str(), spec: driver.spec, alloc))
             false => os::JobOutcome.Failed(text: text::String.of(code.as_str(), alloc))
         }
         try await self.job_ended(mut driver, take outcome, cpu_ns: 0, sender, journal, s)
@@ -379,16 +378,9 @@ fn Shared.not_started[J: Journal](
         return
     }
     let kind = journal::AbandonKind.Trap(kind: sys::TrapKind.Exhausted)
-    try await self.record_fault(mut driver, fault: Fault(kind: kind, report: refusal_report(alloc)), dead: None, cause: driver.cause, sender, journal, s)
+    try await self.record_fault(mut driver, fault: Fault(kind: kind, report: refusal_report(code.as_str(), spec: driver.spec, alloc)), dead: None, cause: driver.cause, sender, journal, s)
     try await self.abandoned(mut driver, kind, cause: driver.cause, sender, journal, s)
 } Shared.not_started
-
-/// The report of the fault that the refusal of an incarnation's cell counts as.
-fn refusal_report(alloc: mem::Alloc) -> text::String {
-    var report = text::String.of("trap.exhausted ", alloc)
-    mut report.append(MEMORY_PRESSURE)
-    return report
-} refusal_report
 
 /// Has the instance start again `ns` nanoseconds from now, as a task of `s` tells the driver.
 fn Shared.start_after(

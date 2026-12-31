@@ -66,7 +66,7 @@ pub closed struct Budget derives Copy, Eq, Encode {
 } Budget
 ```
 
-`limit` is in bytes, by default 16 MiB (`Budget.limit`). `reserved` is false by default (`Budget.reserved`).
+`limit` is in bytes, by default 16 MiB (`Budget.limit`). `reserved` is false by default (`Budget.reserved`). A start draws from the limit, before the instance's first handler call, the 256 KiB stack of its handlers, 128 KiB, and for each grant and wire the name of its Env field and 512 bytes: under a lower limit the instance fails to start as [starting](06-execution.md#starting) states for a refused draw.
 
 ## Reserved instances
 
@@ -113,6 +113,7 @@ The **watermark** of a pool is w = 4·√(its size in KiB) KiB, rounded down to 
 | tasks with a static bound | exactly that bound ([NaN 17 §Static bounds](https://github.com/nan-language/nan/blob/main/docs/spec/17-suspension-io.md#static-bounds)), without a guard region | the cell of the task's domain (requires [N8](22-nan.md#n8)) |
 | interrupt fns | the CPU's interrupt stacks | the kernel image |
 | space threads in the core | the kernel stack that NaN 24 sizes for threads running user code | the core reserve |
+| tasks of the core relaying the calls of an instance or a job in an isolated space | exactly their static bounds | the pool the cell of the instance or job is split from |
 | tasks in an isolated space | user stacks that the user-mode runtime draws with `draw` (requires [N23](22-nan.md#n23)) | the cell of the task's domain |
 | tasks without a static bound, in bundles for the nanos targets | 64 KiB at start, grown by the runtime (requires [N1](22-nan.md#n1)) | the cell of the task's domain |
 

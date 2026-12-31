@@ -1,0 +1,345 @@
+//! What the holder of an instance tells and counts: its reports to the driver, the marks and the pulse its watch reads, the steps its dispatcher waits for, and what its flight recorder takes.
+
+/// What the holder of an instance's domain tells and counts through: the driver's inputs for the incarnation `incarnation`, the marks of its watch and the pulse it reads, how long a handler call runs before the driver is told of it as slow, the steps it counts for the dispatcher with the signal of those finished, the monotonic clock, the instance's flight recorder when it has one, and the allocator of what it hands over.
+struct Telling {
+    reports: task::Sender[Input]
+    marks: task::Sender[Mark]
+    pulse: mem::Shared[Pulse]
+    slow_ns: u64
+    steps: mem::Shared[Steps]
+    finished: task::Sender[u64]
+    clock: sys::Clock
+    incarnation: u64
+    recorder: Option[Recorder]
+    alloc: mem::Alloc
+} Telling
+
+/// A system interface call the holder began: which, the monotonic time it did, and what the flight recorder takes of it.
+struct Began derives Copy {
+    call: SystemCall
+    time: u64
+    taken: Taken
+} Began
+
+/// The instance's flight recorder while it is armed.
+fn Telling.armed(self) -> Option[Recorder] {
+    return match first self.recorder {
+        Some(recorder) if recorder.is_armed() => Some(recorder.share())
+        else => None
+    }
+} Telling.armed
+
+/// The deadline of the call the dispatcher serves, which the steps of the holder run under.
+fn Telling.pace(self) -> Pace {
+    return Pace(deadline: self.steps.contents().deadline.load(), clock: self.clock)
+} Telling.pace
+
+/// Notes for the watch and in the flight recorder that the holder calls the system interface `call`.
+fn Telling.begin(self, call: SystemCall) -> Began fails task::Cancelled uses wait {
+    try await mark(self.marks, marked: Mark.Busy)
+    let began = Began(call: call, time: now(self.clock), taken: Taken.system(call, cause: os::Header.current().cause))
+    self.pulse.contents().begin(began.time)
+    match self.recorder {
+        Some(recorder) => recorder.begin(time: began.time, taken: Some(began.taken))
+        None => {
+        }
+    }
+    return began
+} Telling.begin
+
+/// Notes the end of the system interface call `began`.
+fn Telling.end(self, began: Began) fails task::Cancelled uses wait {
+    let ran_ns = now(self.clock).saturating_sub(began.time)
+    match self.recorder {
+        Some(recorder) => recorder.end(run_ns: ran_ns, taken: Some(began.taken))
+        None => {
+        }
+    }
+    try await self.returned(ran_ns, operation: began.call.name(), cause: began.taken.cause)
+    try await mark(self.marks, marked: Mark.Idle)
+} Telling.end
+
+/// Counts the handler call of the operation `operation` in work of the cause `cause`, which returned after `ran_ns`, telling the driver of it when it was slow.
+fn Telling.returned(self, ran_ns: u64, operation: text::Fixed[32], cause: u64) fails task::Cancelled uses wait {
+    self.pulse.contents().end(ran_ns)
+    if ran_ns >= self.slow_ns {
+        try await self.tell(report: Report.Slow(operation: operation, cause: cause, ns: ran_ns))
+    }
+} Telling.returned
+
+/// Notes for the watch and in the flight recorder that a step of the holder begins at `began`, on the call the dispatcher posted when one waits.
+fn Telling.begin_step(self, began: u64) {
+    self.pulse.contents().begin(began)
+    match self.recorder {
+        Some(recorder) => recorder.begin(time: began, taken: self.steps.contents().posted_taken())
+        None => {
+        }
+    }
+} Telling.begin_step
+
+/// Notes the end of the step begun at `began`, whose handler call took the input `taken`, none when no message waited; how long it ran.
+fn Telling.end_step(self, began: u64, taken: Option[Taken]) -> u64 fails task::Cancelled uses wait {
+    let ran_ns = now(self.clock).saturating_sub(began)
+    match self.recorder {
+        Some(recorder) => recorder.end(run_ns: ran_ns, taken)
+        None => {
+        }
+    }
+    match taken {
+        Some(input) => try await self.returned(ran_ns, operation: self.steps.contents().name_of(input.operation), cause: input.cause)
+        None => self.pulse.contents().rest()
+    }
+    return ran_ns
+} Telling.end_step
+
+/// Counts a finished step, signalling the dispatcher when it waits for that count.
+fn Telling.count_step(self) fails task::Cancelled uses wait {
+    let counts = self.steps.contents()
+    let done = counts.done.fetch_add(1).value_or(0) + 1
+    if counts.wanted.compare_swap(expected: done, replacement: 0).is_ok() {
+        match attempt await self.finished.send(done) {
+            Err(task::SendError.Cancelled(cancelled)) => fail cancelled
+            else => {
+            }
+        }
+    }
+} Telling.count_step
+
+/// Tells the driver `report`.
+fn Telling.tell(self, take report: Report) fails task::Cancelled uses wait {
+    try await tell(self.reports, incarnation: self.incarnation, take report)
+} Telling.tell
+
+/// The steps of an instance's holder: how many it began and finished, the count of finished steps the dispatcher waits for, 0 when it waits for none, the deadline they take while the dispatcher serves a call, `os::NO_DEADLINE` for none, the calls posted to the component until a step takes them, and the component's operations by number.
+struct Steps {
+    begun: core::atomic::AtomicU64
+    done: core::atomic::AtomicU64
+    wanted: core::atomic::AtomicU64
+    deadline: core::atomic::AtomicU64
+    posted: hw::SpinLock[Untaken]
+    operations: mem::List[OperationClass]
+} Steps
+
+/// No step yet of the holder of a component whose operations are `operations`.
+fn Steps.of(take operations: mem::List[OperationClass]) -> Steps {
+    return Steps(begun: core::atomic::AtomicU64.of(0), done: core::atomic::AtomicU64.of(0), wanted: core::atomic::AtomicU64.of(0), deadline: core::atomic::AtomicU64.of(os::NO_DEADLINE), posted: hw::SpinLock.of(Untaken(earlier: None, later: None)), operations: take operations)
+} Steps.of
+
+/// The name of the component's operation numbered `number`, cut to 32 bytes, empty when none has the number.
+fn Steps.name_of(self, number: u8) -> text::Fixed[32] {
+    var operation = text::Fixed[32].empty()
+    match self.operations.get(usize.widen(number)) {
+        Some(found) => push_cut(mut operation, name: found.name.as_str())
+        None => {
+        }
+    }
+    return operation
+} Steps.name_of
+
+/// The names of the component's operations by number, drawn through `alloc`.
+fn Steps.names(self, alloc: mem::Alloc) -> mem::List[text::String] {
+    var names = mem::List[text::String].empty(alloc)
+    for operation in self.operations {
+        mut names.push(text::String.of(operation.name.as_str(), alloc))
+    }
+    return names
+} Steps.names
+
+/// A call posted to the component: the header the step handling it gives, what the flight recorder takes of it, and the operation it calls, cut to 32 bytes, empty when its encoding names none.
+struct Posted derives Copy {
+    header: sys::Header
+    taken: Taken
+    operation: text::Fixed[32]
+} Posted
+
+/// The call `encoding`, sent with the header `sent`, as the component takes it under the header `carried`.
+fn Steps.posting(
+    self,
+    carried: sys::Header,
+    sent: os::Header,
+    encoding: Slice[u8],
+    request: bool,
+    alloc: mem::Alloc,
+    ) -> Posted {
+    let name = operation_of(encoding, alloc)
+    var operation = text::Fixed[32].empty()
+    push_cut(mut operation, name: name.as_str())
+    return Posted(header: carried, taken: Taken.encoded(sent, encoding, request, operation: operation_number(self.operations, name: name.as_str())), operation: operation)
+} Steps.posting
+
+/// The calls posted to the component that no step took yet: a call is posted once the one before it was replied to, which the step that handled that one may still have to take.
+struct Untaken derives Copy {
+    earlier: Option[Posted]
+    later: Option[Posted]
+} Untaken
+
+/// Holds `call` as the call posted to the component last.
+fn Steps.post(self, call: Posted) {
+    hw::without_irqs(fn(t: hw::IrqsDisabled) limits notrap {
+        self.posted.with(t, body: fn(mut held: Untaken) limits notrap, terminates, noalloc {
+            if held.earlier.is_none() {
+                held.earlier = Some(call)
+            } else {
+                held.later = Some(call)
+            }
+        })
+    })
+} Steps.post
+
+/// Withdraws the call posted last, unless a step took it.
+fn Steps.withdraw(self) {
+    hw::without_irqs(fn(t: hw::IrqsDisabled) limits notrap {
+        self.posted.with(t, body: fn(mut held: Untaken) limits notrap, terminates, noalloc {
+            if held.later.is_some() {
+                held.later = None
+            } else {
+                held.earlier = None
+            }
+        })
+    })
+} Steps.withdraw
+
+/// What the flight recorder takes of the call posted to the component, which the next step most likely handles; `None` when none is posted.
+fn Steps.posted_taken(self) -> Option[Taken] {
+    let posted = hw::without_irqs(fn(t: hw::IrqsDisabled) -> Option[Posted] limits notrap {
+        return self.posted.with(t, body: fn(mut held: Untaken) -> Option[Posted] limits notrap, terminates, noalloc {
+            return held.earlier
+        })
+    })
+    return match posted {
+        Some(call) => Some(call.taken)
+        None => None
+    }
+} Steps.posted_taken
+
+/// The call posted to the component first, which the step that handled `handled` takes when it is that call's, or when nothing tells what it handled; `None` when it is another message.
+fn Steps.claim(self, handled: Option[sys::Handled]) -> Option[Posted] {
+    return hw::without_irqs(fn(t: hw::IrqsDisabled) -> Option[Posted] limits notrap {
+        return self.posted.with(t, body: fn(mut held: Untaken) -> Option[Posted] limits notrap, terminates, noalloc {
+            let Some(call) = held.earlier else {
+                return None
+            }
+            match handled {
+                Some(given) => {
+                    if given.header != Some(call.header) {
+                        return None
+                    }
+                }
+                None => {
+                }
+            }
+            held = Untaken(earlier: held.later, later: None)
+            return Some(call)
+        })
+    })
+} Steps.claim
+
+/// The message a step handled: what the flight recorder takes of it, the account its work is charged to, `None` when it tells none, and whether it is the call posted to the component.
+struct Took derives Copy {
+    taken: Taken
+    account: Option[u32]
+    posted: bool
+} Took
+
+/// What the step `stepped` handled: the call posted to the component, or else a message that moved, its operation numbered by the name its encoding gives when the step told it.
+fn Steps.took(self, stepped: Stepped, alloc: mem::Alloc) -> Took {
+    let claimed = self.claim(stepped.handled)
+    let Some(handled) = stepped.handled else {
+        return match claimed {
+            Some(call) => Took(taken: call.taken, account: account_of(Some(call.header)), posted: true)
+            None => Took(taken: Taken.unknown(), account: None, posted: false)
+        }
+    }
+    let account = account_of(handled.header)
+    let operation = match stepped.encoded {
+        Some(bytes) => operation_number(self.operations, name: operation_of(bytes.view(), alloc).as_str())
+        None => u8.saturate(handled.operation)
+    }
+    let Some(call) = claimed else {
+        return Took(taken: Taken.moved(handled.header, operation), account: account, posted: false)
+    }
+    var taken = call.taken
+    taken.operation = operation
+    return Took(taken: taken, account: account, posted: true)
+} Steps.took
+
+/// The account the work of `header` is charged to.
+fn account_of(header: Option[sys::Header]) -> Option[u32] {
+    return match header {
+        Some(carried) => Some(os::Header.from_bits(carried.bytes).account)
+        None => None
+    }
+} account_of
+
+/// The account a handled message is charged to, `account`, when it is neither the running work's `own` nor the core's.
+fn charged_elsewhere(account: Option[u32], own: u32) -> Option[u32] {
+    return match first account {
+        Some(other) if other != own and other != 0 => Some(other)
+        else => None
+    }
+} charged_elsewhere
+
+/// Sends a report of the incarnation `incarnation` to the driver, which a driver that has stopped listening no longer needs.
+fn tell(reports: task::Sender[Input], incarnation: u64, take report: Report) fails task::Cancelled uses wait {
+    match attempt await reports.send(Input.Report(incarnation: incarnation, report: take report)) {
+        Err(task::SendError.Cancelled(cancelled)) => fail cancelled
+        else => {
+        }
+    }
+} tell
+
+fn mark(marks: task::Sender[Mark], take marked: Mark) fails task::Cancelled uses wait {
+    match attempt await marks.send(take marked) {
+        Err(task::SendError.Cancelled(cancelled)) => fail cancelled
+        else => {
+        }
+    }
+} mark
+
+/// The monotonic time in nanoseconds, 0 through a revoked clock.
+fn now(clock: sys::Clock) -> u64 {
+    return match attempt clock.elapsed_ns() {
+        Ok(ns) => ns
+        Err(_) => 0
+    }
+} now
+
+/// A handler call of another instance's message is charged to that instance's account; one of the running instance's own message, of the core's, or without a header, to the running instance.
+test handler_calls_go_to_the_account_their_message_names for charged_elsewhere {
+    let other = account_of(Some(os::Header.of_work(cause: 1, slot: 7).handled_by(3).carried()))
+    let own = account_of(Some(os::Header.of_work(cause: 1, slot: 3).carried()))
+    let core = account_of(Some(os::Header.of_work(cause: 1, slot: 0).carried()))
+    expect charged_elsewhere(other, own: 3) == Some(7)
+    expect charged_elsewhere(own, own: 3).is_none() and charged_elsewhere(core, own: 3).is_none()
+    expect charged_elsewhere(account_of(None), own: 3).is_none()
+} handler_calls_go_to_the_account_their_message_names
+
+/// A step takes the call posted when it handled that call, or when it tells nothing of what it handled; a message of another work leaves the call posted, and of two calls of one work, the step of the first takes the first though the second is posted by then.
+test steps_take_the_call_they_handled for Steps.took {
+    let alloc = testing::world().alloc
+    let steps = Steps.of(classes_of(sys::Wire[Counter].operations(alloc), alloc))
+    let work = os::Header.of_work(cause: 9, slot: 7).handled_by(3)
+    var adding = sys::Encoded.empty(alloc)
+    discard sys::Wire[Counter].add(mut adding, amount: 1)
+    let posted = steps.posting(carried: work.carried(), sent: os::Header.of_work(cause: 9, slot: 7), encoding: adding.bytes.view(), request: true, alloc)
+    steps.post(posted)
+    let moved = steps.took(Stepped(handled: Some(sys::Handled(header: Some(os::Header.of_work(cause: 4, slot: 3).carried()), operation: 1)), encoded: None), alloc)
+    let handled = steps.took(Stepped(handled: Some(sys::Handled(header: Some(work.carried()), operation: 0)), encoded: None), alloc)
+    var doubling = sys::Encoded.empty(alloc)
+    discard sys::Wire[Counter].add(mut doubling, amount: 0xFFFF_FFFF)
+    steps.post(posted)
+    steps.post(steps.posting(carried: work.carried(), sent: os::Header.of_work(cause: 9, slot: 7), encoding: doubling.bytes.view(), request: true, alloc))
+    let earlier = steps.took(Stepped(handled: Some(sys::Handled(header: Some(work.carried()), operation: 0)), encoded: None), alloc)
+    let later = steps.took(Stepped(handled: Some(sys::Handled(header: Some(work.carried()), operation: 0)), encoded: None), alloc)
+    steps.post(posted)
+    let untold = steps.took(Stepped(handled: None, encoded: None), alloc)
+    let unknown = steps.took(Stepped(handled: None, encoded: None), alloc)
+    steps.post(posted)
+    steps.withdraw()
+    let withdrawn = steps.took(Stepped(handled: None, encoded: None), alloc)
+    expect moved.taken.cause == 4 and moved.taken.size == 0 and moved.account == Some(3) and not moved.posted
+    expect handled.taken.cause == 9 and handled.taken.size > 0 and handled.account == Some(7) and handled.posted
+    expect earlier.posted and later.posted and earlier.taken.size == handled.taken.size and later.taken.size > earlier.taken.size
+    expect untold.taken.size == handled.taken.size and untold.account == Some(7) and not withdrawn.posted
+    expect unknown.taken.operation == UNKNOWN_OPERATION and unknown.account.is_none() and not unknown.posted
+} steps_take_the_call_they_handled

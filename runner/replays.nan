@@ -1,0 +1,446 @@
+//! What a holder has its component do on order between its messages, and calls the component handles alone: the replay of a call on a paused component, whose keyed tasks the holder keeps and whose messages its driver keeps, the inputs a revert gives, and the call of a fork.
+
+/// The request number a call handled alone is served under.
+const REPLAYED_REQUEST: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+/// A message a replay keeps, with the BLAKE3 of its encoding.
+struct KeptSent {
+    message: Delayed
+    blake3: ident::HashValue
+} KeptSent
+
+/// The messages a component sent itself while it handled a call: the call's own as held outputs, and as the driver keeps them, and those of other work, which wait again.
+struct Sorted {
+    outputs: mem::List[os::HeldOutput]
+    kept: mem::List[KeptSent]
+    others: mem::List[Delayed]
+} Sorted
+
+/// A call posted alone: what enters the component's intake, and what tells how it ended.
+struct Posting {
+    entering: Entering
+    answering: Answering
+} Posting
+
+/// What the task posting a call tells: whether the call could not be served, and the encoding of its reply, none for a one-way call or one postponed.
+struct Answering {
+    failed: mem::Shared[core::atomic::AtomicBool]
+    replies: task::Sender[Option[mem::Bytes]]
+} Answering
+
+/// Carries out every order waiting, the component quiescent, telling the driver what each gave; why the holder leaves the component when one has it hibernate or stop. The tasks posting the calls of replays are of `s`.
+fn Holder.carry_out[H: Stepping and Any](self, mut held: H, mut holding: Holding, s: task::Scope) -> Option[Leaving] fails nanos::InstanceError uses wait {
+    loop {
+        let Some(order) = self.orders.next() else {
+            return None
+        }
+        match order {
+            HolderOrder.Stop(hand: hand) => return Some(Leaving.Stop(hand: hand))
+            HolderOrder.Hibernate(idle: only_idle) => {
+                match try await self.hibernation(mut held, mut holding, only_idle) {
+                    Some(image) => return Some(Leaving.Hibernation(image: take image))
+                    None => try await self.telling.tell(report: Report.Hibernation(image: None))
+                }
+            }
+            HolderOrder.Replay(replay) => try await self.replay(mut held, mut holding, ordered: take replay, s)
+            else => try await self.adjust(mut held, mut holding, take order)
+        }
+    }
+} Holder.carry_out
+
+/// Carries out `order`, one that leaves the holder with the component and replays nothing.
+fn Holder.adjust[H: Stepping and Any](self, mut held: H, mut holding: Holding, take order: HolderOrder) fails nanos::InstanceError uses wait {
+    let telling = self.telling
+    match order {
+        HolderOrder.Snapshot(reply: reply) => {
+            discard attempt await reply.send(try await held.state(under: None, alloc: telling.alloc))
+        }
+        HolderOrder.Pause(done: done) => {
+            holding.paused = true
+            discard attempt await done.send(Ok(os::Outcome.Done))
+        }
+        HolderOrder.Resume => {
+            holding.paused = false
+        }
+        HolderOrder.SuspendAfter(ms: ms) => {
+            holding.suspend_ms = ms
+        }
+        HolderOrder.Pressure(level: level) => {
+            let pressing = try await telling.begin(call: SystemCall.Pressure)
+            try await mut held.pressure(level)
+            try await telling.end(pressing)
+            mut holding.ran(now(telling.clock))
+        }
+        HolderOrder.Health => {
+            let healthy = try await self.healthy(mut held)
+            mut holding.ran(now(telling.clock))
+            try await telling.tell(report: Report.Health(healthy: healthy))
+        }
+        HolderOrder.Release(staying: staying, done: done) => {
+            while holding.tasks.len() > staying {
+                try await mut held.start_held(mut holding.tasks.remove(staying))
+            }
+            discard attempt await done.send(Ok(os::Outcome.Done))
+        }
+        HolderOrder.Deliver(done: done) => {
+            let kept = holding.tasks.len() > 0
+            if kept {
+                try await mut held.start_held(mut holding.tasks.remove(0))
+            }
+            discard attempt await done.send(match kept {
+                true => Ok(os::Outcome.Done)
+                false => Err(os::ControlError.Missing)
+            })
+        }
+        HolderOrder.Discard(done: done) => {
+            try await drop_kept(mut held, mut holding)
+            discard attempt await done.send(Ok(os::Outcome.Done))
+        }
+        HolderOrder.Arm(bundle: bundle, period: period, tape: tape) => {
+            match telling.recorder {
+                Some(recorder) => try await recorder.arm(base: try await held.state(under: None, alloc: telling.alloc), bundle, period, take tape)
+                None => {
+                }
+            }
+        }
+        HolderOrder.Replay(_) or HolderOrder.Hibernate(idle: _) or HolderOrder.Stop(hand: _) => {
+        }
+    }
+} Holder.adjust
+
+/// Replays the call of `replay` on the paused component: its Views of `main` reach the branch of the replay in work of the call's cause, and its tape serves the replay's reads, until its handler returns. Before it, the messages the component sent itself that wait go to the driver, which has them wait again; after it, the keyed tasks its handler spawned are kept, and the messages it sent the component go to the driver to keep, with what the replay gave: `request.invalid-operand` when the replay's branch is no branch name, `port.stopped` when the call could not be served.
+fn Holder.replay[H: Stepping and Any](
+    self,
+    mut held: H,
+    mut holding: Holding,
+    take ordered: Replay,
+    s: task::Scope,
+    ) fails nanos::InstanceError uses wait {
+    let telling = self.telling
+    let alloc = telling.alloc
+    let Replay(call: call, header: header, branch: branch, redirect: redirect, recorded: recorded, tape: tape) = ordered
+    try await self.put_back(messages: try await self.waiting(mut held))
+    if not redirect.set(from: "main", to: Some(branch.as_str()), cause: Some(header.cause)) {
+        try await telling.tell(report: Report.Replayed(outcome: Err(os::ControlError.Invalid), kept: mem::List.empty(alloc)))
+        return
+    }
+    tape.replay(recorded)
+    let answered = try await self.handle_replayed(mut held, kept: holding.tasks, take call, header, recorded, s)
+    tape.pass()
+    discard redirect.set(from: "main", to: None, cause: None)
+    mut holding.ran(now(telling.clock))
+    let Some(reply) = answered else {
+        try await telling.tell(report: Report.Replayed(outcome: Err(os::ControlError.Stopped), kept: mem::List.empty(alloc)))
+        return
+    }
+    let Sorted(outputs: outputs, kept: kept, others: others) = try await self.sorted(mut held, cause: header.cause)
+    let spawns = try await keep_tasks(held, mut holding, alloc)
+    try await telling.tell(report: Report.Replayed(outcome: Ok(os::Replayed(reply: take reply, sent: take outputs, spawns: take spawns)), kept: take kept))
+    try await self.put_back(messages: take others)
+} Holder.replay
+
+/// Has the component handle `call` under `header`, posted from a task of `s`: calls the handlers of the messages its intake holds, starting the keyed tasks they spawn but those `kept` names, until one took the call, recording each handler call, and an armed flight recorder each message, the call with the reads `recorded` its handler was served. The encoding of its reply, none for a one-way call or one postponed; `None` when the call could not be served.
+fn Holder.handle_replayed[H: Stepping and Any](
+    self,
+    mut held: H,
+    kept: mem::List[u64],
+    take call: os::ForkCall,
+    header: os::Header,
+    recorded: os::Recorded,
+    s: task::Scope,
+    ) -> Option[Option[mem::Bytes]] fails nanos::InstanceError uses wait {
+    let telling = self.telling
+    let alloc = telling.alloc
+    let steps = telling.steps.contents()
+    let work = header.handled_by(os::Header.current().sender)
+    let posted = steps.posting(carried: work.carried(), sent: header, encoding: call.encoded.view(), request: false, alloc)
+    let failed = mem::Shared.of(core::atomic::AtomicBool.of(false), alloc)
+    let task::Channel(sender: replying, receiver: answers) = task::Channel[Option[mem::Bytes]].bounded(1, alloc)
+    steps.post(posted)
+    post_alone(self.inlet, posting: Posting(entering: entering_of(take call, own: false, work, alloc), answering: Answering(failed: failed.share(), replies: take replying)), orders: self.orders, s, alloc)
+    var receiver = answers
+    var reply: Option[Option[mem::Bytes]] = None
+    try await mark(telling.marks, marked: Mark.Busy)
+    loop {
+        discard try await held.waits(self.orders, bound: None, clock: telling.clock, exec: self.exec)
+        let began = now(telling.clock)
+        let armed = telling.armed()
+        let seq = next_input(armed)
+        telling.begin_step(began)
+        let Some(stepped) = try await mut held.step(Pace(deadline: os::NO_DEADLINE, clock: telling.clock), encoded: armed.is_some(), alloc) else {
+            discard try await telling.end_step(began, taken: None)
+            if failed.contents().load() {
+                break
+            }
+            continue
+        }
+        let took = steps.took(stepped, alloc)
+        var taken = took.taken
+        if took.posted {
+            let given = match try await mut receiver.receive() {
+                Some(found) => found
+                None => None
+            }
+            taken.flags.request = given.is_some()
+            reply = Some(take given)
+        }
+        try await record_input(armed, seq, hash: held.protocol(), take stepped, recorded: match took.posted {
+            true => recorded.copied(alloc)
+            false => os::Recorded.empty(alloc)
+        })
+        discard try await telling.end_step(began, taken: Some(taken))
+        if took.posted {
+            break
+        }
+        try await start_unkept(mut held, kept, alloc)
+    }
+    steps.withdraw()
+    try await mark(telling.marks, marked: Mark.Idle)
+    return reply
+} Holder.handle_replayed
+
+/// The number the next input of the armed flight recorder `armed` takes, 0 without one.
+fn next_input(armed: Option[Recorder]) -> u64 {
+    return match armed {
+        Some(recorder) => recorder.next_seq()
+        None => 0
+    }
+} next_input
+
+/// The call `call` entering a component's intake as work of the header `work`, a message the component may have sent itself when `own`.
+fn entering_of(take call: os::ForkCall, own: bool, work: os::Header, alloc: mem::Alloc) -> Entering {
+    let os::ForkCall(hash: hash, encoded: bytes) = call
+    return Entering(request: REPLAYED_REQUEST, hash: hash, encoded: sys::Encoded(bytes: take bytes, handles: mem::List.empty(alloc)), own: own, work: work)
+} entering_of
+
+/// Has the component behind `inlet` take the call of `posting` from a task of `s`, which tells how it ended once its handler returned, or that it could not be served, having the holder look for it through `orders`.
+fn post_alone[I: Inlet and Send](
+    inlet: I,
+    take posting: Posting,
+    orders: Orders,
+    s: task::Scope,
+    alloc: mem::Alloc,
+    ) {
+    let through = inlet.share()
+    let looking = orders.share()
+    discard s.spawn(fn[take through, take looking, take posting]() fails task::Cancelled uses wait limits stack 49_152 {
+        let Posting(entering: entering, answering: Answering(failed: failed, replies: replies)) = posting
+        let served = attempt await through.call(take entering, alloc)
+        if served.is_err() {
+            failed.contents().store(true)
+            looking.nudge()
+        }
+        discard attempt await replies.send(match served {
+            Ok(Some(encoded)) => replied(take encoded)
+            else => None
+        })
+    })
+} post_alone
+
+/// Has the component handle `entering` alone, posted from a task of a scope: the encoding of its reply, none for a one-way call or one postponed; `None` when the call could not be served.
+fn handle_alone[H: Stepping and Any, I: Inlet and Send](
+    mut held: H,
+    inlet: I,
+    take entering: Entering,
+    orders: Orders,
+    clock: sys::Clock,
+    exec: task::Executor,
+    alloc: mem::Alloc,
+    ) -> Option[Option[mem::Bytes]] fails nanos::InstanceError uses wait {
+    let failed = mem::Shared.of(core::atomic::AtomicBool.of(false), alloc)
+    let task::Channel(sender: replying, receiver: answered) = task::Channel[Option[mem::Bytes]].bounded(1, alloc)
+    var given = Some(Posting(entering: take entering, answering: Answering(failed: failed.share(), replies: take replying)))
+    try await task::scope(exec, body: fn[mut held, mut given](s: task::Scope) fails nanos::InstanceError uses wait {
+        let Some(posting) = mut given.extract() else {
+            return
+        }
+        post_alone(inlet, take posting, orders, s, alloc)
+        loop {
+            discard try await held.waits(orders, bound: None, clock, exec)
+            let stepped = try await mut held.step(Pace(deadline: os::NO_DEADLINE, clock: clock), encoded: false, alloc)
+            if stepped.is_some() or failed.contents().load() {
+                break
+            }
+        }
+    })
+    if failed.contents().load() {
+        return None
+    }
+    var receiver = answered
+    return match try await mut receiver.receive() {
+        Some(reply) => Some(take reply)
+        None => None
+    }
+} handle_alone
+
+/// Has the component handle each input of `inputs` in order before it resumes, as the old code of a revert, dropping the keyed tasks its handlers spawned; tells the driver before each which it replays, then how many it handled, an input its protocol does not decode left out. The driver has the messages its handlers sent it wait, but those a later input stands for.
+fn Holder.replay_inputs[H: Stepping and Any](self, mut held: H, take inputs: mem::List[os::RecordedInput]) fails nanos::InstanceError uses wait {
+    let telling = self.telling
+    let alloc = telling.alloc
+    var count: u64 = 0
+    var unmet = mem::List[Delayed].empty(alloc)
+    for input in take inputs {
+        let os::RecordedInput(seq: seq, hash: hash, encoded: encoded, recorded: _) = input
+        drop_met(mut unmet, encoded: encoded.view())
+        try await telling.tell(report: Report.Replaying(seq: seq))
+        telling.pulse.contents().begin(now(telling.clock))
+        let entering = entering_of(os::ForkCall(hash: hash, encoded: take encoded), own: true, work: os::Header.current(), alloc)
+        let handled = try await handle_alone(mut held, inlet: self.inlet, take entering, orders: self.orders, clock: telling.clock, exec: self.exec, alloc)
+        telling.pulse.contents().rest()
+        if handled.is_some() {
+            count += 1
+        }
+        let sent = try await self.waiting(mut held)
+        for message in take sent {
+            mut unmet.push(take message)
+        }
+        discard try await held_spawns(mut held, alloc)
+    }
+    try await telling.tell(report: Report.ReplayDone(replayed: count))
+    try await self.put_back(messages: take unmet)
+} Holder.replay_inputs
+
+/// Drops the first of `messages` whose encoding is `encoded`.
+fn drop_met(mut messages: mem::List[Delayed], encoded: Slice[u8]) {
+    match messages.position(fn(message: Delayed) => message.encoded.bytes.view() == encoded) {
+        Some(found) => {
+            discard mut messages.remove(found)
+        }
+        None => {
+        }
+    }
+} drop_met
+
+/// Has the driver keep `messages`, which the component sent itself, until they fall due again.
+fn Holder.put_back(self, take messages: mem::List[Delayed]) fails task::Cancelled uses wait {
+    if messages.len() == 0 {
+        return
+    }
+    try await self.telling.tell(report: Report.Waiting(messages: take messages))
+} Holder.put_back
+
+/// The messages the component sent itself that no handler ran for, taken from it: those of the cause `cause` apart from the others.
+fn Holder.sorted[H: Stepping and Any](self, mut held: H, cause: u64) -> Sorted fails nanos::InstanceError uses wait {
+    let alloc = self.telling.alloc
+    let now_ns = now(self.telling.clock)
+    var sorted = Sorted(outputs: mem::List.empty(alloc), kept: mem::List.empty(alloc), others: mem::List.empty(alloc))
+    loop {
+        let Some(sent) = try await mut held.take_sent(alloc) else {
+            return sorted
+        }
+        if sent.work.cause != cause {
+            mut sorted.others.push(take sent.due(held.protocol(), now_ns))
+            continue
+        }
+        let output = held_output(sent, operations: self.telling.steps.contents().operations, alloc)
+        let blake3 = ident::HashValue.of_content(output.encoded.view())
+        mut sorted.outputs.push(take output)
+        mut sorted.kept.push(KeptSent(message: take sent.due(held.protocol(), now_ns), blake3: blake3))
+    }
+} Holder.sorted
+
+/// Keeps the keyed tasks the component holds that `holding` does not keep yet, and gives their classes.
+fn keep_tasks[H: Stepping and Any](held: H, mut holding: Holding, alloc: mem::Alloc) -> mem::List[sys::Reversibility] fails nanos::InstanceError uses wait {
+    var classes = mem::List[sys::Reversibility].empty(alloc)
+    for spawned in try await held.held(alloc) {
+        if holding.tasks.position(fn(key: u64) => key == spawned.key).is_some() {
+            continue
+        }
+        mut holding.tasks.push(spawned.key)
+        mut classes.push(spawned.class)
+    }
+    return classes
+} keep_tasks
+
+/// The classes of the keyed tasks the component holds, each dropped before it starts.
+fn held_spawns[H: Stepping and Any](mut held: H, alloc: mem::Alloc) -> mem::List[sys::Reversibility] fails nanos::InstanceError uses wait {
+    var classes = mem::List[sys::Reversibility].empty(alloc)
+    for spawned in try await held.held(alloc) {
+        mut classes.push(spawned.class)
+        try await mut held.drop_held(spawned.key)
+    }
+    return classes
+} held_spawns
+
+/// The messages the component sent itself that no handler ran for, taken from it, each with the operation it calls and the class that operation declares.
+fn held_outputs[H: Stepping and Any](mut held: H, operations: mem::List[OperationClass], alloc: mem::Alloc) -> mem::List[os::HeldOutput] fails nanos::InstanceError uses wait {
+    var outputs = mem::List[os::HeldOutput].empty(alloc)
+    loop {
+        let Some(sent) = try await mut held.take_sent(alloc) else {
+            return outputs
+        }
+        mut outputs.push(held_output(sent, operations, alloc))
+    }
+} held_outputs
+
+/// The message `sent` as a held output: the operation it calls with its class among `operations`, its encoding, and the nanoseconds left before it would enter the intake.
+fn held_output(sent: Sending, operations: mem::List[OperationClass], alloc: mem::Alloc) -> os::HeldOutput {
+    let name = operation_of(sent.encoded.bytes.view(), alloc)
+    let class = match operations.position(fn(each: OperationClass) => each.name.as_str() == name.as_str()) {
+        Some(found) => operations[found].class
+        None => sys::Reversibility.Irreversible(emit: true, actuate: true, erase: true, spend: true)
+    }
+    return os::HeldOutput(operation: take name, class: class, encoded: copied(sent.encoded.bytes.view(), alloc), delay_ns: sent.delay_ns)
+} held_output
+
+/// The bytes of `encoded`, the reply to a request, none for a one-way call, which has none.
+fn replied(take encoded: sys::Encoded) -> Option[mem::Bytes] {
+    if encoded.bytes.len() == 0 {
+        return None
+    }
+    return Some(take encoded.bytes)
+} replied
+
+/// Runs a fork on the component `held`: calls its `resume` with `reason` when `forking` has it start, then has it handle once, one level deep, the call `forking` gives, if any, then asks its health once; tells who ran it the reply to its call, the messages its handler of that call, or else its start, sent it and the classes of the keyed tasks it spawned, none of which runs, its state once it handled its call, the clock reads and random words its call's handler took through its tape, whether that handler called another instance, and whether it could not be served its call, `port.malformed`, or is unhealthy.
+fn run_fork[H: Stepping and Any, I: Inlet and Send](
+    mut held: H,
+    inlet: I,
+    operations: mem::List[OperationClass],
+    take forking: ForkRun,
+    reason: sys::ResumeReason,
+    pulse: Pulse,
+    orders: Orders,
+    clock: sys::Clock,
+    exec: task::Executor,
+    alloc: mem::Alloc,
+    ) -> Ended fails nanos::InstanceError uses wait {
+    let ForkRun(starts: starts, call: call, own: own, reporting: reporting, tape: tape, reaching: reaching, served: served) = forking
+    var seen = os::Forked(state_bytes: 0, reply: None, sent: mem::List.empty(alloc), spawns: mem::List.empty(alloc), state: None, recorded: os::Recorded.empty(alloc), reached: false, fault: None)
+    if starts {
+        pulse.begin(now(clock))
+        try await mut held.resumed(reason)
+    }
+    match call {
+        Some(given) => {
+            discard try await held_outputs(mut held, operations, alloc)
+            discard try await held_spawns(mut held, alloc)
+            reaching.contents().store(false)
+            match served {
+                Some(reads) => tape.replay(reads)
+                None => tape.record()
+            }
+            pulse.begin(now(clock))
+            let Some(reply) = try await handle_alone(mut held, inlet, entering: entering_of(take given, own, work: os::Header.current(), alloc), orders, clock, exec, alloc) else {
+                pulse.rest()
+                discard attempt await reporting.send(unbuilt(text::Fixed[32].of("port.malformed"), alloc))
+                return Ended.Stopped
+            }
+            seen.reply = reply
+            seen.recorded = tape.recorded(alloc)
+            seen.reached = reaching.contents().load()
+            seen.state = Some(try await held.state(under: None, alloc))
+        }
+        None => {
+        }
+    }
+    seen.sent = try await held_outputs(mut held, operations, alloc)
+    seen.spawns = try await held_spawns(mut held, alloc)
+    pulse.begin(now(clock))
+    seen.fault = match try await mut held.health() {
+        sys::HealthReply.Healthy => None
+        sys::HealthReply.Unhealthy(why) => Some(os::ForkFault.Unhealthy(reason: text::String.of(why.as_str(), alloc)))
+    }
+    pulse.rest()
+    discard attempt await reporting.send(take seen)
+    return Ended.Stopped
+} run_fork

@@ -111,7 +111,7 @@ A component state type may implement the std interfaces below (requires [N1](22-
 | `Health` | `health()`, returning `Healthy` or `Unhealthy(reason)`, `reason` a text of at most 256 bytes | every 10 s of a [health window](14-changes.md#health-windows) or a [probation](10-code.md#probation) covering the instance, from its start, and when a [driver binding](15-devices.md#driver-instances) asks |
 | `Suspend` | `suspend()` and `wake()` | when [device power](15-devices.md#device-power) changes the power state of the instance's device |
 
-`resume` re-arms what the state requires: no keyed task survives a restart, a stop, a hibernation, a live update or an Env rebuild, and pending `after` messages survive all but a restart and a stop. A trap in `health` or an `Unhealthy` reply is a failed health check; an instance whose state does not implement `Health` passes every check it does not trap in.
+`resume` re-arms what the state requires: no keyed task survives a restart, a stop, a hibernation, a live update or an Env rebuild, and pending `after` messages survive all but a restart and a stop. A trap in `health` or an `Unhealthy` reply is a failed health check, and an instance in `failed` fails every check; an instance whose state does not implement `Health` passes every check it does not trap in, and so does a job. The runner takes no other action on a failed check.
 
 ### Handler limits
 
@@ -179,7 +179,7 @@ An instance is `converged` in `/live` when `running` or `hibernated`, or `stoppe
 
 ### Stopping
 
-1. The runner stops the intake: queued one-way messages are dropped, and queued requests fail with `port.server-stopped`. For a restart, the intake keeps its messages instead.
+1. The runner stops the intake: queued one-way messages are dropped, and queued requests fail with `port.server-stopped`. For a restart, the intake keeps its messages instead, but those the instance sent itself.
 2. It waits for the running handler call to return.
 3. It checkpoints a dirty checkpointed instance.
 4. It cancels the keyed tasks with acknowledgement. When they have not all ended within 5 s, it abandons the domain from outside (requires [N2](22-nan.md#n2)).
@@ -191,7 +191,7 @@ When a trap, a CPU exception ([faults](04-kernel.md#faults)) or a handler limit 
 
 1. The domain is settled, after [cut-off](15-devices.md#reset) for a driver.
 2. The runner discards the interrupted handler call's held effects. When a handler call was running, its message becomes a [dead letter](#dead-letters).
-3. It fails pending requests with `port.server-stopped`, or `device.reset` for a driver ([reset](15-devices.md#reset)), drops received capabilities and releases resources. The intake keeps its messages.
+3. It fails pending requests with `port.server-stopped`, or `device.reset` for a driver ([reset](15-devices.md#reset)), drops received capabilities and releases resources. The intake keeps its messages, but those the instance sent itself.
 4. It emits `instance.trapped` with the trap kind (NaN's `trap.*`, `fault.integrity` or `instance.handler-limit`) and arms the instance's [flight recorder](17-observability.md#flight-recorders).
 5. It applies the restart policy.
 
@@ -221,7 +221,7 @@ An instance that ends by an abandonment and is not restarted enters `failed`: it
 
 ### Checkpoints
 
-A **checkpoint** is the state's `mem::wire` encoding, taken at quiescence and committed to `/state/<moniker>/checkpoint/<n>` as a `Checkpoint` record. An encoding larger than 1 MiB (`Durability.max_bytes`) fails the checkpoint with `instance.checkpoint-too-large`, and a failed commit fails it with the commit's failure: the runner emits `instance.checkpoint-failed`, the instance is dirty, and the previous checkpoint stays the latest. A crash loses at most the state changes of one epoch. The store keeps the last 3 checkpoints of each instance.
+A **checkpoint** is the state's `mem::wire` encoding, taken at quiescence and committed to `/state/<moniker>/checkpoint/<n>` as a `Checkpoint` record. An encoding larger than 1 MiB (`Durability.max_bytes`) fails the checkpoint with `instance.checkpoint-too-large`, and a failed commit fails it with the commit's failure: the runner emits `instance.checkpoint-failed`, the instance is dirty, and the previous checkpoint stays the latest. A state whose encoding is that of its incarnation's last checkpoint is not committed again. A crash loses at most the state changes of one epoch. The store keeps the last 3 checkpoints of each instance.
 
 | Field | Type | Meaning |
 | --- | --- | --- |
@@ -248,7 +248,7 @@ The message a handler call was handling when its domain was abandoned is deliver
 | `header` | `Array[u8, 24]` | the message's [header](07-communication.md#headers) |
 | `sender` | `Option[Moniker]` | the sending instance, none for the core |
 | `operation` | `text::String` | the operation's name |
-| `message` | `Option[mem::Bytes]` | its `mem::wire` encoding, present when it arrived encoded or the flight recorder was armed |
+| `message` | `Option[mem::Bytes]` | its `mem::wire` encoding, present when it holds at most 16 KiB, or at most 1 MiB while the [flight recorder](17-observability.md#flight-recorders) was armed |
 | `kind` | `text::String` | the trap kind |
 | `report` | `text::String` | the trap report ([NaN 11 §Trap reports](https://github.com/nan-language/nan/blob/main/docs/spec/11-errors-domains.md#trap-reports)) or the [fault](04-kernel.md#faults) report |
 | `redeliveries` | `mem::List[Redelivery]` | each redelivery, `Redelivery {cause: Cause, outcome}`, its `outcome` `handled` or the `seq` of the dead letter it became |
@@ -330,7 +330,7 @@ A field whose grant is absent denies every operation (requires [N65](22-nan.md#n
 | `commit` | `Option[CommitId]` | the commit on `branch` |
 | `commit_failure` | `Option[text::String]` | the code of a failed merge or transaction |
 | `seed` | `Option[u64]` | the serial executor's seed |
-| `started`, `ended` | `WallTime` | |
+| `started`, `ended` | `WallTime` | the same for a run refused before `main` ran |
 | `cpu_ns` | `u64` | CPU time charged to the job's account |
 
 `Cancelled` gives its reason: `cancel`, `deadline`, `freeze` or `stop`. When the machine stops while a job runs, the runner records `Interrupted` at the next boot. After `keep_h` hours the job's moniker is free.

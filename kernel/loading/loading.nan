@@ -21,7 +21,7 @@ struct Loads {
     orders: task::Sender[LoadOrder]
 } Loads
 
-/// What the core does with a bundle: load the image of the bundle of code hash `code`, unless it is loaded, and tell `loaded` of a load of it and the number its bundle is kept under, or the code of the failure; let go of the bundle kept under `number` for one of its users; or carry out an order of the registries.
+/// What the core does with a bundle: load the image of the bundle of code hash `code`, unless it is loaded, and tell `loaded` of it, or of the code of the failure; let go of the bundle kept under `number` for one of its users; or carry out an order of the registries.
 pkg enum LoadOrder {
     Load(image: mem::Bytes, code: ident::HashValue, loaded: task::Sender[Result[Loaded, text::Fixed[32]]])
     Unload(number: u64)
@@ -42,10 +42,10 @@ pkg fn Channels.of(room: usize, alloc: mem::Alloc) -> Channels {
     return Channels(loads: take loads, load_orders: take load_orders, registered: take registered, registry_orders: take registry_orders)
 } Channels.of
 
-/// A bundle the core loaded: the number it is kept under and a load of it.
+/// A bundle the core loaded for a job or an instance: a load of it, and the sender whose release, by the job or instance or by the abandonment of its domain, has the core let go of the bundle for it.
 pkg struct Loaded {
-    number: u64
     load: sys::load::Load
+    using: task::Sender[Unit]
 } Loaded
 
 /// A bundle the core keeps loaded, under its number: its code hash, the jobs and instances using it, whether a hold of its contributions keeps it, the entries it adds to `drivers`, and its bundle.
@@ -94,9 +94,10 @@ pkg fn load_bundles(
     ) fails task::Cancelled uses wait {
     let task::Channel(sender: merging, receiver: merged) = task::Channel[LoadOrder].bounded(1, alloc)
     let carried = merging.split()
-    var given = Some(Merging(orders: take orders, registrations: take registrations, merging: take merging, carried: take carried, merged: take merged, loader: take loader))
+    let freeing = merging.split()
+    var given = Some(Merging(orders: take orders, registrations: take registrations, merging: take merging, carried: take carried, freeing: take freeing, merged: take merged, loader: take loader))
     try await task::scope(exec, body: fn[mut given](s: task::Scope) fails task::Cancelled uses wait {
-        let Some(Merging(orders: loads, registrations: registered, merging: into_loads, carried: into_registered, merged: all_orders, loader: owned)) = mut given.extract() else {
+        let Some(Merging(orders: loads, registrations: registered, merging: into_loads, carried: into_registered, freeing: freed, merged: all_orders, loader: owned)) = mut given.extract() else {
             return
         }
         discard s.spawn(fn[take loads, take into_loads]() fails task::Cancelled uses wait limits stack 4_096 {
@@ -109,16 +110,17 @@ pkg fn load_bundles(
                 return LoadOrder.Registry(take order)
             })
         })
-        try await serve_loads(take all_orders, loader: take owned, rings, alloc)
+        try await serve_loads(s, orders: take all_orders, take freed, loader: take owned, rings, alloc)
     })
 } load_bundles
 
-/// What the tasks of `load_bundles` take: the orders of loading and of the registries, the sending ends merging them, the merged orders, and the loader.
+/// What the tasks of `load_bundles` take: the orders of loading and of the registries, the sending ends merging them and that of the loads let go, the merged orders, and the loader.
 struct Merging {
     orders: task::Receiver[LoadOrder]
     registrations: task::Receiver[devices::RegistryOrder]
     merging: task::Sender[LoadOrder]
     carried: task::Sender[LoadOrder]
+    freeing: task::Sender[LoadOrder]
     merged: task::Receiver[LoadOrder]
     loader: sys::load::Loader
 } Merging
@@ -139,8 +141,15 @@ fn forward[O: Send](take orders: task::Receiver[O], take into: task::Sender[Load
     }
 } forward
 
-/// Carries out the orders `orders` takes through `loader`, reclaiming after each the placements nothing uses any more, then unloads the bundles it keeps and retires the placements of previews.
-fn serve_loads(take orders: task::Receiver[LoadOrder], take loader: sys::load::Loader, rings: rings::Rings, alloc: mem::Alloc) fails task::Cancelled uses wait {
+/// Carries out the orders `orders` takes through `loader`, reclaiming after each the placements nothing uses any more, then unloads the bundles it keeps and retires the placements of previews; a task of `s` for each job and instance using a bundle orders through `freed` that the core let go of it.
+fn serve_loads(
+    s: task::Scope,
+    take orders: task::Receiver[LoadOrder],
+    take freed: task::Sender[LoadOrder],
+    take loader: sys::load::Loader,
+    rings: rings::Rings,
+    alloc: mem::Alloc,
+    ) fails task::Cancelled uses wait {
     var kept = mem::List[Kept].empty(alloc)
     defer unload_all(take kept)
     var previewed = mem::List[Placed].empty(alloc)
@@ -153,18 +162,24 @@ fn serve_loads(take orders: task::Receiver[LoadOrder], take loader: sys::load::L
         }
         match order {
             LoadOrder.Load(image: image, code: code, loaded: loaded) => {
-                var outcome: Result[Loaded, text::Fixed[32]] = Err(text::Fixed[32].of("code.malformed"))
-                match kept.position(fn(held: Kept) => held.code == code) {
-                    Some(at) => {
-                        kept[at].users += 1
-                        outcome = Ok(Loaded(number: kept[at].number, load: kept[at].bundle.share()))
+                var outcome: Result[Unit, text::Fixed[32]] = Ok(Unit)
+                if kept.position(fn(held: Kept) => held.code == code).is_none() {
+                    next += 1
+                    outcome = loaded_bundle(loader, image: image.view(), code, number: next, held: false, mut kept, mut previewed, rings, alloc)
+                }
+                match outcome {
+                    Ok(_) => {
                     }
-                    None => {
-                        next += 1
-                        outcome = loaded_bundle(loader, image: image.view(), code, number: next, held: false, mut kept, mut previewed, rings, alloc)
+                    Err(failure) => {
+                        discard attempt await loaded.send(Err(failure))
+                        continue
                     }
                 }
-                discard attempt await loaded.send(take outcome)
+                let Some(at) = kept.position(fn(held: Kept) => held.code == code) else {
+                    continue
+                }
+                kept[at].users += 1
+                discard attempt await loaded.send(Ok(Loaded(load: kept[at].bundle.share(), using: used(s, number: kept[at].number, freed, alloc))))
             }
             LoadOrder.Unload(number: number) => {
                 let Some(at) = kept.position(fn(held: Kept) => held.number == number) else {
@@ -184,13 +199,7 @@ fn serve_loads(take orders: task::Receiver[LoadOrder], take loader: sys::load::L
                     }
                     None => {
                         next += 1
-                        match loaded_bundle(loader, image: image.view(), code, number: next, held: true, mut kept, mut previewed, rings, alloc) {
-                            Ok(_) => {
-                            }
-                            Err(failure) => {
-                                outcome = Err(failure)
-                            }
-                        }
+                        outcome = loaded_bundle(loader, image: image.view(), code, number: next, held: true, mut kept, mut previewed, rings, alloc)
                     }
                 }
                 discard attempt await done.send(outcome)
@@ -220,6 +229,18 @@ fn serve_loads(take orders: task::Receiver[LoadOrder], take loader: sys::load::L
     }
 } serve_loads
 
+/// The sender whose release has a task of `s` order through `freed` that the core let go of the bundle kept under `number` for one of its users.
+fn used(s: task::Scope, number: u64, freed: task::Sender[LoadOrder], alloc: mem::Alloc) -> task::Sender[Unit] {
+    let task::Channel(sender: using, receiver: released) = task::Channel[Unit].bounded(1, alloc)
+    let ordering = freed.split()
+    discard s.spawn(fn[take released, take ordering]() fails task::Cancelled uses wait limits stack 4_096 {
+        var receiver = released
+        discard try await mut receiver.receive()
+        discard attempt await ordering.send(LoadOrder.Unload(number: number))
+    })
+    return using
+} used
+
 /// Unloads the bundle kept at `at` once no job, instance or hold uses it, recording `code.unloaded` in `rings`.
 fn unload_unused(mut kept: mem::List[Kept], at: usize, rings: rings::Rings) {
     if kept[at].users > 0 or kept[at].held {
@@ -230,7 +251,7 @@ fn unload_unused(mut kept: mem::List[Kept], at: usize, rings: rings::Rings) {
     runner::Journal.record(rings, slot: 0, cause: 0, event: runner::Event.Unloaded(code: code, space: os::Space.Shared.label()))
 } unload_unused
 
-/// Loads the bundle of code hash `code` whose image is `image` through `loader`, from the placement a preview kept in `previewed` when there is one, keeping it in `kept` under `number` for one user or, when `held`, for the hold of its contributions, and recording `code.loaded` in `rings`; gives a load of it, or the code of the failure.
+/// Loads the bundle of code hash `code` whose image is `image` through `loader`, from the placement a preview kept in `previewed` when there is one, keeping it in `kept` under `number`, for the hold of its contributions when `held`, and recording `code.loaded` in `rings`; the code of the failure.
 fn loaded_bundle(
     loader: sys::load::Loader,
     image: Slice[u8],
@@ -241,7 +262,7 @@ fn loaded_bundle(
     mut previewed: mem::List[Placed],
     rings: rings::Rings,
     alloc: mem::Alloc,
-    ) -> Result[Loaded, text::Fixed[32]] {
+    ) -> Result[Unit, text::Fixed[32]] {
     let placed = match previewed.position(fn(each: Placed) => each.code == code) {
         Some(at) => mut previewed.remove(at)
         None => match placement(loader, image, code, alloc) {
@@ -254,14 +275,9 @@ fn loaded_bundle(
         Ok(published) => published
         Err(failed) => return Err(load_code(failed))
     }
-    let load = bundle.share()
-    let users: u64 = match held {
-        true => 0
-        false => 1
-    }
-    mut kept.push(Kept(number: number, code: code, users: users, held: held, drivers: take drivers, bundle: take bundle))
+    mut kept.push(Kept(number: number, code: code, users: 0, held: held, drivers: take drivers, bundle: take bundle))
     runner::Journal.record(rings, slot: 0, cause: 0, event: runner::Event.Loaded(code: code, bytes: u64.widen(image.len()), space: os::Space.Shared.label()))
-    return Ok(Loaded(number: number, load: take load))
+    return Ok(Unit)
 } loaded_bundle
 
 /// The placement of the bundle of code hash `code` whose image is `image`, with the entries it adds to `drivers`, each from that bundle, of provenance `agent` until its holder gives the bundle's.
@@ -458,12 +474,12 @@ pkg fn Loading.run_job(
     exec: task::Executor,
     alloc: mem::Alloc,
     ) -> os::JobOutcome fails task::Cancelled uses wait {
-    let Held(orders: orders, number: number, load: load) = match try await self.loaded(take image, code, alloc) {
-        Ok(held) => held
+    let Loaded(load: load, using: using) = match try await self.loaded(take image, code, alloc) {
+        Ok(given) => given
         Err(failure) => return failed_job(failure.as_str(), alloc)
     }
     let ran = attempt await nanos::run(load, take world, take input, domain, exec, alloc)
-    discard attempt await orders.send(LoadOrder.Unload(number: number))
+    discard using
     return match ran {
         Ok(ended) => job_outcome(take ended, alloc)
         Err(nanos::RunError.NoJob) => failed_job("code.malformed", alloc)
@@ -495,8 +511,8 @@ pkg fn Loading.host(
     let alloc = world.alloc
     var hosted = hosting
     defer take hosted.close()
-    let Held(orders: orders, number: number, load: load) = match try await self.loaded(take image, code, alloc) {
-        Ok(held) => held
+    let Loaded(load: load, using: using) = match try await self.loaded(take image, code, alloc) {
+        Ok(found) => found
         Err(failure) => return Ok(runner::Ended.Unloadable(code: failure))
     }
     let checkpoint = mut hosted.take_checkpoint()
@@ -511,7 +527,7 @@ pkg fn Loading.host(
         }
         return try await runner::Hosting.run(take taken, take instance)
     })
-    discard attempt await orders.send(LoadOrder.Unload(number: number))
+    discard using
     release(take given)
     return match held {
         Ok(Some(ended)) => ended
@@ -529,15 +545,8 @@ fn release(take unheld: Option[runner::Hosting]) {
     }
 } release
 
-/// A bundle the core loaded for a job or an instance: where the orders of loading go, the number the core keeps it under, and a load of it.
-struct Held {
-    orders: task::Sender[LoadOrder]
-    number: u64
-    load: sys::load::Load
-} Held
-
 /// Has the core load the image `image` of the bundle of code hash `code` unless it is loaded, giving the bundle it keeps, or the code of the failure.
-fn Loading.loaded(self, take image: mem::Bytes, code: ident::HashValue, alloc: mem::Alloc) -> Result[Held, text::Fixed[32]] fails task::Cancelled uses wait {
+fn Loading.loaded(self, take image: mem::Bytes, code: ident::HashValue, alloc: mem::Alloc) -> Result[Loaded, text::Fixed[32]] fails task::Cancelled uses wait {
     let Some(orders) = sys::reach(self, body: fn(state: Loads, record: u8) => state.orders.split()) else {
         return Err(text::Fixed[32].of("port.revoked"))
     }
@@ -552,11 +561,7 @@ fn Loading.loaded(self, take image: mem::Bytes, code: ident::HashValue, alloc: m
     let Some(replied) = try await mut receiver.receive() else {
         return Err(text::Fixed[32].of("port.server-stopped"))
     }
-    let Loaded(number: number, load: load) = match replied {
-        Ok(given) => given
-        Err(failure) => return Err(failure)
-    }
-    return Ok(Held(orders: take orders, number: number, load: take load))
+    return replied
 } Loading.loaded
 
 /// A job's failure with the code `code`.

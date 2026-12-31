@@ -15,7 +15,7 @@ const CODE_GRANT: u64 = 0xFFFF_FFFF_FFFF_FFFC
 /// A job as its driver holds it: what its order gave of its specification, when its latest run started, whether its next run is prepared, a View of the branch its latest run writes to, the View of `/sys/code` its runs read its bundle's image through, `None` while `store` has no endpoint, why the runner cancelled its latest run, whether it has ended for good, its entry as its preparation read it, and the seed of the serial executor of its latest run.
 struct Job {
     order: os::JobOrder
-    started: ident::WallTime
+    started: Option[ident::WallTime]
     prepared: bool
     writing: Option[store::service::View]
     code: Option[store::service::View]
@@ -47,9 +47,10 @@ struct JobCreation {
     paying: Option[u64]
 } JobCreation
 
-/// What the task of a job's run takes: the isolated space it runs in, none when it runs in the shared space, a View of `/sys/code` reading the image of the bundle of code hash `bundle`, `None` while `store` has no endpoint, the encoding of its input and its world.
+/// What the task of a job's run takes: the isolated space it runs in, none when it runs in the shared space, the sender the core holds until that space has let go of it, a View of `/sys/code` reading the image of the bundle of code hash `bundle`, `None` while `store` has no endpoint, the encoding of its input and its world.
 struct JobLaunch {
     space: Option[Isolation]
+    staying: task::Sender[Unit]
     code: Option[store::service::View]
     bundle: ident::HashValue
     input: mem::Bytes
@@ -91,7 +92,7 @@ fn Directory.create_job(
         return Err(os::ControlError.BudgetSpent)
     }
     mut self.limit(moniker, spec, paying)
-    let job = Job(order: take order.into_contents(), started: ident::WallTime(utc_ns: 0, uncertainty_ns: 0), prepared: false, writing: None, code: None, cancelled: None, over: false, entry: JobEntry(host: false, provenance: os::Provenance.Vendor, shared: true, base: false), seed: None)
+    let job = Job(order: take order.into_contents(), started: None, prepared: false, writing: None, code: None, cancelled: None, over: false, entry: JobEntry(host: false, provenance: os::Provenance.Vendor, shared: true, base: false), seed: None)
     discard mut self.jobs.insert(ident::Moniker(text: moniker.text))
     discard mut self.slots.insert(slot, value: ident::Moniker(text: moniker.text))
     let task::Channel(sender: _, receiver: calls) = task::Channel[os::Call].bounded(1, alloc)
@@ -291,7 +292,7 @@ fn Driver.job_ready(mut self, take prepared: Prepared) -> bool {
         return false
     }
     var ready = take job.into_contents()
-    let redirected = self.minted.redirect.set(from: ready.order.branch.as_str(), to: Some(job_branch(ident::Moniker(text: self.moniker.text), alloc: self.alloc).as_str()))
+    let redirected = self.minted.redirect.set(from: ready.order.branch.as_str(), to: Some(job_branch(ident::Moniker(text: self.moniker.text), alloc: self.alloc).as_str()), cause: None)
     if redirected {
         ready.prepared = true
         ready.writing = Some(writing)
@@ -316,7 +317,7 @@ fn Driver.take_run(mut self, started: ident::WallTime, space: Option[Isolation])
             false => mut input.append(running.order.input.view())
         }
         launching = Some(mem::Heap.of(self.alloc).boxed(JobRun(code: running.code, bundle: self.spec.bundle, input: take input, deadline_s: running.order.deadline_s, space: space)))
-        running.started = started
+        running.started = Some(started)
         running.prepared = false
     }
     self.job = Some(mem::Heap.of(self.alloc).boxed(take running))
@@ -524,12 +525,36 @@ fn commit_writes(view: store::service::View, take writes: mem::List[store::Write
     }
 } commit_writes
 
-/// Runs the job's `main` `ready` launches under `header` on a task of `s`, through `exec` and `alloc` in a domain run of `abandoner`, on `world`, from the image of its bundle and the encoding of its input; then reads the CPU time its account was charged through `marks`, ends its watch, and tells its driver how it ended. A task of `s` tells the driver when the run's deadline passes.
+/// Runs the job through `components`, its `main` in a domain run of `domain` through `exec` and `alloc`, once the image of its bundle is read.
+fn JobLaunch.run[C: Components](
+    take self,
+    components: C,
+    domain: sys::Abandoner,
+    exec: task::Executor,
+    alloc: mem::Alloc,
+    ) -> os::JobOutcome fails task::Cancelled uses wait {
+    let JobLaunch(space: space, staying: staying, code: code, bundle: bundle, input: input, world: world) = self
+    var image: Option[mem::Bytes] = None
+    if not components.base_job(bundle) {
+        let Some(view) = code else {
+            return os::JobOutcome.Failed(text: text::String.of("port.server-stopped", alloc))
+        }
+        image = Some(match try await read_image(view, bundle, alloc) {
+            Ok(read) => read
+            Err(failure) => return os::JobOutcome.Failed(text: text::String.of(failure.as_str(), alloc))
+        })
+    }
+    return try await components.run_job(take image, code: bundle, take input, take world, space, take staying, domain, exec, alloc)
+} JobLaunch.run
+
+/// Runs the job's `main` `ready` launches under `header` on a task of `s`, through `exec` and `alloc` in a domain run of `abandoner`, on `world`, from the image of its bundle and the encoding of its input, from a domain of the core's own, so that a cell without room for them ends the run alone, the core holding `staying` while an isolated space runs it; once nothing holds the sender of `left`, reads the CPU time its account was charged through `marks`, ends its watch, and tells its driver how it ended. A task of `s` tells the driver when the run's deadline passes.
 fn Shared.launch_job(
     self,
     s: task::Scope,
     take ready: mem::Box[JobRun],
     take world: nanos::World,
+    take staying: task::Sender[Unit],
+    take left: task::Receiver[Unit],
     exec: task::Executor,
     alloc: mem::Alloc,
     take abandoner: mem::Shared[sys::Abandoner],
@@ -539,12 +564,12 @@ fn Shared.launch_job(
     header: os::Header,
     ) {
     let JobRun(code: reading, bundle: hash, input: input, deadline_s: deadline_s, space: space) = take ready.into_contents()
-    let launch = JobLaunch(space: space, code: reading, bundle: hash, input: take input, world: take world)
+    let launch = JobLaunch(space: space, staying: take staying, code: reading, bundle: hash, input: take input, world: take world)
     let components = self.components
-    let own = self.config.alloc
+    let config = self.config
     match deadline_s {
         Some(seconds) => {
-            let clock = self.config.clock
+            let clock = config.clock
             let overdue = ended.split()
             discard s.spawn(fn[take overdue]() fails task::Cancelled uses wait limits stack 4_096 {
                 try await clock.sleep_ns(u64.widen(seconds) * 1_000_000_000)
@@ -554,26 +579,24 @@ fn Shared.launch_job(
         None => {
         }
     }
-    discard s.spawn(fn[take launch, take abandoner, take marks, take ended]() fails task::Cancelled uses wait limits stack 32_768 {
+    discard s.spawn(fn[take launch, take left, take abandoner, take marks, take ended]() fails task::Cancelled uses wait limits stack 32_768 {
         var given = Some(take launch)
-        let outcome = try await sys::run_headed(header.carried(), body: fn[mut given]() -> os::JobOutcome fails task::Cancelled uses wait {
-            let Some(JobLaunch(space: isolating, code: code, bundle: bundle, input: encoded, world: granted)) = mut given.extract() else {
-                return os::JobOutcome.Interrupted
-            }
-            var image: Option[mem::Bytes] = None
-            if not components.base_job(bundle) {
-                let Some(view) = code else {
-                    return os::JobOutcome.Failed(text: text::String.of("port.server-stopped", alloc))
+        let ran = try await sys::Domain.run(fn[take given, take abandoner]() -> os::JobOutcome fails task::Cancelled uses wait limits stack 32_768 {
+            var launching = given
+            return try await sys::run_headed(header.carried(), body: fn[mut launching]() -> os::JobOutcome fails task::Cancelled uses wait {
+                let Some(launched) = mut launching.extract() else {
+                    return os::JobOutcome.Interrupted
                 }
-                image = Some(match try await read_image(view, bundle, alloc) {
-                    Ok(read) => read
-                    Err(failure) => return os::JobOutcome.Failed(text: text::String.of(failure.as_str(), alloc))
-                })
-            }
-            return try await components.run_job(take image, code: bundle, input: take encoded, world: take granted, space: isolating, domain: abandoner.contents(), exec, alloc)
-        })
+                return try await take launched.run(components, domain: abandoner.contents(), exec, alloc)
+            })
+        }, exec: config.exec, alloc)
+        try await let_go(take left, clock: config.clock)
+        let outcome = match ran {
+            Ok(result) => result
+            Err(trap) => os::JobOutcome.Trapped(text: fault_report(trap, alloc: config.alloc))
+        }
         var cpu_ns: u64 = 0
-        let task::Channel(sender: reply, receiver: read) = task::Channel[os::Gauge].bounded(1, alloc: own)
+        let task::Channel(sender: reply, receiver: read) = task::Channel[os::Gauge].bounded(1, alloc: config.alloc)
         match attempt await marks.send(Mark.Read(reply: take reply)) {
             Ok(_) => {
                 var receiver = read
@@ -640,7 +663,7 @@ fn Shared.job_ended[J: Journal](
     try await self.tell_released(driver)
     let alloc = self.config.alloc
     var branch = text::String.empty(alloc)
-    var started = ident::WallTime(utc_ns: 0, uncertainty_ns: 0)
+    var started: Option[ident::WallTime] = None
     var cancelled: Option[text::Fixed[16]] = None
     var writing: Option[store::service::View] = None
     var host = false
@@ -703,7 +726,7 @@ fn Shared.job_ended[J: Journal](
     discard s.spawn(fn[take ended, take moniker, take inputs]() fails task::Cancelled uses wait limits stack 32_768 {
         let Concluded(commit: commit, failure: failure) = try await concluded(roots, writing, moniker, returned, until: hours_after(ended_at, hours: keep_h), alloc)
         let kind = outcome_name(ended)
-        let result = os::JobResult(outcome: take ended, status: status, commit: commit, commit_failure: take failure, seed: seed, started: started, ended: ended_at, cpu_ns: cpu_ns)
+        let result = os::JobResult(outcome: take ended, status: status, commit: commit, commit_failure: take failure, seed: seed, started: started.value_or(ended_at), ended: ended_at, cpu_ns: cpu_ns)
         match states {
             Some(state) => {
                 var bytes = mem::Bytes.empty(alloc)

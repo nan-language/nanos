@@ -71,25 +71,23 @@ fn Driver.order_hibernation(mut self, take done: task::Sender[Result[os::Outcome
     self.hibernating = Some(take done)
     self.hibernation_ordered = false
     self.hibernation_idle = only_idle
-    try await mut self.hibernate_holder()
+    mut self.hibernate_holder()
 } Driver.order_hibernation
 
-/// Hands the hibernation waiting to the holder of the running domain once no call is outstanding.
-fn Driver.hibernate_holder(mut self) fails task::Cancelled uses wait {
+/// Hands the hibernation waiting to the holder of the running domain once no call is outstanding, again at the next delivery when its order finds no place.
+fn Driver.hibernate_holder(mut self) {
     if self.hibernation_ordered or self.hibernating.is_none() {
         return
     }
     let Some(domain) = self.domain else {
         return
     }
-    if domain.outstanding.is_some() {
-        return
+    if domain.outstanding.is_none() {
+        self.hibernation_ordered = domain.orders.give(HolderOrder.Hibernate(idle: self.hibernation_idle)).is_none()
     }
-    self.hibernation_ordered = true
-    try await self.hold_order(HolderOrder.Hibernate(idle: self.hibernation_idle))
 } Driver.hibernate_holder
 
-/// Takes the outcome of the hibernation its holder carried out: with an image, keeps it in hibernation memory, which compresses it, while the pool's pressure level is below 3, and the messages it waits for, and records `instance.hibernated` with the image's bytes; the domain then ends. Without one, the instance serves on, its intake resuming at `now_ns`, pressure passing it over after a hibernation for pressure, and the order hears that it still runs.
+/// Takes the outcome of the hibernation its holder carried out: with an image, keeps it in hibernation memory, which compresses it, while the pool's pressure level is below 3, and the messages it waits for, and records `instance.hibernated` with the image's bytes; the domain then ends. The image of code whose update is reverted meanwhile is dropped. Without one, the instance serves on, its intake resuming at `now_ns`, pressure passing it over after a hibernation for pressure, and the order hears that it still runs.
 fn Shared.hibernated[J: Journal](
     self,
     mut driver: Driver,
@@ -108,6 +106,9 @@ fn Shared.hibernated[J: Journal](
             }
         }
         try await mut driver.deliver(now_ns)
+        return
+    }
+    if driver.lifecycle == Some(os::Lifecycle.Stopping) {
         return
     }
     if try await self.machine.settle(IMAGES_POOL) < RECLAIMING {
@@ -130,7 +131,7 @@ fn delay(mut delayed: mem::List[Delayed], take message: Delayed) {
     mut delayed.insert(at, value: take message)
 } delay
 
-/// Leaves the domain of the incarnation whose hibernation took its image: the instance is `hibernated`, its postponed requests waiting for its revival; the order hears it, and the messages it waits for revive it as they fall due, at once when calls wait in its intake.
+/// Leaves the domain of the incarnation whose hibernation took its image: the instance is `hibernated`, its postponed requests waiting for its revival; the order hears it, and the messages it waits for revive it as they fall due, at once when calls wait in its intake, unless a stop waits for the hibernation. One stopping for the revert of an update goes back to its old code.
 fn Shared.slept[J: Journal](
     self,
     mut driver: Driver,
@@ -138,9 +139,12 @@ fn Shared.slept[J: Journal](
     journal: J,
     s: task::Scope,
     ) fails task::Cancelled uses wait {
-    discard mut driver.domain.extract()
-    driver.hibernation_ordered = false
-    driver.lifecycle = Some(os::Lifecycle.Hibernated)
+    if driver.lifecycle == Some(os::Lifecycle.Stopping) {
+        try await mut driver.end_domain(continues: false)
+        mut driver.stopped(journal, abandoned: false)
+        try await self.after_stop(mut driver, sender, journal, s)
+        return
+    }
     match mut driver.hibernating.extract() {
         Some(done) => {
             discard attempt await done.send(Ok(os::Outcome.Lifecycle(os::Lifecycle.Hibernated)))
@@ -148,8 +152,13 @@ fn Shared.slept[J: Journal](
         None => {
         }
     }
+    try await mut driver.end_domain(continues: true)
+    driver.lifecycle = Some(os::Lifecycle.Hibernated)
+    if driver.pending == Some(Then.Rebuild) {
+        driver.pending = None
+    }
     self.arm_due(mut driver, s, inputs: sender.split())
-    if driver.queue.len() > 0 {
+    if driver.queue.len() > 0 and driver.pending.is_none() {
         try await self.start(mut driver, sender, journal, s)
     }
 } Shared.slept
@@ -183,8 +192,10 @@ fn Shared.fall_due[J: Journal](
     ) fails task::Cancelled uses wait {
     while driver.delayed.len() > 0 and driver.delayed[0].due_ns <= now_ns {
         let Delayed(hash: hash, encoded: encoded, header: header, due_ns: due_ns) = mut driver.delayed.remove(0)
-        mut driver.queue.push(Queued(call: os::Call(hash: hash, encoded: take encoded, reply: None, lease: os::Lease.free(self.config.alloc), header: header), since_ns: due_ns, redelivery: None))
-        driver.changed_by = header.cause
+        mut driver.queue.push(Queued(call: os::Call(hash: hash, encoded: take encoded, reply: None, lease: os::Lease.free(self.config.alloc), header: header), since_ns: due_ns, redelivery: None, own: true))
+        if driver.lifecycle == Some(os::Lifecycle.Hibernated) {
+            driver.changed_by = header.cause
+        }
     }
     driver.counted()
     self.arm_due(mut driver, s, inputs: sender.split())
@@ -211,15 +222,18 @@ fn Shared.wake[J: Journal](
     try await self.start(mut driver, sender, journal, s)
 } Shared.wake
 
-/// Drops what a hibernation or a stop for a rebuild of its Env left the instance: its image, the state it handed and the messages it waits for, which no restart or stop keeps.
-fn Driver.forget_hibernation(mut self) {
+/// Drops what no restart or stop keeps of the instance: its hibernation image, the state it handed for a rebuild of its Env, and the messages it sent itself, whether they wait for their delay, for their release after a replay or in its intake, but for one of a dead letter delivered again.
+fn Driver.forget_state(mut self) {
     self.image = None
     self.hibernated = false
     self.rebuilt = None
     self.rebuilding = false
     mut self.delayed.truncate(0)
     self.due_armed += 1
-} Driver.forget_hibernation
+    mut self.kept.truncate(0)
+    mut self.queue.retain(keep: fn(each: Queued) => not each.own or each.redelivery.is_some())
+    self.counted()
+} Driver.forget_state
 
 /// A one-way `note` falling due at `due_ns`.
 fn note_due(due_ns: u64, alloc: mem::Alloc) -> Delayed {

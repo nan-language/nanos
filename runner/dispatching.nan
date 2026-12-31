@@ -1,0 +1,106 @@
+//! The dispatcher of an instance's domain: it has the component handle the calls its driver delivers, one at a time and in order, and tells the driver how each ended.
+
+/// What a driver delivers to its instance's domain: a call, or the order to stop once the handler running returns, handing the driver the encoding of its component's state when `hand` holds.
+enum Delivery {
+    Call(Delivered)
+    Stop(hand: Option[Handing])
+} Delivery
+
+/// A call a driver delivers under the number `id`: the hash of the protocol it calls, its encoding, what tells whether the caller of a request still awaits its reply, its header, the deadline of its dispatch, and whether it is a message the instance sent itself.
+struct Delivered {
+    id: u64
+    hash: sys::ProtocolHash
+    encoded: sys::Encoded
+    awaited: Option[os::Awaited]
+    header: os::Header
+    deadline: u64
+    own: bool
+} Delivered
+
+/// The dispatcher of an instance's domain: the calls its driver delivers and the counts of finished steps the holder signals, where it has the component take the calls, the steps it waits for, where it tells how each call ended, what the component answers the requests it postponed through, and the orders of the holder, which it has stop.
+struct Dispatcher[I: Inlet and Send] {
+    deliveries: task::Receiver[Delivery]
+    finishes: task::Receiver[u64]
+    inlet: I
+    steps: mem::Shared[Steps]
+    reports: task::Sender[Input]
+    incarnation: u64
+    outgoing: mem::Shared[Outgoing]
+    orders: Orders
+    alloc: mem::Alloc
+} Dispatcher
+
+/// Has the component handle each call delivered, one at a time and in order, until the driver has it stop or delivers nothing more, which it passes on to the holder.
+fn Dispatcher.dispatch(take self) fails nanos::InstanceError uses wait {
+    var serving = self
+    loop {
+        match try await mut serving.deliveries.receive() {
+            Some(Delivery.Call(call)) => try await mut serving.serve(take call)
+            Some(Delivery.Stop(hand: hand)) => {
+                discard serving.orders.give(HolderOrder.Stop(hand: hand))
+                return
+            }
+            None => {
+                discard serving.orders.give(HolderOrder.Stop(hand: None))
+                return
+            }
+        }
+    }
+} Dispatcher.dispatch
+
+/// Has the component handle `call`, its handler call doing the instance's work under the call's header and deadline, and tells the driver how it ended: a request answered once its handler returned, or postponed, its reply then going through the component's runner capability; a one-way call taken once the handler call that took it has returned; or either not decoding.
+fn Dispatcher.serve(mut self, take call: Delivered) fails nanos::InstanceError uses wait {
+    let Delivered(id: id, hash: hash, encoded: encoded, awaited: awaited, header: header, deadline: deadline, own: own) = call
+    let steps = self.steps.share()
+    steps.contents().deadline.store(deadline)
+    let request = self.outgoing.contents().expects(id, take awaited)
+    let work = header.dispatched(deadline).handled_by(os::Header.current().sender)
+    let posted = steps.contents().posting(carried: work.carried(), sent: header, encoding: encoded.bytes.view(), request, alloc: self.alloc)
+    steps.contents().post(posted)
+    let outcome = attempt await self.inlet.call(entering: Entering(request: id, hash: hash, encoded: take encoded, own: own, work: work), alloc: self.alloc)
+    match first outcome {
+        Ok(reply) => try await mut self.settle(id, request, take reply)
+        Err(sys::CallError.Malformed(_)) => {
+            steps.contents().withdraw()
+            self.outgoing.contents().forget(id)
+            try await tell(self.reports, incarnation: self.incarnation, report: Report.Malformed(id: id, operation: posted.operation, bytes: u64.widen(posted.taken.size)))
+        }
+        Err(sys::CallError.Cancelled(cancelled)) or Err(sys::CallError.Closed(task::SendError.Cancelled(cancelled))) => fail nanos::InstanceError.Cancelled(take cancelled)
+        Err(_) => fail nanos::InstanceError.Ended
+    }
+    steps.contents().deadline.store(os::NO_DEADLINE)
+} Dispatcher.serve
+
+/// Tells the driver that the component took the call `id`, a request when `request`, whose handler gave `reply`, none for a one-way call or a request it postponed.
+fn Dispatcher.settle(mut self, id: u64, request: bool, take reply: Option[sys::Encoded]) fails nanos::InstanceError uses wait {
+    if not request {
+        try await mut self.finish_step()
+        try await tell(self.reports, incarnation: self.incarnation, report: Report.Taken(id: id))
+        return
+    }
+    let Some(given) = reply else {
+        try await tell(self.reports, incarnation: self.incarnation, report: Report.Postponed(id: id))
+        return
+    }
+    let outgoing = self.outgoing.contents()
+    outgoing.forget(id)
+    try await tell(self.reports, incarnation: self.incarnation, report: Report.Answered(id: id, answer: os::Answer.Replied(encoded_of(given.bytes.view(), handles: given.handles.view(), alloc: outgoing.alloc))))
+} Dispatcher.settle
+
+/// Waits until the step that took the call just posted has finished: every step begun by now. The holder signals the count it waits for when it reaches it, unless the count is already reached and the dispatcher withdraws its wait first.
+fn Dispatcher.finish_step(mut self) fails nanos::InstanceError uses wait {
+    let steps = self.steps.share()
+    let target = steps.contents().begun.load()
+    steps.contents().wanted.store(target)
+    if steps.contents().done.load() >= target and steps.contents().wanted.compare_swap(expected: target, replacement: 0).is_ok() {
+        return
+    }
+    loop {
+        let Some(through) = try await mut self.finishes.receive() else {
+            fail nanos::InstanceError.Ended
+        }
+        if through >= target {
+            return
+        }
+    }
+} Dispatcher.finish_step

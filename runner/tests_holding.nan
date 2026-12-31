@@ -1,0 +1,419 @@
+//! Tests of how an instance is held across what interrupts it, its checkpoints, hibernations, replays and reverts, running tallies beside a store that keeps in memory what it is given.
+
+/// How long the store of the tests takes for a commit, in milliseconds.
+const SHELVING_MS: u64 = 10
+
+/// The components of these tests: the tally, and `runner::Shelf`, which serves the store protocol.
+struct Shelved derives Copy {
+} Shelved
+
+impl Shelved: Components
+
+fn Shelved.protocols(self, component: Str) -> Option[os::Protocols] {
+    if component == "runner::Shelf" {
+        return Some(os::Protocols(own: sys::Wire[store::service::Store].hash(), serves: None))
+    }
+    return Tallies().protocols(component)
+} Shelved.protocols
+
+fn Shelved.configured(self, component: Str) -> bool = false
+
+fn Shelved.forkable(self, component: Str) -> bool = Tallies().forkable(component)
+
+fn Shelved.state(self, component: Str, alloc: mem::Alloc) -> Option[ident::HashValue] {
+    return Tallies().state(component, alloc)
+} Shelved.state
+
+fn Shelved.schema(self, component: Str, alloc: mem::Alloc) -> Option[sys::ProtocolSchema] {
+    return Tallies().schema(component, alloc)
+} Shelved.schema
+
+fn Shelved.serve(self, component: Str, take world: nanos::World, take serving: Serving) -> Result[Ended, sys::Trap] fails task::Cancelled uses wait {
+    if component == "runner::Shelf" {
+        return Ok(try await shelve(take serving, alloc: world.alloc))
+    }
+    return try await Tallies().serve(component, take world, take serving)
+} Shelved.serve
+
+/// Whether a job is a base job: never.
+fn Shelved.base_job(self, code: ident::HashValue) -> bool = false
+
+fn Shelved.run_job(
+    self,
+    take image: Option[mem::Bytes],
+    code: ident::HashValue,
+    take input: mem::Bytes,
+    take world: nanos::World,
+    space: Option[Isolation],
+    take staying: task::Sender[Unit],
+    domain: sys::Abandoner,
+    exec: task::Executor,
+    alloc: mem::Alloc,
+    ) -> os::JobOutcome {
+    return Tallies().run_job(take image, code, take input, take world, space, take staying, domain, exec, alloc)
+} Shelved.run_job
+
+fn Shelved.host(
+    self,
+    take image: mem::Bytes,
+    code: ident::HashValue,
+    component: Str,
+    take world: nanos::World,
+    take hosting: Hosting,
+    ) -> Result[Ended, sys::Trap] {
+    return Tallies().host(take image, code, component, take world, take hosting)
+} Shelved.host
+
+/// The records and blobs a store of the tests holds by path, the paths of its blobs, its commits, and the bytes of its one draft.
+struct Shelf {
+    records: mem::Map[text::String, mem::Bytes]
+    blobs: mem::Set[text::String]
+    commits: u64
+    draft: mem::Bytes
+} Shelf
+
+/// Serves the calls `serving` delivers from a shelf that lives as long as the domain.
+fn shelve(take serving: Serving, alloc: mem::Alloc) -> Ended fails task::Cancelled uses wait {
+    var given = serving
+    var shelf = Shelf(records: mem::Map.empty(alloc), blobs: mem::Set.empty(alloc), commits: 0, draft: mem::Bytes.empty(alloc))
+    try await tell(given.reports, incarnation: given.incarnation, report: Report.Running(from: journal::StartedFrom.Start, operations: mem::List.empty(alloc)))
+    loop {
+        let Some(Delivery.Call(call)) = try await mut given.deliveries.receive() else {
+            try await tell(given.reports, incarnation: given.incarnation, report: Report.Ending)
+            return Ended.Stopped
+        }
+        let before = shelf.commits
+        let reply = mut shelf.reply(call.encoded, alloc)
+        if shelf.commits != before {
+            try await given.clock.sleep(SHELVING_MS)
+        }
+        try await tell(given.reports, incarnation: given.incarnation, report: Report.Answered(id: call.id, answer: os::Answer.Replied(take reply)))
+    }
+} shelve
+
+/// The reply to `encoded`, a call of the store.
+fn Shelf.reply(mut self, encoded: sys::Encoded, alloc: mem::Alloc) -> sys::Encoded {
+    var reply = sys::Encoded.empty(alloc)
+    match attempt sys::Wire[store::service::Store].decode_any(Untrusted.of(encoded.bytes.view()), handles: encoded.handles.view(), alloc) {
+        Ok(store::service::Store.get(view: _, path: path, at: _)) => mem::wire::Codec[Result[store::Node, store::service::Failure]].encode(self.node(take path, alloc), out: mut reply.bytes)
+        Ok(store::service::Store.list(view: _, path: path, at: _, after: _, limit: _)) => mem::wire::Codec[Result[store::Listing, store::service::Failure]].encode(self.listing(path, alloc), out: mut reply.bytes)
+        Ok(store::service::Store.commit(view: _, transaction: transaction, typed: _)) => mem::wire::Codec[Result[store::Committed, store::service::Failure]].encode(mut self.commit(transaction, alloc), out: mut reply.bytes)
+        Ok(store::service::Store.draft(view: _)) => {
+            self.draft = mem::Bytes.empty(alloc)
+            mem::wire::Codec[Result[u64, store::service::Failure]].encode(Ok(1), out: mut reply.bytes)
+        }
+        Ok(store::service::Store.draft_append(view: _, draft: _, bytes: bytes)) => {
+            mut self.draft.append(bytes.view())
+            mem::wire::Codec[Result[Unit, store::service::Failure]].encode(Ok(Unit), out: mut reply.bytes)
+        }
+        Ok(store::service::Store.draft_close(view: _, draft: _, expected: _)) => mem::wire::Codec[Result[store::Closed, store::service::Failure]].encode(Ok(store::Closed(id: ident::HashValue.of_content(self.draft.view()), size: u64.widen(self.draft.len()))), out: mut reply.bytes)
+        Ok(store::service::Store.read(view: _, path: path, at: _, offset: _, length: _, verify: _)) => mem::wire::Codec[Result[mem::Bytes, store::service::Failure]].encode(self.content(path, alloc), out: mut reply.bytes)
+        else => mem::wire::Codec[Result[Unit, store::service::Failure]].encode(Err(store::service::Failure.NotFound), out: mut reply.bytes)
+    }
+    return reply
+} Shelf.reply
+
+fn Shelf.node(self, take path: ident::Path, alloc: mem::Alloc) -> Result[store::Node, store::service::Failure] {
+    let Some(bytes) = self.records.get(path.text) else {
+        return Err(store::service::Failure.NotFound)
+    }
+    let blob = self.blobs.contains(path.text)
+    return Ok(store::Node(
+        path: take path,
+        kind: match blob {
+            true => store::NodeKind.Blob
+            false => store::NodeKind.Record
+        },
+        version: ident::CommitId(number: self.commits),
+        subtree: None,
+        declared: None,
+        hash: Some(ident::HashValue.of_content(bytes.view())),
+        size: u64.widen(bytes.len()),
+        next: 0,
+        origins: mem::List.empty(alloc),
+        secret: false,
+        expires: None,
+        declaration: None,
+        value: Some(Untrusted.of(copied(bytes.view(), alloc))),
+    ))
+} Shelf.node
+
+/// What the shelf holds at `path`.
+fn Shelf.content(self, path: ident::Path, alloc: mem::Alloc) -> Result[mem::Bytes, store::service::Failure] {
+    return match self.records.get(path.text) {
+        Some(bytes) => Ok(copied(bytes.view(), alloc))
+        None => Err(store::service::Failure.NotFound)
+    }
+} Shelf.content
+
+/// The names of the records below the dir at `dir`.
+fn Shelf.names(self, dir: ident::Path, alloc: mem::Alloc) -> mem::List[text::String] {
+    var names = mem::List[text::String].empty(alloc)
+    for entry in self.records {
+        let path = entry.key().as_str()
+        let below = dir.text.byte_len() + 1
+        if not path.starts_with(dir.text.as_str()) {
+            continue
+        }
+        match path.slice_bytes(below, end: path.byte_len()) {
+            Some(name) => mut names.push(text::String.of(name, alloc))
+            None => {
+            }
+        }
+    }
+    return names
+} Shelf.names
+
+fn Shelf.listing(self, dir: ident::Path, alloc: mem::Alloc) -> Result[store::Listing, store::service::Failure] {
+    var entries = mem::List[store::Entry].empty(alloc)
+    for name in self.names(dir, alloc) {
+        mut entries.push(store::Entry(name: text::String.of(name.as_str(), alloc), kind: store::NodeKind.Record, version: ident::CommitId(number: self.commits), size: 0, type: None, origins: mem::List.empty(alloc)))
+    }
+    if entries.len() == 0 {
+        return Err(store::service::Failure.NotFound)
+    }
+    return Ok(store::Listing(entries: take entries, next: None))
+} Shelf.listing
+
+/// Keeps the records `transaction` adds to numbered dirs or puts, and the draft where it puts a blob.
+fn Shelf.commit(mut self, transaction: store::Transaction, alloc: mem::Alloc) -> Result[store::Committed, store::service::Failure] {
+    for write in transaction.writes {
+        match write {
+            store::Write.Add(path: dir, value: store::Value.Record(type: _, bytes: bytes, secret: _)) => {
+                var path = text::String.of(dir.text.as_str(), alloc)
+                mut path.push('/')
+                mut path.write(Dyn[Render].view(self.names(dir, alloc).len() + 1), budget: 20)
+                discard mut self.records.insert(take path, value: copied(bytes.view(), alloc))
+            }
+            store::Write.Put(path: at, value: store::Value.Record(type: _, bytes: bytes, secret: _)) => {
+                discard mut self.records.insert(text::String.of(at.text.as_str(), alloc), value: copied(bytes.view(), alloc))
+            }
+            store::Write.Put(path: at, value: store::Value.Blob(_)) => {
+                discard mut self.blobs.insert(text::String.of(at.text.as_str(), alloc))
+                discard mut self.records.insert(text::String.of(at.text.as_str(), alloc), value: copied(self.draft.view(), alloc))
+            }
+            else => {
+            }
+        }
+    }
+    self.commits += 1
+    return Ok(store::Committed(number: ident::CommitId(number: self.commits), branch: text::String.of("main", alloc), time: ident::WallTime(utc_ns: 0, uncertainty_ns: 0)))
+} Shelf.commit
+
+/// Runs a tally that keeps checkpoints beside the store it keeps them in, both started, until `body` returns, counting their events in `counts`.
+fn beside_store[T: Send](world: host::World, counts: Counts, body: fn(core: Core) -> T fails Failure uses wait limits stack 16_384) -> Option[T] fails Failure uses wait {
+    let alloc = world.alloc
+    var known = one_tally(alloc, adjust: keeps_checkpoints)
+    var shelf = tally_spec("system", alloc)
+    shelf.component = text::String.of("runner::Shelf", alloc)
+    discard mut known.specs.insert(named("store"), value: take shelf)
+    return try await run(take known, components: Shelved(), journal: counts, machine: Spare(alloc: alloc, holds: true), accounting: unaccounted(alloc), config: configured(world), postings: unread(alloc), logs: unlogged(alloc), gauges: Gauges.empty(alloc), tracings: untraced(alloc), arming: unarmed(alloc), granting: ungranted(alloc), body: fn(core: Core) -> T fails Failure uses wait {
+        discard try await core.control.start(named("store"), alloc)
+        discard try await core.control.start(named("tally"), alloc)
+        return try await body(core)
+    })
+} beside_store
+
+test checkpoints_are_kept_while_messages_and_tasks_wait for Holder.checkpoint {
+    let world = testing::world()
+    let total = try await beside_store(world, counts: Counts.of(world.alloc), body: fn(core: Core) -> Option[u64] fails Failure uses wait {
+        let alloc = world.alloc
+        try await busied(core, amount: 5, clinging: true, alloc)
+        try await world.clock.sleep(2_000)
+        discard try await adds(core, moniker: "tally", amount: 3, alloc)
+        try await traps(core, moniker: "tally", alloc)
+        return try await adds(core, moniker: "tally", amount: 1, alloc)
+    })
+    expect total == Some(Some(6))
+} checkpoints_are_kept_while_messages_and_tasks_wait
+
+test a_hibernated_instance_revives_for_the_message_it_sent_itself for Holder.hibernation {
+    let world = testing::world()
+    let seen = try await beside_store(world, counts: Counts.of(world.alloc), body: fn(core: Core) -> Option[u64] fails Failure uses wait {
+        let alloc = world.alloc
+        try await busied(core, amount: 5, clinging: false, alloc)
+        if try await core.control.hibernate(named("tally"), alloc) != os::Lifecycle.Hibernated {
+            return None
+        }
+        try await world.clock.sleep(61_000)
+        if try await core.control.lifecycle(named("tally"), alloc) != os::Lifecycle.Running {
+            return None
+        }
+        return try await adds(core, moniker: "tally", amount: 0, alloc)
+    })
+    expect seen == Some(Some(10))
+} a_hibernated_instance_revives_for_the_message_it_sent_itself
+
+/// Whether the call `later` a tally postponed ends as its server stopping.
+fn is_refused(port: os::Port[Counter], alloc: mem::Alloc) -> bool fails task::Cancelled uses wait {
+    return match first attempt await wait_later(port, alloc) {
+        Err(os::PortError.ServerStopped) => true
+        Err(os::PortError.Cancelled(cancelled)) => fail cancelled
+        else => false
+    }
+} is_refused
+
+test a_stop_ordered_while_an_instance_falls_asleep_follows_its_hibernation for Shared.take_pending {
+    let world = testing::world()
+    let ended = try await beside_store(world, counts: Counts.of(world.alloc), body: fn(core: Core) -> bool fails Failure uses wait {
+        let alloc = world.alloc
+        let handle = try await core.control.port(named("tally"), credit: os::Credit(messages: 2, calls: 4), alloc)
+        let Some(port) = os::Port[Counter].of(handle) else {
+            fail Failure.Control(os::ControlError.Missing)
+        }
+        var refused = false
+        try await task::scope(world.exec, body: fn[mut refused](s: task::Scope) fails Failure uses wait {
+            let waited = s.spawn(fn() -> bool fails task::Cancelled uses wait limits stack 16_384 {
+                return try await is_refused(port, alloc)
+            })
+            while try await held_calls(port, alloc) == 0 {
+            }
+            let sleeping = s.spawn(fn() -> os::Lifecycle fails os::ControlError uses wait limits stack 16_384 {
+                return try await core.control.hibernate(named("tally"), alloc)
+            })
+            try await world.clock.sleep(SHELVING_MS / 2)
+            let stopped = try await core.control.stop(named("tally"), alloc) == os::Lifecycle.Stopped
+            refused = stopped and try await take sleeping.join() == os::Lifecycle.Hibernated and try await take waited.join()
+        })
+        try await world.clock.sleep(1_000)
+        return refused and try await core.control.lifecycle(named("tally"), alloc) == os::Lifecycle.Stopped
+    })
+    expect ended == Some(true)
+} a_stop_ordered_while_an_instance_falls_asleep_follows_its_hibernation
+
+test a_trap_during_a_replay_buries_the_call_replayed for Driver.handled_message {
+    let world = testing::world()
+    let counts = Counts.of(world.alloc)
+    let total = try await beside_store(world, counts, body: fn(core: Core) -> Option[u64] fails Failure uses wait {
+        let alloc = world.alloc
+        discard try await adds(core, moniker: "tally", amount: 5, alloc)
+        try await core.control.pause(named("tally"), alloc)
+        var call = sys::Encoded.empty(alloc)
+        sys::Wire[Counter].divide(mut call, by: 0)
+        let replayed = attempt await core.control.replay(named("tally"), call: os::ForkCall(hash: sys::Wire[Counter].hash(), encoded: take call.bytes), redelivery: None, branch: text::String.of("preview/9", alloc), recorded: os::Recorded.empty(alloc), alloc)
+        try await core.control.resume(named("tally"), alloc)
+        if replayed.is_ok() {
+            return None
+        }
+        return try await adds(core, moniker: "tally", amount: 1, alloc)
+    })
+    let trapped = counts.trapped.contents().load()
+    let buried = counts.buried.contents().load()
+    expect total.is_some() and trapped == 1 and buried == 1
+} a_trap_during_a_replay_buries_the_call_replayed
+
+test a_recording_ends_with_the_call_that_trapped for Driver.interrupted_input {
+    let world = testing::world()
+    let seen = try await beside_store(world, counts: Counts.of(world.alloc), body: fn(core: Core) -> Option[os::Rerun] fails Failure uses wait {
+        let alloc = world.alloc
+        try await traps(core, moniker: "tally", alloc)
+        discard try await adds(core, moniker: "tally", amount: 5, alloc)
+        try await traps(core, moniker: "tally", alloc)
+        try await world.clock.sleep(500)
+        var trapped: Option[u64] = None
+        for input in try await core.control.inputs(named("tally"), alloc) {
+            if input.header.outcome == os::InputOutcome.Trapped.to_bits() {
+                trapped = Some(input.header.seq)
+            }
+        }
+        let Some(seq) = trapped else {
+            return None
+        }
+        return Some(try await core.control.rerun(named("tally"), seq, bundle: None, branch: text::String.of("main", alloc), alloc))
+    })
+    let Some(Some(rerun)) = seen else {
+        expect false
+        return
+    }
+    let divided = match first rerun.forked.fault {
+        Some(os::ForkFault.Trap(kind: kind, report: _)) => kind.as_str() == "trap.division-by-zero"
+        else => false
+    }
+    expect divided
+} a_recording_ends_with_the_call_that_trapped
+
+/// Gives the tally less memory than its first stack takes, and one restart.
+fn cramped(mut spec: os::InstanceSpec) {
+    spec.budget = os::Budget(limit: 65_536, reserved: false)
+    spec.restart.intensity = 1
+} cramped
+
+test a_start_its_limit_cannot_hold_counts_as_a_trap for start_bytes {
+    let world = testing::world()
+    let counts = Counts.of(world.alloc)
+    let trapped = counts.trapped.share()
+    let previewed = try await tallied(world, known: one_tally(world.alloc, adjust: cramped), counts, body: fn(core: Core) -> bool fails Failure uses wait {
+        let alloc = world.alloc
+        let forking = os::Forking(branch: text::String.of("main", alloc), under: os::Rewiring.none(alloc), from: os::ForkFrom.Start, call: None, served: None)
+        let Some(forked_run) = try await core.control.fork(named("tally"), take forking, alloc) else {
+            return false
+        }
+        discard attempt await core.control.start(named("tally"), alloc)
+        try await await_lifecycle(core, moniker: "tally", wanted: os::Lifecycle.Failed, alloc)
+        return match forked_run.fault {
+            Some(os::ForkFault.Trap(kind: kind, report: _)) => kind.as_str() == "trap.exhausted"
+            else => false
+        }
+    })
+    let starts = trapped.contents().load()
+    expect previewed == Some(true) and starts == 2
+} a_start_its_limit_cannot_hold_counts_as_a_trap
+
+/// Arms through `arming` the flight recorder of the tally, which does not run, then starts it, adds 4 to it and re-runs that call on a fork: the total it gave.
+fn reran_from_the_start(core: Core, arming: task::Sender[journal::Arming], alloc: mem::Alloc) -> Option[u64] fails Failure uses wait {
+    let task::Channel(sender: done, receiver: armed) = task::Channel[bool].bounded(1, alloc)
+    discard attempt await arming.send(journal::Arming(moniker: named("tally"), duration_s: 60, bound: 1_048_576, done: take done))
+    var receiver = armed
+    if try await mut receiver.receive() != Some(true) {
+        return None
+    }
+    discard try await core.control.start(named("tally"), alloc)
+    discard try await adds(core, moniker: "tally", amount: 4, alloc)
+    let inputs = try await core.control.inputs(named("tally"), alloc)
+    let seq = inputs[inputs.len() - 1].header.seq
+    let rerun = try await core.control.rerun(named("tally"), seq, bundle: None, branch: text::String.of("main", alloc), alloc)
+    let Some(reply) = rerun.forked.reply else {
+        return None
+    }
+    return match attempt mem::wire::Codec[Result[u64, Never]].decode(Untrusted.of(reply.view()), alloc) {
+        Ok(Ok(number)) => Some(number)
+        else => None
+    }
+} reran_from_the_start
+
+test an_instance_not_running_is_recorded_from_its_next_start for Shared.arm {
+    let world = testing::world()
+    let task::Channel(sender: arming, receiver: armings) = task::Channel[journal::Arming].bounded(1, alloc: world.alloc)
+    let total = try await run(one_tally(world.alloc, adjust: unchanged), components: Tallies(), journal: Counts.of(world.alloc), machine: Spare(alloc: world.alloc, holds: true), accounting: unaccounted(world.alloc), config: configured(world), postings: unread(world.alloc), logs: unlogged(world.alloc), gauges: Gauges.empty(world.alloc), tracings: untraced(world.alloc), arming: take armings, granting: ungranted(world.alloc), body: fn(core: Core) -> Option[u64] fails Failure uses wait {
+        return try await reran_from_the_start(core, arming, alloc: world.alloc)
+    })
+    expect total == Some(Some(4))
+} an_instance_not_running_is_recorded_from_its_next_start
+
+test a_revert_keeps_what_the_replayed_calls_sent_for_later for Holder.replay_inputs {
+    let world = testing::world()
+    let counts = Counts.of(world.alloc)
+    let starts = counts.started.share()
+    let totals = try await tallied(world, known: one_tally(world.alloc, adjust: of_another_bundle), counts, body: fn(core: Core) -> Array[Option[u64], 2] fails Failure uses wait {
+        let alloc = world.alloc
+        discard try await core.control.start(named("tally"), alloc)
+        discard try await adds(core, moniker: "tally", amount: 1, alloc)
+        let updated = tally_spec("system", alloc)
+        let bundle = updated.bundle
+        try await core.control.specify(named("tally"), spec: take updated, commit: 1, alloc)
+        try await await_count(starts, wanted: 2, clock: world.clock)
+        try await busied(core, amount: 5, clinging: false, alloc)
+        try await core.control.revert(named("tally"), bundle, planned: false, alloc)
+        try await await_count(starts, wanted: 3, clock: world.clock)
+        var totals = Array[Option[u64], 2].filled(None)
+        totals[0] = try await adds(core, moniker: "tally", amount: 0, alloc)
+        try await world.clock.sleep(61_000)
+        totals[1] = try await adds(core, moniker: "tally", amount: 0, alloc)
+        return totals
+    })
+    let Some(seen) = totals else {
+        expect false
+        return
+    }
+    expect seen[0] == Some(6) and seen[1] == Some(11)
+} a_revert_keeps_what_the_replayed_calls_sent_for_later

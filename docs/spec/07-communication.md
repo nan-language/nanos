@@ -152,7 +152,7 @@ Messages to and from an instance in an isolated space travel through the channel
 | --- | --- | --- |
 | `port.capability-kind` | a protocol has an argument of a capability type that never travels | [Capability transfer](#capability-transfer) |
 | `port.deadline` | a call's deadline passed before its reply | [Calls](#calls) |
-| `port.full` | the sender's message credit for the port is exhausted | [Credits](#credits) |
+| `port.full` | the sender's message credit for the port is exhausted, or 64 orders already wait for the instance's next quiescence | [Credits](#credits) |
 | `port.incompatible` | a wire fails the compatibility check, or its mask names an operation the client protocol lacks or keeps internal | [Wiring](#wiring) |
 | `port.malformed` | a request did not decode at its server | [Transfer](#transfer) |
 | `port.no-target` | a wire's target has no specification | [Wiring](#wiring) |

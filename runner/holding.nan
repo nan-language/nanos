@@ -1,0 +1,467 @@
+//! The holder of an instance's component in its domain: it resumes the component, then calls the handlers of its messages one at a time, carrying out its driver's orders and keeping its checkpoints between them, until it hibernates or stops.
+
+/// The messages waiting that a component stopping or hibernating handles at most.
+const MOST_DRAINED: u32 = 1_024
+
+/// What a component started or restored comes with: where calls enter its intake, its operations by number, the encoding of the protocol schema its bundle gives for it, `None` for a component of the kernel image, the number of the checkpoint it was restored from, and what it hands its driver.
+struct Begun[I: Inlet and Send] {
+    inlet: I
+    operations: mem::List[OperationClass]
+    described: Option[mem::Bytes]
+    restored: Option[u64]
+    outgoing: mem::Shared[Outgoing]
+} Begun
+
+/// What the holder of a component works with beside it: where calls enter its intake, the orders its driver gives, what it tells, what the component hands the driver, and the executor of the tasks its waits take.
+struct Holder[I: Inlet and Send] {
+    inlet: I
+    orders: Orders
+    telling: Telling
+    outgoing: mem::Shared[Outgoing]
+    exec: task::Executor
+} Holder
+
+/// How a holder holds its component: how it keeps its checkpoints, `None` for one that has none, the BLAKE3 of the encoding its last one of this incarnation holds, the monotonic time the next one falls due, `None` while no handler ran since the last, the milliseconds without a message after which it suspends it, never when 0, the monotonic time since which no message came, whether it is suspended and whether paused, and the keyed tasks its replays keep.
+struct Holding {
+    keeping: Option[Keeping]
+    kept: Option[ident::HashValue]
+    due_ns: Option[u64]
+    suspend_ms: u32
+    quiet_since: u64
+    suspended: bool
+    paused: bool
+    tasks: mem::List[u64]
+} Holding
+
+/// Why a holder leaves its component: a hibernation took its image, or it stops, handing the driver the encoding of its state when `hand` holds.
+enum Leaving {
+    Hibernation(image: Image)
+    Stop(hand: Option[Handing])
+} Leaving
+
+/// Holds the component `held` as `begun` tells it started, until its instance hibernates or stops as `serving` asks: has it handle the inputs of a revert, calls its `resume` and starts its keyed tasks, and after an update ends as `Unhealthy` when its health is not `Healthy`, then tells the driver that it runs and handles what the driver delivers. A fork handles what its preview or its replay gives instead. The component is left to end.
+fn hold_component[H: Stepping and Any, I: Inlet and Send](
+    mut held: H,
+    take begun: Begun[I],
+    take serving: Serving,
+    exec: task::Executor,
+    alloc: mem::Alloc,
+    ) -> Ended fails nanos::InstanceError uses wait {
+    let Begun(inlet: inlet, operations: operations, described: described, restored: restored, outgoing: outgoing) = begun
+    let Serving(deliveries: deliveries, orders: orders, reports: reports, marks: marks, pulse: pulse, slow_ns: slow_ns, incarnation: incarnation, clock: clock, abandoner: _, suspend_ms: suspend_ms, keeping: keeping, restore: _, kind: kind, replay: replay, config: _, forking: forking, recorder: recorder, postponed: _, space: _, staying: _) = serving
+    let reason = resumed_for(restored, kind)
+    match forking {
+        Some(ordered) => return try await run_fork(mut held, inlet, operations, forking: take ordered, reason, pulse: pulse.contents(), orders, clock, exec, alloc)
+        None => {
+        }
+    }
+    let steps = mem::Shared.of(Steps.of(take operations), alloc)
+    let task::Channel(sender: finished, receiver: finishes) = task::Channel[u64].bounded(1, alloc)
+    let holder = Holder(inlet: inlet.share(), orders: orders.share(), telling: Telling(reports: reports.split(), marks: take marks, pulse: take pulse, slow_ns: slow_ns, steps: steps.share(), finished: take finished, clock: clock, incarnation: incarnation, recorder: take recorder, alloc: alloc), outgoing: outgoing.share(), exec: exec)
+    let probed = kind == StartKind.Update and replay.is_none()
+    match replay {
+        Some(inputs) => try await holder.replay_inputs(mut held, take inputs)
+        None => {
+        }
+    }
+    try await holder.begin(mut held, reason)
+    if probed and not try await holder.healthy(mut held) {
+        return Ended.Unhealthy
+    }
+    match described {
+        Some(encoded) => try await holder.telling.tell(report: Report.Described(schema: take encoded))
+        None => {
+        }
+    }
+    try await holder.telling.tell(report: Report.Running(from: started_from(restored, kind), operations: steps.contents().names(alloc)))
+    var dispatcher = Some(Dispatcher(deliveries: take deliveries, finishes: take finishes, inlet: take inlet, steps: take steps, reports: take reports, incarnation: incarnation, outgoing: take outgoing, orders: take orders, alloc: alloc))
+    var holding = Holding.of(keeping, suspend_ms, clock, alloc)
+    var leaving = Leaving.Stop(hand: None)
+    try await task::scope(exec, body: fn[mut held, mut dispatcher, mut holding, mut leaving](s: task::Scope) fails nanos::InstanceError uses wait {
+        let Some(dispatching) = mut dispatcher.extract() else {
+            return
+        }
+        discard s.spawn(fn[take dispatching]() fails nanos::InstanceError uses wait limits stack 49_152 {
+            try await take dispatching.dispatch()
+        })
+        let answering = holder.telling.reports.split()
+        let given = holder.outgoing.share()
+        let handing = s.spawn(fn[take answering, take given]() fails task::Cancelled uses wait limits stack 16_384 {
+            try await given.contents().hand_over(reports: answering, incarnation)
+        })
+        leaving = try await holder.hold(mut held, mut holding, s)
+        holder.outgoing.contents().finish()
+        try await take handing.join()
+        s.cancel()
+    })
+    return match leaving {
+        Leaving.Hibernation(image: image) => try await holder.hibernate(mut held, take image, mut holding)
+        Leaving.Stop(hand: hand) => try await holder.stop(mut held, mut holding, hand)
+    }
+} hold_component
+
+/// The reason the component's `resume` is called with by a start of kind `kind`: for one of a new incarnation, whether it was restored from the checkpoint `restored` names.
+fn resumed_for(restored: Option[u64], kind: StartKind) -> sys::ResumeReason {
+    return match kind {
+        StartKind.Fresh => match restored {
+            Some(_) => sys::ResumeReason.Restored
+            None => sys::ResumeReason.Started
+        }
+        StartKind.Update => sys::ResumeReason.Updated
+        StartKind.Revival => sys::ResumeReason.Revived
+        StartKind.Rebuild => sys::ResumeReason.Rewired
+    }
+} resumed_for
+
+/// What a start of kind `kind` began from: for one of a new incarnation, the checkpoint `restored` names, or the component's start.
+fn started_from(restored: Option[u64], kind: StartKind) -> journal::StartedFrom {
+    return match kind {
+        StartKind.Update => journal::StartedFrom.Update
+        StartKind.Revival => journal::StartedFrom.Revival
+        StartKind.Rebuild => journal::StartedFrom.Rebuild
+        StartKind.Fresh => match restored {
+            Some(number) => journal::StartedFrom.Checkpoint(number: number)
+            None => journal::StartedFrom.Start
+        }
+    }
+} started_from
+
+/// A component that just began, its handlers having run and none of its messages come.
+fn Holding.of(keeping: Option[Keeping], suspend_ms: u32, clock: sys::Clock, alloc: mem::Alloc) -> Holding {
+    let now_ns = now(clock)
+    return Holding(keeping: keeping, kept: None, due_ns: epoch_after(keeping, now_ns), suspend_ms: suspend_ms, quiet_since: now_ns, suspended: false, paused: false, tasks: mem::List.empty(alloc))
+} Holding.of
+
+/// Notes that a handler of the component ran, returning at `now_ns`: its next checkpoint falls due an epoch later unless one was due already.
+fn Holding.ran(mut self, now_ns: u64) {
+    if self.due_ns.is_none() {
+        self.due_ns = epoch_after(self.keeping, now_ns)
+    }
+} Holding.ran
+
+/// Whether a checkpoint is due at `now_ns`.
+fn Holding.is_due(self, now_ns: u64) -> bool {
+    return match self.due_ns {
+        Some(at) => at <= now_ns
+        None => false
+    }
+} Holding.is_due
+
+/// The monotonic time the component is to be suspended at if no message comes before, `None` for one suspended or never suspended.
+fn Holding.suspends_at(self) -> Option[u64] {
+    if self.suspended or self.suspend_ms == 0 {
+        return None
+    }
+    return Some(self.quiet_since.saturating_add(u64.widen(self.suspend_ms) * NS_PER_MS))
+} Holding.suspends_at
+
+/// The earlier of the times a checkpoint falls due and the component is to be suspended at, `None` for neither.
+fn Holding.wakes_at(self) -> Option[u64] {
+    let Some(due) = self.due_ns else {
+        return self.suspends_at()
+    }
+    return match self.suspends_at() {
+        Some(at) => Some(at.min(due))
+        None => Some(due)
+    }
+} Holding.wakes_at
+
+/// When a checkpoint of a component `keeping` keeps, which a handler running until `now_ns` changed, falls due: an epoch later, never without `keeping`.
+fn epoch_after(keeping: Option[Keeping], now_ns: u64) -> Option[u64] {
+    let Some(kept) = keeping else {
+        return None
+    }
+    return Some(now_ns.saturating_add(kept.epoch_ms * NS_PER_MS))
+} epoch_after
+
+/// Calls the component's `resume` with `reason` and starts its keyed tasks.
+fn Holder.begin[H: Stepping and Any](self, mut held: H, reason: sys::ResumeReason) fails nanos::InstanceError uses wait {
+    let resuming = try await self.telling.begin(call: SystemCall.Resume)
+    try await mut held.resumed(reason)
+    try await self.telling.end(resuming)
+    try await mut held.start_keyed()
+} Holder.begin
+
+/// Whether the component tells that it is healthy.
+fn Holder.healthy[H: Stepping and Any](self, mut held: H) -> bool fails nanos::InstanceError uses wait {
+    let probing = try await self.telling.begin(call: SystemCall.Health)
+    let health = try await mut held.health()
+    try await self.telling.end(probing)
+    return match health {
+        sys::HealthReply.Healthy => true
+        sys::HealthReply.Unhealthy(_) => false
+    }
+} Holder.healthy
+
+/// Holds the component until it hibernates or is to stop: carries out the orders waiting, and unless it is paused, keeps its checkpoint once due or asked for, waits for its messages, suspending it after the time without one `holding` tells, and calls their handlers. The tasks posting the calls of its replays are of `s`.
+fn Holder.hold[H: Stepping and Any](self, mut held: H, mut holding: Holding, s: task::Scope) -> Leaving fails nanos::InstanceError uses wait {
+    let clock = self.telling.clock
+    loop {
+        match try await self.carry_out(mut held, mut holding, s) {
+            Some(leaving) => return leaving
+            None => {
+            }
+        }
+        if holding.paused {
+            try await held.rests(self.orders, clock)
+            continue
+        }
+        let now_ns = now(clock)
+        let asked = self.outgoing.contents().syncing.swap(false)
+        if asked or holding.is_due(now_ns) {
+            discard try await self.checkpoint(held, mut holding)
+            continue
+        }
+        let bound: Option[u64] = match holding.wakes_at() {
+            Some(at) => Some(at.saturating_sub(now_ns))
+            None => None
+        }
+        if try await held.waits(self.orders, bound, clock, exec: self.exec) {
+            try await self.wake(mut held, mut holding)
+            try await self.call_handlers(mut held, mut holding, draining: false)
+            continue
+        }
+        match first holding.suspends_at() {
+            Some(at) if at <= now(clock) => try await self.suspend(mut held, mut holding)
+            else => {
+            }
+        }
+    }
+} Holder.hold
+
+/// Suspends the component, telling the driver.
+fn Holder.suspend[H: Stepping and Any](self, mut held: H, mut holding: Holding) fails nanos::InstanceError uses wait {
+    let suspending = try await self.telling.begin(call: SystemCall.Suspend)
+    try await mut held.suspend()
+    try await self.telling.end(suspending)
+    holding.suspended = true
+    mut holding.ran(now(self.telling.clock))
+    try await self.telling.tell(report: Report.Suspended)
+} Holder.suspend
+
+/// Wakes the component when it is suspended, telling the driver.
+fn Holder.wake[H: Stepping and Any](self, mut held: H, mut holding: Holding) fails nanos::InstanceError uses wait {
+    if not holding.suspended {
+        return
+    }
+    let waking = try await self.telling.begin(call: SystemCall.Wake)
+    try await mut held.wake()
+    try await self.telling.end(waking)
+    let now_ns = now(self.telling.clock)
+    holding.suspended = false
+    holding.quiet_since = now_ns
+    mut holding.ran(now_ns)
+    try await self.telling.tell(report: Report.Woken)
+} Holder.wake
+
+/// Calls the handlers of the messages waiting in the component's intake, starting the keyed tasks they spawn but those its replays keep, and counting each step for the dispatcher; tells the watch when they begin and when they are over, and the time of each handler call of a message charged to another account than the running work's; an armed flight recorder past its bound then takes a new base. It stops between two of them once an order waits or a checkpoint is due or asked for, unless it is `draining`, when it calls `MOST_DRAINED` at most.
+fn Holder.call_handlers[H: Stepping and Any](self, mut held: H, mut holding: Holding, draining: bool) fails nanos::InstanceError uses wait {
+    let telling = self.telling
+    let steps = telling.steps.contents()
+    let own = os::Header.current().account
+    var left = MOST_DRAINED
+    try await mark(telling.marks, marked: Mark.Busy)
+    loop {
+        discard steps.begun.fetch_add(1)
+        let began = now(telling.clock)
+        telling.begin_step(began)
+        let Some(took) = try await self.step(mut held) else {
+            discard try await telling.end_step(began, taken: None)
+            try await telling.count_step()
+            break
+        }
+        let ran_ns = try await telling.end_step(began, taken: Some(took.taken))
+        match charged_elsewhere(took.account, own) {
+            Some(account) => try await mark(telling.marks, marked: Mark.Charged(account: account, ns: ran_ns))
+            None => {
+            }
+        }
+        let ended_ns = began.saturating_add(ran_ns)
+        holding.quiet_since = ended_ns
+        mut holding.ran(ended_ns)
+        try await start_unkept(mut held, kept: holding.tasks, alloc: telling.alloc)
+        try await telling.count_step()
+        left -= 1
+        if left == 0 or (not draining and self.interrupted(holding, now_ns: ended_ns)) {
+            break
+        }
+    }
+    try await mark(telling.marks, marked: Mark.Idle)
+    try await self.rebase(held)
+} Holder.call_handlers
+
+/// Whether the holder has something to do before the component's next handler call: an order, or a checkpoint due at `now_ns` or asked for.
+fn Holder.interrupted(self, holding: Holding, now_ns: u64) -> bool {
+    return self.orders.waiting() or holding.is_due(now_ns) or self.outgoing.contents().syncing.load()
+} Holder.interrupted
+
+/// Has an armed flight recorder past its bound take the component's quiescent state as its base.
+fn Holder.rebase[H: Stepping and Any](self, held: H) fails nanos::InstanceError uses wait {
+    let Some(recorder) = self.telling.armed() else {
+        return
+    }
+    if try await recorder.rebase_due() {
+        try await recorder.rebase(base: try await held.state(under: None, alloc: self.telling.alloc))
+    }
+} Holder.rebase
+
+/// Has the component handle its next message, the flight recorder recording it when armed with the clock and random reads of its handler call, under the number the recorder gives it; `None` when no message waits.
+fn Holder.step[H: Stepping and Any](self, mut held: H) -> Option[Took] fails nanos::InstanceError uses wait {
+    let alloc = self.telling.alloc
+    let steps = self.telling.steps.contents()
+    let pace = self.telling.pace()
+    let taping = match self.telling.armed() {
+        Some(recorder) => try await recorder.tape()
+        None => None
+    }
+    let Some(tape) = taping else {
+        let Some(stepped) = try await mut held.step(pace, encoded: false, alloc) else {
+            return None
+        }
+        return Some(steps.took(stepped, alloc))
+    }
+    let Some(recorder) = self.telling.recorder else {
+        return None
+    }
+    let seq = recorder.next_seq()
+    tape.record()
+    let handled = try await mut held.step(pace, encoded: true, alloc)
+    let recorded = tape.recorded(alloc)
+    let Some(stepped) = handled else {
+        return None
+    }
+    let took = steps.took(stepped, alloc)
+    try await record_input(armed: self.telling.recorder, seq, hash: held.protocol(), take stepped, take recorded)
+    return Some(took)
+} Holder.step
+
+/// Has the armed flight recorder `armed`, if any, record the message `stepped` tells of, a call of the protocol `hash`, as its input `seq`, with the reads its handler took.
+fn record_input(
+    armed: Option[Recorder],
+    seq: u64,
+    hash: sys::ProtocolHash,
+    take stepped: Stepped,
+    take recorded: os::Recorded,
+    ) fails task::Cancelled uses wait {
+    let Some(recorder) = armed else {
+        return
+    }
+    match stepped.encoded {
+        Some(bytes) => try await recorder.take_input(os::RecordedInput(seq: seq, hash: hash, encoded: take bytes, recorded: take recorded))
+        None => {
+        }
+    }
+} record_input
+
+/// Starts the held keyed tasks of the component but those `kept` names.
+fn start_unkept[H: Stepping and Any](mut held: H, kept: mem::List[u64], alloc: mem::Alloc) fails nanos::InstanceError uses wait {
+    if kept.len() == 0 {
+        try await mut held.start_keyed()
+        return
+    }
+    for spawned in try await held.held(alloc) {
+        if kept.position(fn(key: u64) => key == spawned.key).is_none() {
+            try await mut held.start_held(spawned.key)
+        }
+    }
+} start_unkept
+
+/// Keeps the quiescent state of the component as its next checkpoint unless its last one in this incarnation has the same encoding, telling the driver when that fails, the next one then due an epoch later; whether its latest checkpoint holds the state. That checkpoint becomes the base of the armed flight recorder's recording, or ends its period, which the driver is told.
+fn Holder.checkpoint[H: Stepping and Any](self, held: H, mut holding: Holding) -> bool fails nanos::InstanceError uses wait {
+    holding.due_ns = None
+    let Some(keeping) = holding.keeping else {
+        return false
+    }
+    let alloc = self.telling.alloc
+    let base = try await held.state(under: None, alloc)
+    let blake3 = ident::HashValue.of_content(base.state.view())
+    if holding.kept != Some(blake3) {
+        match try await keeping.keep(copied(base.state.view(), alloc), schema: mem::wire::SchemaHash(bytes: base.schema.bytes), incarnation: self.telling.incarnation) {
+            Some(code) => {
+                holding.due_ns = epoch_after(holding.keeping, now_ns: now(self.telling.clock))
+                try await self.telling.tell(report: Report.CheckpointFailed(code: code, bytes: u64.widen(base.state.len())))
+                return false
+            }
+            None => {
+                holding.kept = Some(blake3)
+            }
+        }
+    }
+    let Some(recorder) = self.telling.armed() else {
+        return true
+    }
+    if try await recorder.checkpointed(base) {
+        try await self.telling.tell(report: Report.RecordingEnded)
+    }
+    return true
+} Holder.checkpoint
+
+/// The hibernation image of the component, which it leaves for: calls the handlers of the messages waiting, keeps a checkpoint of its state when a handler ran since the last, and gives its state with the messages its handlers sent it that wait, which it takes from it; `None` for one that keeps no checkpoints, when only an idle one hibernates and this one has a keyed task, when that checkpoint failed or when the state passes the bound of a checkpoint.
+fn Holder.hibernation[H: Stepping and Any](self, mut held: H, mut holding: Holding, only_idle: bool) -> Option[Image] fails nanos::InstanceError uses wait {
+    let Some(keeping) = holding.keeping else {
+        return None
+    }
+    try await self.call_handlers(mut held, mut holding, draining: true)
+    if only_idle and not try await held.quiet() {
+        return None
+    }
+    if holding.due_ns.is_some() and not try await self.checkpoint(held, mut holding) {
+        return None
+    }
+    let os::StateCopy(schema: schema, state: state) = try await held.state(under: None, alloc: self.telling.alloc)
+    if u64.widen(state.len()) > keeping.max_bytes {
+        return None
+    }
+    return Some(Image(state: take state, schema: schema, delayed: try await self.waiting(mut held)))
+} Holder.hibernation
+
+/// The messages the component sent itself that no handler ran for, taken from it, each with the monotonic time at which it falls due.
+fn Holder.waiting[H: Stepping and Any](self, mut held: H) -> mem::List[Delayed] fails nanos::InstanceError uses wait {
+    let now_ns = now(self.telling.clock)
+    var waiting = mem::List[Delayed].empty(self.telling.alloc)
+    loop {
+        let Some(sent) = try await mut held.take_sent(self.telling.alloc) else {
+            return waiting
+        }
+        mut waiting.push(take sent.due(held.protocol(), now_ns))
+    }
+} Holder.waiting
+
+/// Ends the component's service once it is to stop: calls the handlers of the messages waiting, drops the keyed tasks its replays keep, keeps a checkpoint when a handler ran since the last, hands the driver the encoding of its state and the messages it sent itself when `hand` holds, then the replies it gave, and tells the driver that it ends.
+fn Holder.stop[H: Stepping and Any](self, mut held: H, mut holding: Holding, hand: Option[Handing]) -> Ended fails nanos::InstanceError uses wait {
+    try await self.call_handlers(mut held, mut holding, draining: true)
+    try await drop_kept(mut held, mut holding)
+    if holding.due_ns.is_some() {
+        discard try await self.checkpoint(held, mut holding)
+    }
+    match hand {
+        Some(Handing(under: under)) => {
+            let os::StateCopy(schema: schema, state: state) = try await held.state(under, alloc: self.telling.alloc)
+            let delayed = try await self.waiting(mut held)
+            try await self.telling.tell(report: Report.Handed(image: Image(state: take state, schema: schema, delayed: take delayed)))
+        }
+        None => {
+        }
+    }
+    try await self.outgoing.contents().hand_all(reports: self.telling.reports, incarnation: self.telling.incarnation)
+    try await self.telling.tell(report: Report.Ending)
+    return Ended.Stopped
+} Holder.stop
+
+/// Ends the component's service once a hibernation took its image: drops the keyed tasks its replays keep and those it holds, and hands the driver the replies and the summary the component gave, then `image`.
+fn Holder.hibernate[H: Stepping and Any](self, mut held: H, take image: Image, mut holding: Holding) -> Ended fails nanos::InstanceError uses wait {
+    try await drop_kept(mut held, mut holding)
+    for spawned in try await held.held(self.telling.alloc) {
+        try await mut held.drop_held(spawned.key)
+    }
+    try await self.outgoing.contents().hand_all(reports: self.telling.reports, incarnation: self.telling.incarnation)
+    try await self.telling.tell(report: Report.Hibernation(image: Some(take image)))
+    return Ended.Hibernated
+} Holder.hibernate
+
+/// Drops the keyed tasks the component's replays keep, before they start.
+fn drop_kept[H: Stepping and Any](mut held: H, mut holding: Holding) fails nanos::InstanceError uses wait {
+    while holding.tasks.len() > 0 {
+        try await mut held.drop_held(mut holding.tasks.remove(0))
+    }
+} drop_kept

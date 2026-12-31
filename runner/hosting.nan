@@ -1,0 +1,307 @@
+//! The task of the domain of an instance of a bundle's component: it holds the instance the kernel runs from the bundle's image as `hold_component` holds a component of the kernel image, asking the task of the instance for each thing it does.
+
+/// How long a paused instance goes without its holder looking whether it has ended, in nanoseconds.
+const REST_NS: u64 = 1_000_000_000
+
+/// What an instance of a bundle's component takes from its driver before the kernel holds it: what the driver serves it, the number of the checkpoint it restores, the protocol its component serves and its operations by number, the encoding of the protocol schema its bundle gives for it, the executor and allocator of its domain, and what answers for its component.
+pub open linear struct Hosting {
+    serving: Serving
+    restored: Option[u64]
+    protocol: sys::ProtocolHash
+    operations: mem::List[OperationClass]
+    described: Option[mem::Bytes]
+    exec: task::Executor
+    alloc: mem::Alloc
+    replying: Replying
+} Hosting
+
+/// What an instance of a bundle's component takes from its driver, `serving`, with the protocol its component serves, its operations by number, and the executor and allocator of its domain.
+pub fn Hosting.of(
+    take serving: Serving,
+    protocol: sys::ProtocolHash,
+    take operations: mem::List[OperationClass],
+    exec: task::Executor,
+    alloc: mem::Alloc,
+    ) -> Hosting {
+    var given = serving
+    let replying = Replying.of(mut given, alloc)
+    let restored = given.restored()
+    return Hosting(serving: take given, restored: restored, protocol: protocol, operations: take operations, described: None, exec: exec, alloc: alloc, replying: take replying)
+} Hosting.of
+
+/// Keeps `served`, the protocol schema the bundle gives for the component, for the driver.
+pub fn Hosting.describe(mut self, served: Option[sys::ProtocolSchema]) {
+    let Some(schema) = served else {
+        return
+    }
+    var bytes = mem::Bytes.empty(self.alloc)
+    mem::wire::Codec[sys::ProtocolSchema].encode(schema, out: mut bytes)
+    self.described = Some(take bytes)
+} Hosting.describe
+
+/// The runner capability the component hands its replies and summaries through, denied once revoked.
+pub fn Hosting.runner(self) -> sys::Runner {
+    return self.replying.runner()
+} Hosting.runner
+
+/// The state the instance restores with its schema, `None` for a start; a later call gives `None`.
+pub fn Hosting.take_checkpoint(mut self) -> Option[nanos::Checkpoint] {
+    let Some(saved) = mut self.serving.restore.extract() else {
+        return None
+    }
+    let os::Checkpoint(number: _, incarnation: _, bundle: _, schema: schema, time: _, state: state) = saved
+    return Some(nanos::Checkpoint(schema: mem::wire::SchemaHash(bytes: schema.bytes), bytes: take state))
+} Hosting.take_checkpoint
+
+/// The isolated space the instance runs in, none when it runs in the shared space.
+pub fn Hosting.isolation(self) -> Option[Isolation] = self.serving.space
+
+/// What the core holds until the isolated space the instance runs in has let go of it.
+pub fn Hosting.staying(self) -> task::Sender[Unit] {
+    return self.serving.staying.split()
+} Hosting.staying
+
+/// Revokes the runner capability of an instance the kernel never held.
+pub fn Hosting.close(take self) {
+    let Hosting(serving: _, restored: _, protocol: _, operations: _, described: _, exec: _, alloc: _, replying: replying) = self
+    take replying.close()
+} Hosting.close
+
+/// Holds the instance `instance` of the bundle's component as `Driven.run` holds one of the kernel image, once its `start` returned, and ends it. How the instance ended, or the trap that abandoned its domain.
+pub fn Hosting.run(take self, take instance: nanos::Instance) -> Result[Ended, sys::Trap] fails task::Cancelled uses wait {
+    let Hosting(serving: serving, restored: restored, protocol: protocol, operations: operations, described: described, exec: exec, alloc: alloc, replying: replying) = self
+    defer take replying.close()
+    let relaying = relayed_through(serving.space, cell: alloc)
+    let vouching: Option[os::Vouching] = match serving.space {
+        Some(isolated) => Some(isolated.vouching)
+        None => None
+    }
+    let inlet = BundleInlet(inbox: mem::Shared.of(instance.inbox(), alloc), protocol: protocol, vouching: vouching, relaying: relaying)
+    var held = BundleComponent(instance: take instance, serves: protocol, vouching: vouching, met: mem::Shared.of(core::atomic::AtomicBool.of(false), alloc))
+    defer take held.abandon()
+    let pulse = serving.pulse.share()
+    pulse.contents().begin(now(serving.clock))
+    let started = attempt await held.instance.idle()
+    pulse.contents().rest()
+    let ran = match started {
+        Ok(_) => attempt await hold_component(mut held, begun: Begun(inlet: take inlet, operations: take operations, described: take described, restored: restored, outgoing: replying.outgoing.share()), take serving, exec, alloc)
+        Err(failed) => Err(take failed)
+    }
+    let ended = match ran {
+        Ok(found) => found
+        Err(nanos::InstanceError.Ended) => Ended.Stopped
+        Err(nanos::InstanceError.Cancelled(cancelled)) => fail cancelled
+    }
+    undefer held
+    let left = try await take held.end()
+    try await replying.hand_rest()
+    return match left {
+        nanos::Ended.Returned(_) or nanos::Ended.Cancelled or nanos::Ended.Abandoned => Ok(ended)
+        nanos::Ended.Failed(_) => Ok(Ended.EnvIncomplete)
+        nanos::Ended.Undecodable => Ok(Ended.CheckpointUndecodable)
+        nanos::Ended.Trapped(trap) => Err(take trap)
+    }
+} Hosting.run
+
+/// A component of a bundle, driven through the instance the kernel holds for it: the protocol it serves, what vouches for the headers of its messages in an isolated space, and whether the last wait for an order ended with one.
+linear struct BundleComponent {
+    instance: nanos::Instance
+    serves: sys::ProtocolHash
+    vouching: Option[os::Vouching]
+    met: mem::Shared[core::atomic::AtomicBool]
+} BundleComponent
+
+impl BundleComponent: Stepping
+
+fn BundleComponent.protocol(self) -> sys::ProtocolHash {
+    return self.serves
+} BundleComponent.protocol
+
+/// Waits for the instance's next message while a task of a scope waits for an order, each ending the other's wait.
+fn BundleComponent.waits(
+    self,
+    orders: Orders,
+    bound: Option[u64],
+    clock: sys::Clock,
+    exec: task::Executor,
+    ) -> bool fails nanos::InstanceError uses wait {
+    self.met.contents().store(false)
+    var arrived = false
+    var watching = Some(Watching(orders: orders.share(), met: self.met.share()))
+    try await task::scope(exec, body: fn[mut arrived, mut watching](s: task::Scope) fails nanos::InstanceError uses wait {
+        let Some(Watching(orders: ordered, met: met)) = mut watching.extract() else {
+            return
+        }
+        discard s.spawn(fn[take ordered, take met]() fails task::Cancelled uses wait limits stack 8_192 {
+            let found = match bound {
+                Some(ns) => (try await task::within_ns(clock, ns, body: fn() fails task::Cancelled uses wait {
+                    try await ordered.wait()
+                })).is_some()
+                None => try await awaited_order(ordered)
+            }
+            met.contents().store(found)
+            s.cancel()
+        })
+        try await self.instance.incoming()
+        arrived = true
+        s.cancel()
+    })
+    return arrived or self.met.contents().load()
+} BundleComponent.waits
+
+/// What the task waiting for an order while its component waits for a message takes: the orders, and where it tells that one came.
+struct Watching {
+    orders: Orders
+    met: mem::Shared[core::atomic::AtomicBool]
+} Watching
+
+/// True once `orders` has an order or a nudge.
+fn awaited_order(orders: Orders) -> bool fails task::Cancelled uses wait {
+    try await orders.wait()
+    return true
+} awaited_order
+
+/// Waits for an order for `REST_NS` at most, then fails when the instance has ended.
+fn BundleComponent.rests(self, orders: Orders, clock: sys::Clock) fails nanos::InstanceError uses wait {
+    discard try await task::within_ns(clock, ns: REST_NS, body: fn() fails task::Cancelled uses wait {
+        try await orders.wait()
+    })
+    discard try await self.instance.idle()
+} BundleComponent.rests
+
+/// Has the instance handle its next message, which its kernel steps under no deadline; telling what it handled only with its encoding.
+fn BundleComponent.step(mut self, pace: Pace, encoded: bool, alloc: mem::Alloc) -> Option[Stepped] fails nanos::InstanceError uses wait {
+    if not encoded {
+        return match try await mut self.instance.step() {
+            true => Some(Stepped(handled: None, encoded: None))
+            false => None
+        }
+    }
+    let Some(nanos::Stepped(handled: handled, encoding: encoding)) = try await mut self.instance.step_encoded() else {
+        return None
+    }
+    let sys::Encoded(bytes: bytes, handles: _) = encoding
+    return Some(Stepped(handled: Some(sys::Handled(header: self.read(handled.header), operation: handled.operation)), encoded: Some(take bytes)))
+} BundleComponent.step
+
+fn BundleComponent.take_sent(mut self, alloc: mem::Alloc) -> Option[Sending] fails nanos::InstanceError uses wait {
+    let Some(nanos::SentCall(operation: _, header: header, delay_ns: delay_ns, encoding: encoding)) = try await mut self.instance.take_sent() else {
+        return None
+    }
+    let work = match self.read(header) {
+        Some(carried) => os::Header.from_bits(carried.bytes)
+        None => os::Header.current()
+    }
+    return Some(Sending(work: work, delay_ns: delay_ns, encoded: take encoding))
+} BundleComponent.take_sent
+
+/// The header `header` of a message of the instance as the core reads it: in an isolated space, the one vouched for, `None` when none was.
+fn BundleComponent.read(self, header: Option[sys::Header]) -> Option[sys::Header] {
+    let Some(carried) = header else {
+        return None
+    }
+    let Some(isolated) = self.vouching else {
+        return Some(carried)
+    }
+    return match isolated.read(carried) {
+        Some(work) => Some(work.carried())
+        None => None
+    }
+} BundleComponent.read
+
+fn BundleComponent.held(self, alloc: mem::Alloc) -> mem::List[sys::HeldTask] fails nanos::InstanceError uses wait {
+    return try await self.instance.held()
+} BundleComponent.held
+
+fn BundleComponent.start_held(mut self, key: u64) fails nanos::InstanceError uses wait {
+    discard try await mut self.instance.start_held(key)
+} BundleComponent.start_held
+
+fn BundleComponent.drop_held(mut self, key: u64) fails nanos::InstanceError uses wait {
+    discard try await mut self.instance.drop_held(key)
+} BundleComponent.drop_held
+
+fn BundleComponent.start_keyed(mut self) fails nanos::InstanceError uses wait {
+    discard try await mut self.instance.start_keyed()
+} BundleComponent.start_keyed
+
+fn BundleComponent.quiet(self) -> bool fails nanos::InstanceError uses wait {
+    return try await self.instance.idle()
+} BundleComponent.quiet
+
+fn BundleComponent.state(self, under: Option[ident::HashValue], alloc: mem::Alloc) -> os::StateCopy fails nanos::InstanceError uses wait {
+    match under {
+        Some(shape) => {
+            match try await self.instance.checkpoint_as(mem::wire::SchemaHash(bytes: shape.bytes)) {
+                Some(nanos::Checkpoint(schema: _, bytes: shaped)) => return os::StateCopy(schema: shape, state: take shaped)
+                None => {
+                }
+            }
+        }
+        None => {
+        }
+    }
+    let nanos::Checkpoint(schema: schema, bytes: bytes) = try await self.instance.checkpoint()
+    return os::StateCopy(schema: ident::HashValue(bytes: schema.bytes), state: take bytes)
+} BundleComponent.state
+
+fn BundleComponent.resumed(mut self, reason: sys::ResumeReason) fails nanos::InstanceError uses wait {
+    try await mut self.instance.resumed(reason)
+} BundleComponent.resumed
+
+fn BundleComponent.pressure(mut self, level: u8) fails nanos::InstanceError uses wait {
+    try await mut self.instance.pressure(level)
+} BundleComponent.pressure
+
+fn BundleComponent.health(mut self) -> sys::HealthReply fails nanos::InstanceError uses wait {
+    return try await mut self.instance.health()
+} BundleComponent.health
+
+fn BundleComponent.suspend(mut self) fails nanos::InstanceError uses wait {
+    try await mut self.instance.suspend()
+} BundleComponent.suspend
+
+fn BundleComponent.wake(mut self) fails nanos::InstanceError uses wait {
+    try await mut self.instance.wake()
+} BundleComponent.wake
+
+/// Ends the instance, telling how it ended.
+fn BundleComponent.end(take self) -> nanos::Ended fails task::Cancelled uses wait {
+    let BundleComponent(instance: instance, serves: _, vouching: _, met: _) = self
+    return try await take instance.end()
+} BundleComponent.end
+
+/// Abandons the instance.
+fn BundleComponent.abandon(take self) {
+    let BundleComponent(instance: instance, serves: _, vouching: _, met: _) = self
+    take instance.abandon()
+} BundleComponent.abandon
+
+/// The inlet of a bundle's component: the inbox of its instance, the protocol it serves, under whose hash each call enters, its schema serving the calls of the client protocols its ports may carry, what vouches for the headers of its calls in an isolated space, and what the kernel draws their replies through.
+struct BundleInlet {
+    inbox: mem::Shared[nanos::Inbox]
+    protocol: sys::ProtocolHash
+    vouching: Option[os::Vouching]
+    relaying: mem::Alloc
+} BundleInlet
+
+impl BundleInlet: Inlet
+
+fn BundleInlet.call(self, take entering: Entering, alloc: mem::Alloc) -> Option[sys::Encoded] fails sys::CallError[Never] uses wait {
+    let Entering(request: request, hash: _, encoded: encoded, own: _, work: work) = entering
+    let header = match self.vouching {
+        Some(isolated) => isolated.vouched(work)
+        None => work.carried()
+    }
+    var given = Some(take encoded)
+    return try await sys::run_headed(header, body: fn[mut given]() -> Option[sys::Encoded] fails sys::CallError[Never] uses wait {
+        let Some(encoding) = mut given.extract() else {
+            return None
+        }
+        return try await self.inbox.contents().call(self.protocol, request, take encoding, alloc: self.relaying)
+    })
+} BundleInlet.call
+
+fn BundleInlet.share(self) -> BundleInlet {
+    return BundleInlet(inbox: self.inbox.share(), protocol: self.protocol, vouching: self.vouching, relaying: self.relaying)
+} BundleInlet.share

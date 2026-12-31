@@ -9,7 +9,7 @@ const AFTER_TRAP_BYTES: u64 = 4_194_304
 /// The bytes one append of a recording's draft gives, and one read of it takes.
 const RECORDING_CHUNK: u32 = 1_048_576
 
-/// Arms the flight recorder of the running instance for `period`, through its holder's order, or for a bundle's component at its holder's next step; whether it could, the instance being recordable. A task of `s` tells `inputs` when the period ends.
+/// Has the holder of the instance arm its flight recorder for `period`, or its next start while it does not run; whether it is an instance that is forked. A task of `s` tells `inputs` when the period ends.
 fn Shared.arm(
     self,
     mut driver: Driver,
@@ -17,21 +17,19 @@ fn Shared.arm(
     inputs: task::Sender[Input],
     s: task::Scope,
     ) -> bool fails task::Cancelled uses wait {
-    if not driver.recordable(self.components) or driver.lifecycle != Some(os::Lifecycle.Running) {
+    if not try await self.forkable(driver.spec, under: os::Rewiring.none(self.config.alloc)) {
         return false
+    }
+    if driver.lifecycle != Some(os::Lifecycle.Running) {
+        try await driver.recorder.defer_arming(period)
+        return true
     }
     let Some(domain) = driver.domain else {
         return false
     }
-    if driver.hosted.is_some() {
-        try await driver.recorder.order_arming(bundle: driver.spec.bundle, period, tape: driver.minted.tape.share())
-    } else {
-        match attempt await domain.deliveries.send(Delivery.Hold(order: HolderOrder.Arm(bundle: driver.spec.bundle, period: period, tape: driver.minted.tape.share()))) {
-            Err(task::SendError.Cancelled(cancelled)) => fail cancelled
-            Err(task::SendError.Closed) => return false
-            Ok(_) => {
-            }
-        }
+    let refused = domain.orders.give(HolderOrder.Arm(bundle: driver.spec.bundle, period: period, tape: driver.minted.tape.share()))
+    if refused.is_some() {
+        return false
     }
     match period.until_ns {
         Some(at) => {
@@ -51,7 +49,7 @@ fn Shared.arm(
 /// Disarms the instance's flight recorder when its armed period is the one ending at `until_ns`, committing its recording.
 fn Shared.disarm_at(self, mut driver: Driver, until_ns: u64, s: task::Scope) fails task::Cancelled uses wait {
     match first try await driver.recorder.period() {
-        Some(period) if period.until_ns == Some(until_ns) => try await self.disarm(mut driver, s)
+        Some(period) if period.until_ns == Some(until_ns) => try await self.disarm(mut driver, interrupted: None, s)
         else => {
         }
     }
@@ -79,14 +77,20 @@ fn Shared.arm_at_start(self, mut driver: Driver, inputs: task::Sender[Input], s:
     }
 } Shared.arm_at_start
 
-/// Ends the armed period of the instance's flight recorder as its domain ended, committing its recording, and has its next start arm it again for the rest of the period; after a `trapped` end, also for 10 minutes or until its next checkpoint.
-fn Shared.recording_ended(self, mut driver: Driver, trapped: bool, s: task::Scope) fails task::Cancelled uses wait {
+/// Ends the armed period of the instance's flight recorder as its domain ended, committing its recording, which ends with the input `interrupted`, if any, and has its next start arm it again for the rest of the period; after a `trapped` end, also for 10 minutes or until its next checkpoint.
+fn Shared.recording_ended(
+    self,
+    mut driver: Driver,
+    trapped: bool,
+    take interrupted: Option[os::RecordedInput],
+    s: task::Scope,
+    ) fails task::Cancelled uses wait {
     var next = match first try await driver.recorder.period() {
         Some(period) if period.until_ns.is_some() => Some(period)
         else => None
     }
-    try await self.disarm(mut driver, s)
-    if trapped and driver.recordable(self.components) {
+    try await self.disarm(mut driver, take interrupted, s)
+    if trapped and try await self.forkable(driver.spec, under: os::Rewiring.none(self.config.alloc)) {
         let after = Period(bound: AFTER_TRAP_BYTES, until_ns: Some(now(self.config.clock).saturating_add(AFTER_TRAP_NS)), to_checkpoint: true)
         next = match next {
             Some(rest) => Some(rest.joined(after))
@@ -106,20 +110,26 @@ fn Shared.end_probation_recording(self, mut driver: Driver, s: task::Scope) fail
         return
     }
     match first try await driver.recorder.period() {
-        Some(period) if period.until_ns.is_none() => try await self.disarm(mut driver, s)
+        Some(period) if period.until_ns.is_none() => try await self.disarm(mut driver, interrupted: None, s)
         else => {
         }
     }
 } Shared.end_probation_recording
 
-/// Disarms the instance's flight recorder and commits its recording to `/state/<moniker>/recording` as a blob, on a task of `s`.
-fn Shared.disarm(self, mut driver: Driver, s: task::Scope) fails task::Cancelled uses wait {
-    let Some(recording) = try await driver.recorder.disarm() else {
+/// Disarms the instance's flight recorder, a probation's inputs kept for the revert of its update, and commits its recording to `/state/<moniker>/recording` as a blob, on a task of `s`, ending with the input `interrupted`, if any, whose handler call trapped.
+fn Shared.disarm(self, mut driver: Driver, take interrupted: Option[os::RecordedInput], s: task::Scope) fails task::Cancelled uses wait {
+    let Some(disarmed) = try await driver.recorder.disarm() else {
         return
     }
     let alloc = self.config.alloc
     if driver.updating.is_some() {
-        mut driver.keep_inputs(copied_inputs(recording.inputs.view(), alloc))
+        mut driver.keep_inputs(copied_inputs(disarmed.inputs.view(), alloc))
+    }
+    var recording = disarmed
+    match interrupted {
+        Some(input) => mut recording.inputs.push(take input)
+        None => {
+        }
     }
     let directory = self.directory.share()
     let view = await when directory => directory.state_view(mut driver.minted, moniker: ident::Moniker(text: driver.moniker.text), principal: ident::Principal(text: driver.spec.principal.text), alloc)
@@ -177,25 +187,12 @@ fn commit_recording(state: store::service::View, take moniker: ident::Moniker, t
 
 /// The recording `/<moniker>/recording` of `state`, a View of `/state`, holds; `None` when it holds none that decodes.
 fn committed_recording(state: store::service::View, moniker: ident::Moniker, alloc: mem::Alloc) -> Option[os::Recording] fails task::Cancelled uses wait {
-    let path = state_dir(moniker, name: "recording", alloc)
-    let node = match first attempt await state.get(ident::Path(text: text::String.of(path.text.as_str(), alloc)), at: None, alloc) {
-        Ok(found) => found
+    let bytes = match first attempt await state.read_blob(state_dir(moniker, name: "recording", alloc), alloc) {
+        Ok(read) => read
         Err(store::service::ViewError.Cancelled(cancelled)) => fail cancelled
         Err(_) => return None
     }
-    var read = Untrusted.of(mem::Bytes.empty(alloc))
-    while u64.widen(read.byte_len()) < node.size {
-        let piece = match first attempt await state.read(ident::Path(text: text::String.of(path.text.as_str(), alloc)), at: Some(node.version), offset: u64.widen(read.byte_len()), length: RECORDING_CHUNK, alloc) {
-            Ok(given) => given
-            Err(store::service::ViewError.Cancelled(cancelled)) => fail cancelled
-            Err(_) => return None
-        }
-        if piece.byte_len() == 0 {
-            return None
-        }
-        mut read.append(piece.view())
-    }
-    return match attempt mem::wire::Codec[os::Recording].decode(read.view(), alloc) {
+    return match attempt mem::wire::Codec[os::Recording].decode(Untrusted.of(bytes.view()), alloc) {
         Ok(recording) => Some(take recording)
         Err(_) => None
     }
@@ -225,7 +222,7 @@ fn keep_arming(take arming: task::Receiver[journal::Arming], routes: task::Cown[
     }
 } keep_arming
 
-/// Re-runs the recorded input `seq` on forks of the instance, from the base of the recording holding it, kept in memory or committed, under the recorded bundle, their store reads reaching `branch`, on a task of `s` telling `done` what it gave; another bundle than the recorded one, and an instance that may hold a resource, are not forked.
+/// Re-runs the recorded input `seq` on forks of the instance, from the base of the recording holding it, kept in memory or committed, under the bundle `bundle` or, when `None`, the recorded one, their store reads reaching `branch`, on a task of `s` telling `done` what it gave; an instance that holds a resource is not forked.
 fn Shared.rerun(
     self,
     mut driver: Driver,
@@ -236,21 +233,23 @@ fn Shared.rerun(
     s: task::Scope,
     ) fails task::Cancelled uses wait {
     let alloc = self.config.alloc
-    if not driver.forkable(self.components) or (bundle.is_some() and bundle != Some(driver.spec.bundle)) {
+    let Some(copy) = duplicate(driver.spec, alloc) else {
+        discard attempt await done.send(Err(os::ControlError.Invalid))
+        return
+    }
+    var spec = copy
+    spec.bundle = bundle.value_or(driver.spec.bundle)
+    if not try await self.forkable(spec, under: os::Rewiring.none(alloc)) {
         discard attempt await done.send(Err(os::ControlError.NotForkable))
         return
     }
     let held = try await driver.recorder.holding(seq, alloc)
     let directory = self.directory.share()
     let view = await when directory => directory.state_view(mut driver.minted, moniker: ident::Moniker(text: driver.moniker.text), principal: ident::Principal(text: driver.spec.principal.text), alloc)
-    let Some(spec) = duplicate(driver.spec, alloc) else {
-        discard attempt await done.send(Err(os::ControlError.Invalid))
-        return
-    }
     let moniker = ident::Moniker(text: driver.moniker.text)
     let header = os::Header.of_work(cause: driver.changed_by, slot: driver.slot)
     let forks = try await self.forks(under: os::Rewiring.none(alloc), given: driver.minted.given_copy(alloc), ingress: driver.minted.ingress)
-    discard s.spawn(fn[take held, take view, take spec, take moniker, take branch, take forks, take done]() fails task::Cancelled uses wait limits stack 65_536 {
+    discard s.spawn(fn[take held, take view, take spec, take moniker, take branch, take forks, take done]() fails task::Cancelled uses wait limits stack 81_920 {
         var recording = held
         if recording.is_none() {
             match view {
@@ -262,7 +261,7 @@ fn Shared.rerun(
             }
         }
         let outcome = match recording {
-            Some(found) => try await forks.rerun(spec, take moniker, branch: branch.as_str(), recording: take found, seq, header)
+            Some(found) => try await forks.rerun(take spec, bundle, take moniker, branch: branch.as_str(), recording: take found, seq, header)
             None => Err(os::ControlError.NotRecorded)
         }
         let answer: Result[os::Outcome, os::ControlError] = match outcome {
@@ -273,10 +272,11 @@ fn Shared.rerun(
     })
 } Shared.rerun
 
-/// Re-runs the inputs of `recording` up to `seq` on forks of the instance `moniker` under `spec`, each from the state the one before ended with, its clock and random source serving the recorded reads, their store reads reaching `branch`: the state the input `seq` started from and what its fork saw; `NotRecorded` when the recording does not hold it, `Diverged` when a re-run handler called another instance or an earlier one ended without a state.
+/// Re-runs the inputs of `recording` up to `seq` on forks of the instance `moniker` under `spec` with the bundle `bundle` or, when `None`, the recorded one, each from the state the one before ended with, its clock and random source serving the recorded reads, their store reads reaching `branch`: the state the input `seq` started from and what its fork saw, or what the first fork that could not be built did; `NotRecorded` when the recording does not hold it, `Diverged` when a re-run handler called another instance or an earlier one ended without a state.
 fn Forks.rerun(
     self,
-    spec: os::InstanceSpec,
+    take spec: os::InstanceSpec,
+    bundle: Option[ident::HashValue],
     take moniker: ident::Moniker,
     branch: Str,
     take recording: os::Recording,
@@ -287,6 +287,8 @@ fn Forks.rerun(
     if recording.inputs.position(fn(input: os::RecordedInput) => input.seq == seq).is_none() {
         return Err(os::ControlError.NotRecorded)
     }
+    var under = spec
+    under.bundle = bundle.value_or(recording.bundle)
     let reached = mem::Shared.of(core::atomic::AtomicBool.of(false), alloc)
     let task::Channel(sender: intake, receiver: calls) = task::Channel[os::Call].bounded(1, alloc)
     var result: Result[os::Rerun, os::ControlError] = Err(os::ControlError.NotRecorded)
@@ -299,7 +301,7 @@ fn Forks.rerun(
         discard s.spawn(fn[take refused, take reaching]() fails task::Cancelled uses wait limits stack 8_192 {
             try await forked_calls(take refused, reaching)
         })
-        result = try await self.rerun_inputs(spec, moniker: ident::Moniker(text: moniker.text), branch, recording: take held, seq, header, intake, reached)
+        result = try await self.rerun_inputs(under, moniker: ident::Moniker(text: moniker.text), branch, recording: take held, seq, header, intake, reached)
         s.cancel()
     })
     return result
@@ -324,7 +326,7 @@ fn Forks.rerun_inputs(
     reached: mem::Shared[core::atomic::AtomicBool],
     ) -> Result[os::Rerun, os::ControlError] fails task::Cancelled uses wait {
     let alloc = self.config.alloc
-    let os::Recording(bundle: bundle, base: base, inputs: inputs) = recording
+    let os::Recording(bundle: _, base: base, inputs: inputs) = recording
     var state = base
     for input in take inputs {
         if input.seq > seq {
@@ -335,15 +337,19 @@ fn Forks.rerun_inputs(
         let Some(copy) = duplicate(spec, alloc) else {
             return Err(os::ControlError.Invalid)
         }
-        let asked = ForkWork(moniker: ident::Moniker(text: moniker.text), spec: take copy, branch: text::String.of(branch, alloc), source: Source.Given(copy: take state), kind: StartKind.Fresh, call: Some(os::ForkCall(hash: hash, encoded: take encoded)), served: Some(take recorded), header: header, runs: true)
+        let asked = ForkWork(moniker: ident::Moniker(text: moniker.text), spec: take copy, branch: text::String.of(branch, alloc), source: Source.Given(copy: take state), kind: StartKind.Fresh, call: Some(os::ForkCall(hash: hash, encoded: take encoded)), own: true, served: Some(take recorded), header: header, runs: true)
         let Some(seen) = try await self.run(take asked, intake: intake.split(), reaching: reached.share()) else {
             return Err(os::ControlError.NotForkable)
         }
         if seen.reached {
             return Err(os::ControlError.Diverged)
         }
-        if number == seq {
-            return Ok(os::Rerun(bundle: bundle, before: take before, forked: take seen))
+        let built = match seen.fault {
+            Some(os::ForkFault.Unbuilt(code: _)) => false
+            else => true
+        }
+        if number == seq or not built {
+            return Ok(os::Rerun(bundle: spec.bundle, before: take before, forked: take seen))
         }
         let Some(after) = seen.state else {
             return Err(os::ControlError.Diverged)
