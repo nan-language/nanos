@@ -12,23 +12,41 @@ const HELD_LARGE: usize = 256
 /// The most records of causes instances opened the core holds for `journal`: those past them are dropped.
 const HELD_CAUSES: usize = 1_024
 
-/// The most metric samples the core holds for `journal`: the samples of a second past them are dropped.
-const HELD_METRICS: usize = 4_096
+/// The most metric samples the core holds for `journal`: the samples of a second that would go past them are dropped, unless it holds none.
+const HELD_METRICS: usize = 1_024
+
+/// The most bytes of payloads and reports the core holds for `journal`, of events and faults too large for the rings: one past them is counted lost.
+const HELD_BYTES: usize = 262_144
 
 /// A capability taking the records the core drained.
 pub open struct Feed {
 } Feed
 
-impl Feed: sys::Kind[Backlog, u8]
+impl Feed: sys::Kind[Feeding, u8]
 
-/// What the core drained and `journal` has not taken, the signal the core posts as it holds more, where the instances `journal` traces go and the orders arming flight recorders, and the causes opened in the boot.
-pub open struct Backlog derives Send {
-    held: task::Cown[Held]
-    signal: mem::Shared[hw::Signal[Unit]]
+/// What a feed reaches: the backlog, where the instances `journal` traces go and the orders arming flight recorders, and the causes opened in the boot.
+struct Feeding {
+    backlog: Backlog
     tracings: task::Sender[mem::List[TracedInstance]]
     armings: task::Sender[Arming]
     causes: Causes
+} Feeding
+
+/// What the core holds for `journal`, through the task that holds it: whichever domain hands to it, none can leave it half changed.
+pub open struct Backlog derives Send {
+    keeping: task::Sender[Keeping]
 } Backlog
+
+/// What comes to the task holding the backlog: a drain, an event or a fault too large for the rings, a log record, the metric samples of a second, or the record of a cause an instance opened, to hold for `journal`; or `journal` asking for all it holds, which goes to `done` once it holds something.
+pub closed enum Keeping {
+    Drained(Drained)
+    Told(Told)
+    Faulted(Faulted)
+    Logged(Logged)
+    Metrics(mem::List[MetricSample])
+    Cause(CauseRecord)
+    Take(done: task::Sender[Fed])
+} Keeping
 
 /// An order arming the flight recorder of the instance `moniker` for `duration_s` seconds, its recording holding at most `bound` bytes; `done` tells whether it was armed, which an instance that may hold a resource never is.
 pub closed struct Arming {
@@ -38,17 +56,11 @@ pub closed struct Arming {
     pub done: task::Sender[bool]
 } Arming
 
-/// The drains held, oldest first, and the records they hold; the events and the faults held, oldest first, and those counted lost since `journal` last took them; the log records held, oldest first, and those counted lost since; the metric samples held; and the records held of the causes instances opened.
+/// What the backlog holds, the records its drains hold, and the bytes of the payloads and reports of its large events and faults.
 struct Held {
-    drains: mem::List[Drained]
+    fed: Fed
     records: usize
-    told: mem::List[Told]
-    faults: mem::List[Faulted]
-    large_lost: u64
-    logs: mem::List[Logged]
-    logs_lost: u64
-    metrics: mem::List[MetricSample]
-    causes: mem::List[CauseRecord]
+    bytes: usize
 } Held
 
 /// An event the core records outside its rings, its payload larger than their records carry: when it happened in monotonic nanoseconds, its kind, its severity and its payload; its source is `supervisor` and its cause the system cause.
@@ -87,149 +99,153 @@ pub closed struct Drained {
 
 /// The root entry of the feeds the core mints, revoked when it closes.
 pub open linear struct MintedFeed derives Send {
-    minter: sys::Minter[Feed, Backlog, u8]
+    minter: sys::Minter[Feed, Feeding, u8]
 } MintedFeed
 
-/// An empty backlog, the instances `journal` traces going to `tracings` and the orders arming flight recorders to `armings`, with the causes `causes` of the boot.
-pub fn Backlog.of(tracings: task::Sender[mem::List[TracedInstance]], armings: task::Sender[Arming], causes: Causes, alloc: mem::Alloc) -> Backlog {
-    return Backlog(held: task::Cown.of(Held(drains: mem::List.empty(alloc), records: 0, told: mem::List.empty(alloc), faults: mem::List.empty(alloc), large_lost: 0, logs: mem::List.empty(alloc), logs_lost: 0, metrics: mem::List.empty(alloc), causes: mem::List.empty(alloc)), alloc), signal: mem::Shared.of(hw::Signal[Unit].empty(), alloc), tracings: tracings.split(), armings: armings.split(), causes: causes.share())
-} Backlog.of
+/// The backlog held by the task that `keeping` leads to.
+pub fn Backlog.of(keeping: task::Sender[Keeping]) -> Backlog = Backlog(keeping: keeping.split())
 
-pub fn Backlog.share(self) -> Backlog {
-    return Backlog(held: self.held.share(), signal: self.signal.share(), tracings: self.tracings.split(), armings: self.armings.split(), causes: self.causes.share())
-} Backlog.share
+pub fn Backlog.share(self) -> Backlog = Backlog(keeping: self.keeping.split())
 
-/// Holds `drained` for `journal`, counting its records lost when the backlog has no room for them, and signals it.
+/// Has the backlog hold `drained`, or count its records lost when it has no room for them.
 pub fn Backlog.hold(self, take drained: Drained) fails task::Cancelled uses wait {
-    let held = self.held.share()
-    var given = Some(take drained)
-    await when mut held {
-        match mut given.extract() {
-            Some(Drained(cpu: cpu, records: records, lost: lost)) => {
-                var kept = records
-                var dropped = lost
-                if held.records + kept.len() > HELD_RECORDS {
-                    dropped += u64.widen(kept.len())
-                    mut kept.truncate(0)
-                }
-                held.records += kept.len()
-                mut held.drains.push(Drained(cpu: cpu, records: take kept, lost: dropped))
-            }
-            None => {
-            }
-        }
-    }
-    self.wake()
+    try await self.keep(Keeping.Drained(take drained))
 } Backlog.hold
 
-/// Holds the event `event` for `journal`, counting it lost when the backlog holds its most large ones, and signals it.
+/// Has the backlog hold the event `event`, or count it lost when it has no room for it.
 pub fn Backlog.hold_told(self, take event: Told) fails task::Cancelled uses wait {
-    let held = self.held.share()
-    var given = Some(take event)
-    await when mut held {
-        match mut given.extract() {
-            Some(told) => {
-                if held.told.len() + held.faults.len() >= HELD_LARGE {
-                    held.large_lost = held.large_lost.saturating_add(1)
-                } else {
-                    mut held.told.push(take told)
-                }
-            }
-            None => {
-            }
-        }
-    }
-    self.wake()
+    try await self.keep(Keeping.Told(take event))
 } Backlog.hold_told
 
-/// Holds the fault `fault` for `journal`, counting it lost when the backlog holds its most large records, and signals it.
+/// Has the backlog hold the fault `fault`, or count it lost when it has no room for it.
 pub fn Backlog.hold_fault(self, take fault: Faulted) fails task::Cancelled uses wait {
-    let held = self.held.share()
-    var given = Some(take fault)
-    await when mut held {
-        match mut given.extract() {
-            Some(faulted) => {
-                if held.told.len() + held.faults.len() >= HELD_LARGE {
-                    held.large_lost = held.large_lost.saturating_add(1)
-                } else {
-                    mut held.faults.push(take faulted)
-                }
-            }
-            None => {
-            }
-        }
-    }
-    self.wake()
+    try await self.keep(Keeping.Faulted(take fault))
 } Backlog.hold_fault
 
-/// Holds `logged` for `journal`, counting it and the records lost before it when the backlog holds its most log records, and signals it.
+/// Has the backlog hold `logged`, or count it and the records lost before it when it has no room for it.
 pub fn Backlog.hold_logged(self, take logged: Logged) fails task::Cancelled uses wait {
-    let held = self.held.share()
-    var given = Some(take logged)
-    await when mut held {
-        match mut given.extract() {
-            Some(record) => {
-                if held.logs.len() >= HELD_LOGS {
-                    held.logs_lost = held.logs_lost.saturating_add(record.lost).saturating_add(1)
-                } else {
-                    mut held.logs.push(take record)
-                }
-            }
-            None => {
-            }
-        }
-    }
-    self.wake()
+    try await self.keep(Keeping.Logged(take logged))
 } Backlog.hold_logged
 
-/// Holds the samples `samples` of one second for `journal`, dropping them when the backlog holds its most samples, and signals it.
+/// Has the backlog hold the samples `samples` of one second, or drop them when it has no room for them.
 pub fn Backlog.hold_metrics(self, take samples: mem::List[MetricSample]) fails task::Cancelled uses wait {
-    let held = self.held.share()
-    var given = Some(take samples)
-    await when mut held {
-        match mut given.extract() {
-            Some(second) => {
-                if held.metrics.len() + second.len() <= HELD_METRICS {
-                    for sample in take second {
-                        mut held.metrics.push(take sample)
-                    }
-                }
-            }
-            None => {
-            }
-        }
-    }
-    self.wake()
+    try await self.keep(Keeping.Metrics(take samples))
 } Backlog.hold_metrics
 
-/// Holds the record `opened` of a cause an instance opened for `journal`, dropping it when the backlog holds its most, and signals it.
+/// Has the backlog hold the record `opened` of a cause an instance opened, or drop it when it has no room for it.
 fn Backlog.hold_cause(self, take opened: CauseRecord) fails task::Cancelled uses wait {
-    let held = self.held.share()
-    var given = Some(take opened)
-    await when mut held {
-        match mut given.extract() {
-            Some(record) => {
-                if held.causes.len() < HELD_CAUSES {
-                    mut held.causes.push(take record)
-                }
-            }
-            None => {
-            }
-        }
-    }
-    self.wake()
+    try await self.keep(Keeping.Cause(take opened))
 } Backlog.hold_cause
 
-fn Backlog.wake(self) {
-    let signal = self.signal.share()
-    hw::without_irqs(fn(t: hw::IrqsDisabled) limits notrap, terminates {
-        signal.contents().post(t, value: Unit)
-    })
-} Backlog.wake
+fn Backlog.keep(self, take given: Keeping) fails task::Cancelled uses wait {
+    match attempt await self.keeping.send(take given) {
+        Err(task::SendError.Cancelled(cancelled)) => fail cancelled
+        else => {
+        }
+    }
+} Backlog.keep
 
-/// A root entry of feeds taking what `backlog` holds.
-pub fn MintedFeed.of(backlog: Backlog, alloc: mem::Alloc) -> MintedFeed {
-    return MintedFeed(minter: sys::Minter[Feed, Backlog, u8].of(backlog.share(), alloc))
+/// Holds what `keeping` brings for `journal`, giving it all to each that asks once it holds something, until nothing comes any more; what an asker that is gone left untaken stays held.
+pub fn keep_backlog(take keeping: task::Receiver[Keeping], alloc: mem::Alloc) fails task::Cancelled uses wait {
+    var receiver = keeping
+    var held = Held.empty(alloc)
+    var asking: Option[task::Sender[Fed]] = None
+    loop {
+        match first try await mut receiver.receive() {
+            Some(Keeping.Take(done: done)) => {
+                asking = Some(take done)
+            }
+            Some(given) => mut held.keep(take given)
+            None => return
+        }
+        if held.is_empty() {
+            continue
+        }
+        let Some(done) = mut asking.extract() else {
+            continue
+        }
+        let Held(fed: fed, records: records, bytes: bytes) = held
+        held = match done.offer(take fed) {
+            Some(untaken) => Held(fed: take untaken, records: records, bytes: bytes)
+            None => Held.empty(alloc)
+        }
+    }
+} keep_backlog
+
+fn Held.empty(alloc: mem::Alloc) -> Held {
+    return Held(fed: Fed(drains: mem::List.empty(alloc), told: mem::List.empty(alloc), faults: mem::List.empty(alloc), large_lost: 0, logs: mem::List.empty(alloc), logs_lost: 0, metrics: mem::List.empty(alloc), causes: mem::List.empty(alloc)), records: 0, bytes: 0)
+} Held.empty
+
+/// Whether nothing is held nor counted lost.
+fn Held.is_empty(self) -> bool {
+    return self.fed.drains.len() == 0 and self.fed.told.len() == 0 and self.fed.faults.len() == 0 and self.fed.large_lost == 0 and self.fed.logs.len() == 0 and self.fed.logs_lost == 0 and self.fed.metrics.len() == 0 and self.fed.causes.len() == 0
+} Held.is_empty
+
+fn Held.keep(mut self, take given: Keeping) {
+    match given {
+        Keeping.Drained(Drained(cpu: cpu, records: records, lost: lost)) => {
+            var kept = records
+            var dropped = lost
+            if self.records + kept.len() > HELD_RECORDS {
+                dropped += u64.widen(kept.len())
+                mut kept.truncate(0)
+            }
+            self.records += kept.len()
+            mut self.fed.drains.push(Drained(cpu: cpu, records: take kept, lost: dropped))
+        }
+        Keeping.Told(event) => {
+            if mut self.holds_large(event.payload.bytes.len()) {
+                mut self.fed.told.push(take event)
+            }
+        }
+        Keeping.Faulted(fault) => {
+            if mut self.holds_large(fault.report.byte_len()) {
+                mut self.fed.faults.push(take fault)
+            }
+        }
+        Keeping.Logged(record) => {
+            if self.fed.logs.len() < HELD_LOGS {
+                mut self.fed.logs.push(take record)
+            } else {
+                self.fed.logs_lost = self.fed.logs_lost.saturating_add(record.lost).saturating_add(1)
+            }
+        }
+        Keeping.Metrics(second) => {
+            if self.fed.metrics.len() == 0 or self.fed.metrics.len() + second.len() <= HELD_METRICS {
+                for sample in take second {
+                    mut self.fed.metrics.push(take sample)
+                }
+            }
+        }
+        Keeping.Cause(record) => {
+            if self.fed.causes.len() < HELD_CAUSES {
+                mut self.fed.causes.push(take record)
+            }
+        }
+        Keeping.Take(done: _) => {
+        }
+    }
+} Held.keep
+
+/// Whether an event or a fault too large for the rings, with a payload or a report of `bytes`, finds room, counted lost otherwise.
+fn Held.holds_large(mut self, bytes: usize) -> bool {
+    if self.fed.told.len() + self.fed.faults.len() >= HELD_LARGE or self.bytes + bytes > HELD_BYTES {
+        self.fed.large_lost = self.fed.large_lost.saturating_add(1)
+        return false
+    }
+    self.bytes += bytes
+    return true
+} Held.holds_large
+
+/// A root entry of feeds taking what `backlog` holds, the instances `journal` traces going to `tracings` and the orders arming flight recorders to `armings`, with the causes `causes` of the boot.
+pub fn MintedFeed.of(
+    backlog: Backlog,
+    tracings: task::Sender[mem::List[TracedInstance]],
+    armings: task::Sender[Arming],
+    causes: Causes,
+    alloc: mem::Alloc,
+    ) -> MintedFeed {
+    return MintedFeed(minter: sys::Minter[Feed, Feeding, u8].of(Feeding(backlog: backlog.share(), tracings: tracings.split(), armings: armings.split(), causes: causes.share()), alloc))
 } MintedFeed.of
 
 pub fn MintedFeed.mint(self) -> Feed {
@@ -244,7 +260,7 @@ pub fn MintedFeed.close(take self) {
 
 /// Has the core trace the handler calls of the instances `instances` names, each until it expires, and of no other; nothing once the feed is stale.
 pub fn Feed.trace(self, take instances: mem::List[TracedInstance]) fails task::Cancelled uses wait {
-    let Some(tracings) = sys::reach(self, body: fn(state: Backlog, record: u8) => state.tracings.split()) else {
+    let Some(tracings) = sys::reach(self, body: fn(state: Feeding, record: u8) => state.tracings.split()) else {
         return
     }
     match attempt await tracings.send(take instances) {
@@ -262,7 +278,7 @@ pub fn Feed.record(
     bound: u64,
     alloc: mem::Alloc,
     ) -> bool fails task::Cancelled uses wait {
-    let Some(armings) = sys::reach(self, body: fn(state: Backlog, record: u8) => state.armings.split()) else {
+    let Some(armings) = sys::reach(self, body: fn(state: Feeding, record: u8) => state.armings.split()) else {
         return false
     }
     let task::Channel(sender: done, receiver: answer) = task::Channel[bool].bounded(1, alloc)
@@ -278,55 +294,29 @@ pub fn Feed.record(
 
 /// The causes opened in the boot, `None` once the feed is stale.
 pub fn Feed.causes(self) -> Option[Causes] {
-    return sys::reach(self, body: fn(state: Backlog, record: u8) => state.causes.share())
+    return sys::reach(self, body: fn(state: Feeding, record: u8) => state.causes.share())
 } Feed.causes
 
-/// What the core holds, oldest first, waiting until it holds something or has counted a log record lost; nothing once the feed is stale.
-pub fn Feed.next(self, alloc: mem::Alloc) -> Fed fails task::Cancelled uses wait {
-    var fed = Fed(drains: mem::List.empty(alloc), told: mem::List.empty(alloc), faults: mem::List.empty(alloc), large_lost: 0, logs: mem::List.empty(alloc), logs_lost: 0, metrics: mem::List.empty(alloc), causes: mem::List.empty(alloc))
-    let Some(backlog) = sys::reach(self, body: fn(state: Backlog, record: u8) => state.share()) else {
-        return fed
+/// What the core holds, oldest first, waiting until it holds something or has counted something lost; `None` once the feed is stale.
+pub fn Feed.next(self, alloc: mem::Alloc) -> Option[Fed] fails task::Cancelled uses wait {
+    let Some(backlog) = sys::reach(self, body: fn(state: Feeding, record: u8) => state.backlog.share()) else {
+        return None
     }
-    loop {
-        let held = backlog.held.share()
-        await when mut held {
-            while held.drains.len() > 0 {
-                mut fed.drains.push(mut held.drains.remove(0))
-            }
-            held.records = 0
-            while held.told.len() > 0 {
-                mut fed.told.push(mut held.told.remove(0))
-            }
-            while held.faults.len() > 0 {
-                mut fed.faults.push(mut held.faults.remove(0))
-            }
-            fed.large_lost = held.large_lost
-            held.large_lost = 0
-            while held.logs.len() > 0 {
-                mut fed.logs.push(mut held.logs.remove(0))
-            }
-            fed.logs_lost = held.logs_lost
-            held.logs_lost = 0
-            while held.metrics.len() > 0 {
-                mut fed.metrics.push(mut held.metrics.remove(0))
-            }
-            while held.causes.len() > 0 {
-                mut fed.causes.push(mut held.causes.remove(0))
-            }
-        }
-        if fed.drains.len() > 0 or fed.told.len() > 0 or fed.faults.len() > 0 or fed.large_lost > 0 or fed.logs.len() > 0 or fed.logs_lost > 0 or fed.metrics.len() > 0 or fed.causes.len() > 0 {
-            return fed
-        }
-        try await backlog.signal.contents().wait()
-    }
+    let task::Channel(sender: done, receiver: fed) = task::Channel[Fed].bounded(1, alloc)
+    try await backlog.keep(Keeping.Take(done: take done))
+    var receiver = fed
+    return try await mut receiver.receive()
 } Feed.next
 
+/// What an asker gone before its answer leaves goes to the next one, and what finds no room is counted.
 test feeds_give_what_the_core_holds_and_count_what_overflows for Feed.next {
-    let alloc = testing::world().alloc
+    let world = testing::world()
+    let alloc = world.alloc
     let task::Channel(sender: tracings, receiver: traced) = task::Channel[mem::List[TracedInstance]].bounded(1, alloc)
     let task::Channel(sender: armings, receiver: _) = task::Channel[Arming].bounded(1, alloc)
-    let backlog = Backlog.of(tracings, armings, causes: Causes.of(boot: 1, alloc), alloc)
-    let minted = MintedFeed.of(backlog, alloc)
+    let task::Channel(sender: keeping, receiver: kept) = task::Channel[Keeping].bounded(4, alloc)
+    let backlog = Backlog.of(keeping)
+    let minted = MintedFeed.of(backlog, tracings, armings, causes: Causes.of(boot: 1, alloc), alloc)
     defer take minted.close()
     let feed = minted.mint()
     var records = mem::List[CoreRecord].empty(alloc)
@@ -336,8 +326,25 @@ test feeds_give_what_the_core_holds_and_count_what_overflows for Feed.next {
     for _ in 0..<(HELD_RECORDS + 1) {
         mut many.push(CoreRecord(record: RingRecord(time: 1, cause: 0, source: 0, kind: STOPPED, severity: 1, flags: 0, argument: 0), more: mem::List.empty(alloc), source: ident::Moniker(text: text::Fixed[59].of("supervisor")), sender: None))
     }
+    let task::Channel(sender: gone, receiver: _) = task::Channel[Fed].bounded(1, alloc)
+    try await backlog.keep(Keeping.Take(done: take gone))
     try await backlog.hold(Drained(cpu: 1, records: take many, lost: 0))
-    let fed = try await feed.next(alloc)
+    var holding = Some(take kept)
+    var taken: Option[Fed] = None
+    try await task::scope(world.exec, body: fn[mut holding, mut taken](s: task::Scope) fails task::Cancelled uses wait {
+        let Some(incoming) = mut holding.extract() else {
+            return
+        }
+        discard s.spawn(fn[take incoming]() fails task::Cancelled uses wait {
+            try await keep_backlog(take incoming, alloc)
+        })
+        taken = try await feed.next(alloc)
+        s.cancel()
+    })
+    let Some(fed) = taken else {
+        expect false
+        return
+    }
     let drains = fed.drains
     expect drains.len() == 2 and drains[0].records.len() == 1 and drains[0].lost == 2
     expect drains[1].cpu == 1 and drains[1].records.len() == 0 and drains[1].lost == u64.widen(HELD_RECORDS + 1)

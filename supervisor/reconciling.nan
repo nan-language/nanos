@@ -10,6 +10,7 @@ struct Reconciled {
 fn reconcile(
     control: os::Control,
     view: store::service::View,
+    live: Option[store::service::View],
     take before: mem::List[ident::Moniker],
     recovery: bool,
     alloc: mem::Alloc,
@@ -26,10 +27,10 @@ fn reconcile(
         for entry in listing.entries {
             var name = text::Fixed[59].empty()
             mut name.append(entry.name.as_str())
-            if not ident::is_moniker(name) or (recovery and name.as_str().find(".").is_some()) {
+            if not ident::is_moniker(name) or (recovery and not os::names_base(name.as_bytes())) {
                 continue
             }
-            match try await converge(control, view, moniker: ident::Moniker(text: name), alloc) {
+            match try await converge(control, view, live, moniker: ident::Moniker(text: name), alloc) {
                 Some(update) => mut updates.push(take update)
                 None => {
                 }
@@ -83,8 +84,14 @@ fn spec_as_of(view: store::service::View, moniker: ident::Moniker, at: Option[id
     return Some(Specified(spec: take spec, version: node.version.number))
 } spec_as_of
 
-/// Brings the instance `moniker` to its specification: has the runner take it, creating the instance when it has none, then stop it when the specification asks, else start it, whatever time that takes. Gives the update it started when the specification names another bundle than the instance runs.
-fn converge(control: os::Control, view: store::service::View, moniker: ident::Moniker, alloc: mem::Alloc) -> Option[Update] fails task::Cancelled uses wait {
+/// Brings the instance `moniker` to its specification: has the runner take it, creating the instance when it has none unless it refused that specification before, then stop it when the specification asks, else start it, whatever time that takes. Gives the update it started when the specification names another bundle than the instance runs.
+fn converge(
+    control: os::Control,
+    view: store::service::View,
+    live: Option[store::service::View],
+    moniker: ident::Moniker,
+    alloc: mem::Alloc,
+    ) -> Option[Update] fails task::Cancelled uses wait {
     let Some(Specified(spec: spec, version: version)) = try await spec_of(view, moniker, alloc) else {
         return None
     }
@@ -102,10 +109,10 @@ fn converge(control: os::Control, view: store::service::View, moniker: ident::Mo
     }
     match attempt await control.specify(ident::Moniker(text: moniker.text), take spec, commit: version, alloc) {
         Err(os::ControlError.Missing) => {
-            let Some(Specified(spec: created, version: _)) = try await spec_of(view, moniker, alloc) else {
-                return None
+            if not try await refused(live, moniker, version, alloc) {
+                try await create(control, view, moniker, reached: None, alloc)
             }
-            try settled(attempt await control.create(ident::Moniker(text: moniker.text), spec: take created, grants: mem::Map.empty(alloc), alloc))
+            return None
         }
         Err(os::ControlError.Cancelled(cancelled)) => fail cancelled
         else => {
@@ -115,6 +122,50 @@ fn converge(control: os::Control, view: store::service::View, moniker: ident::Mo
     return update
 } converge
 
+/// Has the runner create the instance `moniker` from its specification and start it, unless the specification has it stopped; the later of the commits `reached` and of that specification is the desired value it brings the instance to.
+fn create(
+    control: os::Control,
+    view: store::service::View,
+    moniker: ident::Moniker,
+    reached: Option[u64],
+    alloc: mem::Alloc,
+    ) fails task::Cancelled uses wait {
+    let Some(Specified(spec: spec, version: version)) = try await spec_of(view, moniker, alloc) else {
+        return
+    }
+    let stopped = spec.stopped
+    let latest = version.max(reached.value_or(0))
+    match first attempt await control.create(ident::Moniker(text: moniker.text), take spec, grants: mem::Map.empty(alloc), desired: Some(latest), alloc) {
+        Ok(_) => {
+        }
+        Err(os::ControlError.Cancelled(cancelled)) => fail cancelled
+        Err(_) => return
+    }
+    try settled(attempt await control.converge(ident::Moniker(text: moniker.text), stopped: Some(stopped), desired: latest, alloc))
+} create
+
+/// Whether the record of the instance `moniker`, read through the View `live` of `/live/instances`, shows it failed under the specification the commit `version` wrote or a later desired value.
+fn refused(live: Option[store::service::View], moniker: ident::Moniker, version: u64, alloc: mem::Alloc) -> bool fails task::Cancelled uses wait {
+    let Some(view) = live else {
+        return false
+    }
+    let Some(path) = desired("/", alloc).child(moniker.text.as_bytes(), alloc) else {
+        return false
+    }
+    let node = match first attempt await view.get(take path, at: None, alloc) {
+        Ok(found) => found
+        Err(store::service::ViewError.Cancelled(cancelled)) => fail cancelled
+        Err(_) => return false
+    }
+    let Some(value) = node.value else {
+        return false
+    }
+    return match attempt mem::wire::Codec[os::LiveInstance].decode(value.view(), alloc) {
+        Ok(record) => record.state == os::Lifecycle.Failed and record.status.desired >= version
+        Err(_) => false
+    }
+} refused
+
 /// An order's outcome, which the next pass acts on again when it failed; a cancellation stays one.
 fn settled[T](take outcome: Result[T, os::ControlError]) fails task::Cancelled {
     match outcome {
@@ -123,6 +174,15 @@ fn settled[T](take outcome: Result[T, os::ControlError]) fails task::Cancelled {
         }
     }
 } settled
+
+/// Whether an order failed for want of the instance it names, which the runner then has not created; a cancellation stays one.
+fn uncreated[T](take outcome: Result[T, os::ControlError]) -> bool fails task::Cancelled {
+    return match first outcome {
+        Err(os::ControlError.Cancelled(cancelled)) => fail cancelled
+        Err(os::ControlError.Missing) => true
+        else => false
+    }
+} uncreated
 
 /// Sets `stopped` in the specification of the instance `moniker`, which the reconciling pass its commit starts then stops.
 fn mark_stopped(view: store::service::View, take moniker: ident::Moniker, alloc: mem::Alloc) fails task::Cancelled uses wait {
@@ -167,3 +227,52 @@ fn holds(monikers: mem::List[ident::Moniker], moniker: ident::Moniker) -> bool {
     }
     return false
 } holds
+
+/// How many creations of `tally` a runner without any instance is asked for by `converge`, whose store holds its specification as the commit 8 and shows it failed under the one of the commit `failed`.
+fn creations(world: host::World, failed: Option[u64]) -> usize fails task::Cancelled uses wait {
+    let alloc = world.alloc
+    var specified = Shelf.of(alloc)
+    specified.failed = failed
+    let shelf = task::Cown.of(take specified, alloc)
+    let task::Channel(sender: orders, receiver: ordered) = task::Channel[os::Order].bounded(4, alloc)
+    let minted = os::MintedControl.of(orders, grant: None, prefix: None, alloc)
+    defer take minted.close()
+    let control = minted.mint(os::ControlRights(read: true, lifecycle: true, spawn: true, reserved: 0))
+    var given = Some(take ordered)
+    var asked: usize = 0
+    try await task::scope(world.exec, body: fn[mut given, mut asked](s: task::Scope) fails task::Cancelled uses wait {
+        discard s.spawn(fn() fails task::Cancelled uses wait limits stack 16_384 {
+            try await shelved(world, shelf, body: fn(view: store::service::View) fails task::Cancelled uses wait {
+                discard try await converge(control, view, live: Some(view), moniker: ident::Moniker(text: text::Fixed[59].of("tally")), alloc)
+            })
+            discard attempt await control.wake(ident::Moniker(text: text::Fixed[59].of("tally")), alloc)
+        })
+        let Some(receiver) = mut given.extract() else {
+            return
+        }
+        var ordering = receiver
+        loop {
+            let Some(os::Order(action: action, moniker: _, grant: _, done: done, cause: _)) = try await mut ordering.receive() else {
+                return
+            }
+            match first action {
+                os::Action.Create(spec: _, grants: _, desired: Some(8)) => {
+                    asked += 1
+                }
+                os::Action.Wake => return
+                else => {
+                }
+            }
+            discard attempt await done.send(Err(os::ControlError.Missing))
+        }
+    })
+    return asked
+} creations
+
+test an_instance_the_runner_refused_waits_for_another_specification for converge {
+    let world = testing::world()
+    let new = try await creations(world, failed: None)
+    let refused_before = try await creations(world, failed: Some(8))
+    let rewritten = try await creations(world, failed: Some(3))
+    expect new == 1 and refused_before == 0 and rewritten == 1
+} an_instance_the_runner_refused_waits_for_another_specification

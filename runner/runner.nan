@@ -46,6 +46,8 @@ pub interface Machine {
     fn reserve(self, bytes: u64) -> Option[mem::Heap] fails task::Cancelled uses wait
     /// The pool the cell of an instance starting now splits from: of the pools below the top pressure level, the one with the most free memory; `None` while every pool is at the top level.
     fn pool(self) -> Option[Pooled] fails task::Cancelled uses wait
+    /// Whether the memory the core draws on for itself has room for what one more instance takes of it.
+    fn spares(self) -> bool fails task::Cancelled uses wait
     /// The pressure level of pool `pool`, settled on what the pool has drawn now.
     fn settle(self, pool: u32) -> u8 fails task::Cancelled uses wait
     /// The pressure level of each pool, by number, once they differ from `seen`.
@@ -79,10 +81,11 @@ pub interface Machine {
     fn unlend(self, executor: u64)
 } Machine
 
-/// A pool cells split from: its number, the node pool's 0, the allocator of the cell of its whole size, and that size.
+/// A pool cells split from: its number, the node pool's 0, the allocator the cells of instances and sessions split from, the one the core draws through to relay the calls of isolated spaces, which those cells cannot exhaust, and the pool's size.
 pub closed struct Pooled derives Copy {
     pub number: u32
     pub alloc: mem::Alloc
+    pub relays: mem::Alloc
     pub bytes: u64
 } Pooled
 
@@ -100,6 +103,8 @@ pub interface Journal {
     fn span(self, slot: u32, span: Span)
     /// Notes that the slot `slot` names `instance`.
     fn name(self, slot: u32, instance: os::Caller) fails task::Cancelled uses wait
+    /// Notes that the instance the slot `slot` names is gone.
+    fn forget(self, slot: u32) fails task::Cancelled uses wait
 } Journal
 
 /// A handler call: its cause as a header holds it, the monotonic time it began, its time queued in the instance's intake and running, the slot of the sending instance, 0 for the core, the operation it handled, its name cut to 20 bytes, and the kind of the fault that ended it, if one did.
@@ -133,12 +138,13 @@ pub closed enum Event derives Copy, Eq {
     UpdateReverted(old: ident::HashValue, new: ident::HashValue, reason: journal::RevertReason, replayed: u64, dead_lettered: u64)
 } Event
 
-/// The isolated space an incarnation runs in: its label, as events name it, its key, which no other space has, the principal whose code runs there, the bytes it may draw, the incarnation's memory limit, what vouches for the headers of the work it is given there, and what the core draws through serving it.
+/// The isolated space an incarnation runs in: its label, as events name it, its key, which no other space has, the principal whose code runs there, the bytes it may draw, the incarnation's memory limit, how many capabilities its world holds at most, what vouches for the headers of the work it is given there, and what the core draws through serving it.
 pub closed struct Isolation derives Copy {
     pub space: text::Fixed[32]
     pub key: text::Fixed[80]
     pub principal: text::Fixed[64]
     pub bytes: u64
+    pub capabilities: u64
     pub vouching: os::Vouching
     pub relaying: mem::Alloc
 } Isolation
@@ -283,8 +289,9 @@ pub fn run[C: Components and Copy and Send, J: Journal and Send, R: Machine and 
     let task::Channel(sender: orders, receiver: ordered) = task::Channel[os::Order].bounded(QUEUED_ORDERS, alloc)
     let task::Channel(sender: revocations, receiver: revoking) = task::Channel[Revocation].bounded(QUEUED_ORDERS, alloc)
     let task::Channel(sender: lacking, receiver: lacked) = task::Channel[ident::Moniker].bounded(MOST_LACKING, alloc)
+    let os::OpenDesk(desk: desk, work: attended) = os::Desk.open(alloc)
     let Known(specs: specs, grants: grants) = known
-    var listed = Directory(grants: take grants, endpoints: mem::Map.empty(alloc), limited: mem::Map.empty(alloc), claims: mem::Map.empty(alloc), jobs: mem::Set.empty(alloc), jobs_numbered: 0, roles: mem::Map.empty(alloc), slots: mem::Map.empty(alloc), clock: config.clock)
+    var listed = Directory(grants: take grants, endpoints: mem::Map.empty(alloc), limited: mem::Map.empty(alloc), claims: mem::Map.empty(alloc), jobs: mem::Set.empty(alloc), jobs_numbered: 0, roles: mem::Map.empty(alloc), slots: mem::Map.empty(alloc), desk: desk.share(), clock: config.clock)
     var drivers = mem::List[Started].empty(alloc)
     for entry in take specs {
         let mem::KeyValue(key: moniker, value: spec) = entry
@@ -305,15 +312,18 @@ pub fn run[C: Components and Copy and Send, J: Journal and Send, R: Machine and 
     let core = os::MintedControl.of(orders, grant: None, prefix: None, alloc)
     defer take core.close()
     var result: Option[T] = None
-    var waiting = Some(Waiting(drivers: take drivers, ordered: take ordered, revoking: take revoking, tracing: take tracings, arming: take arming, accounting: take accounting, granting: take granting, lacking: take lacked))
+    var waiting = Some(Waiting(drivers: take drivers, ordered: take ordered, revoking: take revoking, tracing: take tracings, arming: take arming, accounting: take accounting, granting: take granting, lacking: take lacked, attended: take attended))
     defer abandon(take waiting)
     try await sys::run_headed(config.work().carried(), body: fn[mut result, mut waiting]() fails E uses wait {
         try await task::scope(config.exec, body: fn[mut result, mut waiting](s: task::Scope) fails E uses wait {
-            let Some(Waiting(drivers: started, ordered: orders_in, revoking: revoking_in, tracing: tracing_in, arming: arming_in, accounting: accounting_in, granting: granting_in, lacking: lacking_in)) = mut waiting.extract() else {
+            let Some(Waiting(drivers: started, ordered: orders_in, revoking: revoking_in, tracing: tracing_in, arming: arming_in, accounting: accounting_in, granting: granting_in, lacking: lacking_in, attended: attended_in)) = mut waiting.extract() else {
                 return
             }
-            discard s.spawn(fn[take started, take orders_in]() fails task::Cancelled uses wait limits stack 163_840 {
+            discard s.spawn(fn[take started, take orders_in]() fails task::Cancelled uses wait limits stack 196_608 {
                 try await shared.govern(take started, orders: take orders_in, journal)
+            })
+            discard s.spawn(fn[take attended_in]() fails task::Cancelled uses wait limits stack 16_384 {
+                try await take attended_in.attend(alloc)
             })
             let revoked = reached.share()
             let revoking_routes = routes.share()
@@ -375,9 +385,9 @@ fn tell_drivers(
 } tell_drivers
 
 /// The calls a driver's intake holds before it takes them, the inputs it holds, and the orders the runner holds before it routes them.
-const QUEUED_CALLS: usize = 64
+const QUEUED_CALLS: usize = 16
 
-const QUEUED_INPUTS: usize = 64
+const QUEUED_INPUTS: usize = 32
 
 const QUEUED_ORDERS: usize = 16
 
@@ -389,7 +399,7 @@ linear struct Started {
     calls: task::Receiver[os::Call]
 } Started
 
-/// What the runner's scope takes once: the drivers, the orders to carry out, the revocations, the instances to trace, the flight recorders to arm, the orders of sessions' accounts, the grants to follow and the instances whose labels `/state` lacks.
+/// What the runner's scope takes once: the drivers, the orders to carry out, the revocations, the instances to trace, the flight recorders to arm, the orders of sessions' accounts, the grants to follow, the instances whose labels `/state` lacks and the work of the desk.
 linear struct Waiting {
     drivers: mem::List[Started]
     ordered: task::Receiver[os::Order]
@@ -399,13 +409,14 @@ linear struct Waiting {
     accounting: task::Receiver[os::AccountOrder]
     granting: task::Receiver[os::Granted]
     lacking: task::Receiver[ident::Moniker]
+    attended: os::DeskWork
 } Waiting
 
 /// Releases the drivers that never ran.
 fn abandon(take waiting: Option[Waiting]) {
     match waiting {
         Some(left) => {
-            let Waiting(drivers: drivers, ordered: _, revoking: _, tracing: _, arming: _, accounting: _, granting: _, lacking: _) = left
+            let Waiting(drivers: drivers, ordered: _, revoking: _, tracing: _, arming: _, accounting: _, granting: _, lacking: _, attended: _) = left
             for each in take drivers {
                 let Started(driver: driver, inputs: _, taken: _, calls: _) = each
                 take driver.abandon()

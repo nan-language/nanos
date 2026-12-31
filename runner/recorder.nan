@@ -1,4 +1,4 @@
-//! Flight recorders: the headers of the last inputs each instance's handler calls took, kept across its incarnations, and while armed a recording of its inputs from a base state.
+//! Flight recorders: the headers of the last inputs each instance's handler calls took, kept across its incarnations, and while armed a recording of its inputs from a base state, which its driver keeps and the holder of its component gives it input by input, so that nothing an instance holds as its domain ends is lost with it.
 
 /// How many inputs a flight recorder holds the headers of.
 const RECORDED_INPUTS: u64 = 16
@@ -6,22 +6,49 @@ const RECORDED_INPUTS: u64 = 16
 /// The operation number of an input whose handler call ended before telling what it took.
 const UNKNOWN_OPERATION: u8 = 0xFF
 
-/// The flight recorder of an instance, which its driver holds and the holders of its incarnations write: the headers of its last inputs, what it keeps while armed, drawn through the driver's `alloc` so that it outlives the instance's domains, whether it is armed, and the period the next start arms it for.
+/// The bytes an input counts in its recording beside its encoding: its place there and the reads of its handler.
+const INPUT_COST: u64 = 256
+
+/// The flight recorder of an instance as its driver and the holders of its incarnations share it: the headers of its last inputs, and the number of the last arming the driver ended.
 pub open struct Recorder derives Send {
     ring: mem::Shared[hw::SpinLock[Ring]]
-    capture: task::Cown[Option[Capture]]
-    armed: mem::Shared[core::atomic::AtomicBool]
-    deferred: task::Cown[Option[Period]]
-    alloc: mem::Alloc
+    ended: mem::Shared[core::atomic::AtomicU64]
 } Recorder
 
-/// What an armed recorder keeps: the recording so far and its bytes, the tape of the instance's clock and random source, and its armed period.
+/// What an instance's driver keeps of its flight recorder: its recording while it is armed, the period the next start arms it for, and the number of the last arming it ordered.
+struct Reel {
+    capture: Option[Capture]
+    deferred: Option[Period]
+    ordered: u64
+} Reel
+
+/// The recording an armed flight recorder makes, so far, the number of its arming, the bytes it counts, its armed period, and what it is drawn through.
 struct Capture {
     recording: os::Recording
+    number: u64
+    bytes: u64
+    period: Period
+    alloc: mem::Alloc
+} Capture
+
+/// What a holder records with while the flight recorder is armed: the number of its arming, the bundle that runs, the armed period, the bytes the recording counts, the tape of the instance's clock and random source, and what the recording is drawn through, the pool of a node rather than the instance's cell, so that an armed recorder leaves the instance all of its memory.
+struct Armed {
+    number: u64
+    bundle: ident::HashValue
+    period: Period
     bytes: u64
     tape: Tape
+    alloc: mem::Alloc
+} Armed
+
+/// What a holder tells the driver as the flight recorder begins a recording or goes on with one: the number of its arming, the bundle that runs, the armed period, the state a recording begins from, `None` when it goes on, and what it is drawn through.
+struct Arming {
+    number: u64
+    bundle: ident::HashValue
     period: Period
-} Capture
+    base: Option[os::StateCopy]
+    alloc: mem::Alloc
+} Arming
 
 /// An armed period: the bytes past which its recording takes a new base at the next quiescence, when it ends in monotonic nanoseconds, never for a probation's, which ends with the probation, and whether the instance's next checkpoint ends it.
 struct Period derives Copy {
@@ -60,43 +87,22 @@ enum SystemCall derives Copy, Eq {
 /// A recorder that has recorded nothing.
 fn Recorder.of(alloc: mem::Alloc) -> Recorder {
     let empty = os::InputHeader.from_bits(Array[u8, 48].filled(0))
-    return Recorder(ring: mem::Shared.of(hw::SpinLock.of(Ring(headers: Array[os::InputHeader, 16].filled(empty), taken: 0, running: None, shown: false)), alloc), capture: task::Cown.of(None, alloc), armed: mem::Shared.of(core::atomic::AtomicBool.of(false), alloc), deferred: task::Cown.of(None, alloc), alloc: alloc)
+    return Recorder(ring: mem::Shared.of(hw::SpinLock.of(Ring(headers: Array[os::InputHeader, 16].filled(empty), taken: 0, running: None, shown: false)), alloc), ended: mem::Shared.of(core::atomic::AtomicU64.of(0), alloc))
 } Recorder.of
 
 fn Recorder.share(self) -> Recorder {
-    return Recorder(ring: self.ring.share(), capture: self.capture.share(), armed: self.armed.share(), deferred: self.deferred.share(), alloc: self.alloc)
+    return Recorder(ring: self.ring.share(), ended: self.ended.share())
 } Recorder.share
 
-/// Whether the recorder keeps a recording.
-fn Recorder.is_armed(self) -> bool {
-    return self.armed.contents().load()
-} Recorder.is_armed
+/// Whether the driver ended the arming numbered `number`.
+fn Recorder.has_ended(self, number: u64) -> bool {
+    return number <= self.ended.contents().load()
+} Recorder.has_ended
 
-/// Arms the recorder for `period` from a copy of the state `base` of the bundle `bundle`, its handlers' reads taken through `tape`; an armed recorder keeps its recording, its period lasting until the later end and holding the larger bound.
-fn Recorder.arm(
-    self,
-    base: os::StateCopy,
-    bundle: ident::HashValue,
-    period: Period,
-    take tape: Tape,
-    ) fails task::Cancelled uses wait {
-    let bytes = u64.widen(base.state.len())
-    var given = Some(Capture(recording: os::Recording(bundle: bundle, base: self.copy_state(base), inputs: mem::List.empty(self.alloc)), bytes: bytes, tape: take tape, period: period))
-    let capture = self.capture.share()
-    await when mut capture {
-        match mut capture.extract() {
-            Some(kept) => {
-                var held = kept
-                held.period = held.period.joined(period)
-                capture = Some(take held)
-            }
-            None => {
-                capture = mut given.extract()
-            }
-        }
-    }
-    self.armed.contents().store(true)
-} Recorder.arm
+/// Ends the arming numbered `number` and those before it: their holder records no more.
+fn Recorder.disarm(self, number: u64) {
+    self.ended.contents().store(number)
+} Recorder.disarm
 
 /// The period lasting until the later end of this one and `other`, never when either never ends, holding the larger bound, which a checkpoint ends only when it ends both.
 fn Period.joined(self, other: Period) -> Period {
@@ -110,173 +116,135 @@ fn Period.joined(self, other: Period) -> Period {
     return Period(bound: self.bound.max(other.bound), until_ns: until_ns, to_checkpoint: self.to_checkpoint and other.to_checkpoint)
 } Period.joined
 
-/// The tape the armed recorder takes its handlers' reads through.
-fn Recorder.tape(self) -> Option[Tape] fails task::Cancelled uses wait {
-    let capture = self.capture.share()
-    return await when capture => match capture {
-        Some(kept) => Some(kept.tape.share())
+/// The same tape and allocator, with the rest as it is.
+fn Armed.share(self) -> Armed {
+    return Armed(number: self.number, bundle: self.bundle, period: self.period, bytes: self.bytes, tape: self.tape.share(), alloc: self.alloc)
+} Armed.share
+
+/// Whether the recording takes a new base at the next quiescence: it passed its bound, and no probation needs it whole.
+fn Armed.rebases(self) -> bool = self.period.until_ns.is_some() and self.bytes > self.period.bound
+
+/// A flight recorder that is not armed.
+fn Reel.empty() -> Reel = Reel(capture: None, deferred: None, ordered: 0)
+
+/// The number the next arming the driver orders takes.
+fn Reel.next(mut self) -> u64 {
+    self.ordered += 1
+    return self.ordered
+} Reel.next
+
+/// The period of the recording the driver keeps, `None` without one.
+fn Reel.period(self) -> Option[Period] {
+    return match self.capture {
+        Some(capture) => Some(capture.period)
         None => None
     }
-} Recorder.tape
+} Reel.period
 
-/// Adds a copy of `input` to the recording of the armed recorder.
-fn Recorder.take_input(self, input: os::RecordedInput) fails task::Cancelled uses wait {
-    var given = Some(os::RecordedInput(seq: input.seq, hash: input.hash, encoded: copied(input.encoded.view(), alloc: self.alloc), recorded: input.recorded.copied(self.alloc)))
-    let capture = self.capture.share()
-    await when mut capture {
-        match mut capture.extract() {
-            Some(kept) => {
-                var held = kept
-                match mut given.extract() {
-                    Some(adding) => {
-                        held.bytes = held.bytes.saturating_add(u64.widen(adding.encoded.len()))
-                        mut held.recording.inputs.push(take adding)
-                    }
-                    None => {
-                    }
-                }
-                capture = Some(take held)
-            }
-            None => {
-            }
-        }
-    }
-} Recorder.take_input
-
-/// The bytes the armed recorder's recording holds, 0 when it is not armed.
-fn Recorder.bytes(self) -> u64 fails task::Cancelled uses wait {
-    let capture = self.capture.share()
-    return await when capture => match capture {
-        Some(kept) => kept.bytes
+/// The bytes the recording the driver keeps counts, 0 without one.
+fn Reel.bytes(self) -> u64 {
+    return match self.capture {
+        Some(capture) => capture.bytes
         None => 0
     }
-} Recorder.bytes
+} Reel.bytes
 
-/// Whether the armed recorder's recording passed its bound, so that it takes a new base at the next quiescence.
-fn Recorder.rebase_due(self) -> bool fails task::Cancelled uses wait {
-    let capture = self.capture.share()
-    return await when capture => match capture {
-        Some(kept) => kept.period.until_ns.is_some() and kept.bytes > kept.period.bound
-        None => false
-    }
-} Recorder.rebase_due
-
-/// Takes a copy of `base` as the recording's base, dropping the inputs before it.
-fn Recorder.rebase(self, base: os::StateCopy) fails task::Cancelled uses wait {
-    var given = Some(self.copy_state(base))
-    let alloc = self.alloc
-    let capture = self.capture.share()
-    await when mut capture {
-        match mut capture.extract() {
-            Some(kept) => {
-                var held = kept
-                match mut given.extract() {
-                    Some(taking) => {
-                        held.bytes = u64.widen(taking.state.len())
-                        held.recording.base = taking
-                        held.recording.inputs = mem::List.empty(alloc)
-                    }
-                    None => {
-                    }
-                }
-                capture = Some(take held)
-            }
-            None => {
-            }
-        }
-    }
-} Recorder.rebase
-
-/// The period of the armed recorder, `None` when it is not armed.
-fn Recorder.period(self) -> Option[Period] fails task::Cancelled uses wait {
-    let capture = self.capture.share()
-    return await when capture => match capture {
-        Some(kept) => Some(kept.period)
+/// What the recording the driver keeps is drawn through, `None` without one.
+fn Reel.alloc(self) -> Option[mem::Alloc] {
+    return match self.capture {
+        Some(capture) => Some(capture.alloc)
         None => None
     }
-} Recorder.period
+} Reel.alloc
 
-/// Takes `base`, the state the component's checkpoint just kept, as the recording's base, unless that checkpoint ends the armed period; whether it does.
-fn Recorder.checkpointed(self, base: os::StateCopy) -> bool fails task::Cancelled uses wait {
-    match first try await self.period() {
-        Some(period) if period.to_checkpoint => return true
-        Some(period) if period.until_ns.is_none() => return false
-        else => {
+/// Begins the recording `arming` tells of, or has the one the driver keeps go on as `arming` tells; false when it goes on with none, the driver having ended it meanwhile.
+fn Reel.begin(mut self, take arming: Arming) -> bool {
+    let Arming(number: number, bundle: bundle, period: period, base: base, alloc: alloc) = arming
+    match base {
+        Some(state) => {
+            let bytes = u64.widen(state.state.len())
+            self.capture = Some(Capture(recording: os::Recording(bundle: bundle, base: take state, inputs: mem::List.empty(alloc)), number: number, bytes: bytes, period: period, alloc: alloc))
+            return true
+        }
+        None => {
         }
     }
-    try await self.rebase(base)
-    return false
-} Recorder.checkpointed
+    let Some(kept) = mut self.capture.extract() else {
+        return false
+    }
+    var going = kept
+    going.number = number
+    going.period = period
+    self.capture = Some(take going)
+    return true
+} Reel.begin
 
-/// A copy of `state` drawn through the recorder's allocator.
-fn Recorder.copy_state(self, state: os::StateCopy) -> os::StateCopy {
-    return os::StateCopy(schema: state.schema, state: copied(state.state.view(), alloc: self.alloc))
-} Recorder.copy_state
+/// Adds `input` to the recording the driver keeps, if any; false when the pool has no room for it.
+fn Reel.add(mut self, take input: os::RecordedInput) -> bool {
+    let Some(kept) = mut self.capture.extract() else {
+        return true
+    }
+    var capture = kept
+    capture.bytes = capture.bytes.saturating_add(counted_bytes(input))
+    let added = attempt mut capture.recording.inputs.try_push(take input)
+    self.capture = Some(take capture)
+    return added.is_ok()
+} Reel.add
 
-/// Disarms the recorder, giving its recording.
-fn Recorder.disarm(self) -> Option[os::Recording] fails task::Cancelled uses wait {
-    self.armed.contents().store(false)
-    var taken: Option[Capture] = None
-    let capture = self.capture.share()
-    await when mut capture {
-        taken = mut capture.extract()
-    }
-    return match taken {
-        Some(kept) => Some(take kept.into_recording())
-        None => None
-    }
-} Recorder.disarm
-
-/// The recording a capture kept.
-fn Capture.into_recording(take self) -> os::Recording {
-    let Capture(recording: recording, bytes: _, tape: _, period: _) = self
-    return recording
-} Capture.into_recording
-
-/// A copy of the armed recorder's recording when it holds the input `seq`.
-fn Recorder.holding(self, seq: u64, alloc: mem::Alloc) -> Option[os::Recording] fails task::Cancelled uses wait {
-    var bytes = mem::Bytes.empty(alloc)
-    let capture = self.capture.share()
-    let holds = await when capture => match capture {
-        Some(kept) => kept.recording.inputs.position(fn(input: os::RecordedInput) => input.seq == seq).is_some()
-        None => false
-    }
-    if not holds {
-        return None
-    }
-    await when capture {
-        match capture {
-            Some(kept) => mem::wire::Codec[os::Recording].encode(kept.recording, out: mut bytes)
-            None => {
-            }
-        }
-    }
-    return match attempt mem::wire::Codec[os::Recording].decode(Untrusted.of(bytes.view()), alloc) {
-        Ok(copy) => Some(take copy)
-        Err(_) => None
-    }
-} Recorder.holding
+/// The bytes `input` counts in its recording.
+fn counted_bytes(input: os::RecordedInput) -> u64 = u64.widen(input.encoded.len()).saturating_add(INPUT_COST)
 
 /// Has the next start arm the recorder for `period`, joined to the period deferred to it already.
-fn Recorder.defer_arming(self, period: Period) fails task::Cancelled uses wait {
-    let deferred = self.deferred.share()
-    await when mut deferred {
-        deferred = match deferred {
-            Some(other) => Some(period.joined(other))
-            None => Some(period)
+fn Reel.defer_arming(mut self, period: Period) {
+    self.deferred = match self.deferred {
+        Some(other) => Some(period.joined(other))
+        None => Some(period)
+    }
+} Reel.defer_arming
+
+/// A copy of the recording the driver keeps, drawn through `alloc`, when it holds the input `seq`; `None` when it does not or `alloc` has no room for it.
+fn Reel.holding(self, seq: u64, alloc: mem::Alloc) -> Option[os::Recording] {
+    let Some(capture) = self.capture else {
+        return None
+    }
+    let recording = capture.recording
+    if recording.inputs.position(fn(input: os::RecordedInput) => input.seq == seq).is_none() {
+        return None
+    }
+    let Some(state) = copied_if_room(recording.base.state.view(), alloc) else {
+        return None
+    }
+    var inputs = mem::List[os::RecordedInput].empty(alloc)
+    for input in recording.inputs {
+        let Some(copy) = input_copy(input, alloc) else {
+            return None
+        }
+        if (attempt mut inputs.try_push(take copy)).is_err() {
+            return None
         }
     }
-} Recorder.defer_arming
+    return Some(os::Recording(bundle: recording.bundle, base: os::StateCopy(schema: recording.base.schema, state: take state), inputs: take inputs))
+} Reel.holding
 
-/// The period deferred to this start, which it takes.
-fn Recorder.take_deferred(self) -> Option[Period] fails task::Cancelled uses wait {
-    var taken: Option[Period] = None
-    let deferred = self.deferred.share()
-    await when mut deferred {
-        taken = mut deferred.extract()
+/// A copy of `input` drawn through `alloc`, `None` when it has no room for it.
+fn input_copy(input: os::RecordedInput, alloc: mem::Alloc) -> Option[os::RecordedInput] {
+    let Some(encoded) = copied_if_room(input.encoded.view(), alloc) else {
+        return None
     }
-    return taken
-} Recorder.take_deferred
+    var recorded = os::Recorded.empty(alloc)
+    for read in input.recorded.clock {
+        if (attempt mut recorded.clock.try_push(read)).is_err() {
+            return None
+        }
+    }
+    for word in input.recorded.random {
+        if (attempt mut recorded.random.try_push(word)).is_err() {
+            return None
+        }
+    }
+    recorded.wall = input.recorded.wall
+    return Some(os::RecordedInput(seq: input.seq, hash: input.hash, encoded: take encoded, recorded: take recorded))
+} input_copy
 
 /// The number the next input the recorder takes gets.
 fn Recorder.next_seq(self) -> u64 {

@@ -27,7 +27,7 @@ fn Shared.fork(
     }
     let renewed = driver.spec.restarts(spec) or driver.spec.rebinds(spec) or driver.spec.bundle != spec.bundle
     let asked_kind = start_kind(from)
-    let source = match self.fork_source(driver, take from, spec) {
+    let source = match self.fork_source(driver, take from, spec, room: try await self.room()) {
         Ok(found) => found
         Err(failure) => {
             discard attempt await done.send(Err(take failure))
@@ -119,11 +119,11 @@ fn covers_device(grant: os::Grant) -> bool {
 
 /// What running forks draws on now, under what `under` makes of specifications and grants, the instance's latest world built from the grants `given`, its flows labelled through `ingress`.
 fn Shared.forks(self, take under: os::Rewiring, take given: mem::Map[u64, os::Grant], ingress: Option[os::Ingress]) -> Forks[C] fails task::Cancelled uses wait {
-    let pool = match try await self.machine.pool() {
-        Some(pooled) => Some(pooled.alloc)
-        None => None
+    var pooled: Option[Pooled] = None
+    if try await self.machine.spares() {
+        pooled = try await self.machine.pool()
     }
-    return Forks(components: self.components, config: self.config, directory: self.directory.share(), withheld: self.withheld, vouching: self.vouching, pool: pool, ingress: ingress, given: take given, under: take under)
+    return Forks(components: self.components, config: self.config, directory: self.directory.share(), withheld: self.withheld, vouching: self.vouching, pooled: pooled, ingress: ingress, given: take given, under: take under)
 } Shared.forks
 
 /// A fork to run: of which instance, under which specification, on which branch, from which state, by which kind of start, handling which call, whether that is a message the instance may have sent itself, serving which reads, under which header, and whether its component runs or its world is only built.
@@ -139,6 +139,14 @@ struct ForkWork {
     header: os::Header
     runs: bool
 } ForkWork
+
+/// The allocator of the pool the forks draw on.
+fn Forks.room(self) -> Option[mem::Alloc] {
+    return match self.pooled {
+        Some(pooled) => Some(pooled.alloc)
+        None => None
+    }
+} Forks.room
 
 /// Runs the fork `asked` from a task of `s`, telling `done` what it saw, another refusing the calls it makes to other instances.
 fn Shared.spawn_fork(
@@ -169,7 +177,7 @@ fn forked_calls(take calls: task::Receiver[os::Call], reaching: mem::Shared[core
             return
         }
         reaching.contents().store(true)
-        try await refuse(take call, answer: os::Answer.ServerStopped)
+        refuse(take call, answer: os::Answer.ServerStopped)
     }
 } forked_calls
 
@@ -201,7 +209,13 @@ fn start_kind(from: os::ForkFrom) -> StartKind {
 } start_kind
 
 /// Where a fork under `spec` of the instance `driver` holds takes its state from, as `from` asks. The state the instance has, a copy its holder takes at quiescence, or its hibernation image, goes to what an update, an Env rebuild or its next message finds, and to what a restart leaves when the instance keeps checkpoints before and after it; a start finds the latest checkpoint alone. `port.full` when the holder has too many copies to take already.
-fn Shared.fork_source(self, driver: Driver, take from: os::ForkFrom, spec: os::InstanceSpec) -> Result[Source, os::ControlError] {
+fn Shared.fork_source(
+    self,
+    driver: Driver,
+    take from: os::ForkFrom,
+    spec: os::InstanceSpec,
+    room: Option[mem::Alloc],
+    ) -> Result[Source, os::ControlError] {
     let checkpointed = spec.durability.class == os::DurabilityClass.Checkpointed
     let kept_across = checkpointed and driver.spec.durability.class == os::DurabilityClass.Checkpointed
     let carried = match from {
@@ -213,7 +227,7 @@ fn Shared.fork_source(self, driver: Driver, take from: os::ForkFrom, spec: os::I
         os::ForkFrom.Live => kept_across or not driver.spec.restarts(spec)
     }
     if carried {
-        match self.state_of(driver) {
+        match self.state_of(driver, room) {
             Ok(Some(held)) => return Ok(take held)
             Ok(None) => {
             }
@@ -226,12 +240,12 @@ fn Shared.fork_source(self, driver: Driver, take from: os::ForkFrom, spec: os::I
     return Ok(Source.Fresh)
 } Shared.fork_source
 
-/// The state the instance has: a copy its holder takes at quiescence while it runs, `port.full` when the holder has too many to take already, or the one its hibernation image holds; `None` when it has neither.
-fn Shared.state_of(self, driver: Driver) -> Result[Option[Source], os::ControlError] {
+/// The state the instance has: a copy its holder takes at quiescence while it runs, `port.full` when the holder has too many to take already, or the one its hibernation image holds, drawn through `room`, `budget.memory-pressure` when that is refused; `None` when it has neither.
+fn Shared.state_of(self, driver: Driver, room: Option[mem::Alloc]) -> Result[Option[Source], os::ControlError] {
     match first driver.domain {
-        Some(domain) if driver.lifecycle == Some(os::Lifecycle.Running) => {
+        Some(_) if driver.lifecycle == Some(os::Lifecycle.Running) => {
             let task::Channel(sender: replying, receiver: replies) = task::Channel[os::StateCopy].bounded(1, alloc: self.config.alloc)
-            if domain.orders.give(HolderOrder.Snapshot(reply: take replying)).is_some() {
+            if driver.orders.give(HolderOrder.Snapshot(reply: take replying)).is_some() {
                 return Err(os::ControlError.Full)
             }
             return Ok(Some(Source.Taken(copy: take replies)))
@@ -242,20 +256,27 @@ fn Shared.state_of(self, driver: Driver) -> Result[Option[Source], os::ControlEr
     let Some(image) = driver.image else {
         return Ok(None)
     }
-    let Some(os::Checkpoint(number: _, incarnation: _, bundle: _, schema: schema, time: _, state: state)) = image.checkpoint(driver.incarnation, bundle: driver.spec.bundle, time: self.config.wall.now(self.config.clock), alloc: self.config.alloc) else {
+    let Some(pool) = room else {
+        return Err(os::ControlError.MemoryPressure)
+    }
+    let kept = match attempt image.checkpoint(driver.incarnation, bundle: driver.spec.bundle, time: self.config.wall.now(self.config.clock), alloc: pool) {
+        Ok(read) => read
+        Err(_) => return Err(os::ControlError.MemoryPressure)
+    }
+    let Some(os::Checkpoint(number: _, incarnation: _, bundle: _, schema: schema, time: _, state: state)) = kept else {
         return Ok(None)
     }
     return Ok(Some(Source.Slept(copy: os::StateCopy(schema: schema, state: take state))))
 } Shared.state_of
 
-/// What running forks draws on: the components, the runner's configuration, the directory worlds draw on, the revoked capabilities, what vouches for the headers of the work of isolated spaces, the pool the fork's cell splits from, none while every pool is at the top pressure level, the ingress labels of the forked instance, which its forks' commits carry, the grants its latest world was built from, when the forks handle its calls, and what their branch makes of specifications and grants.
+/// What running forks draws on: the components, the runner's configuration, the directory worlds draw on, the revoked capabilities, what vouches for the headers of the work of isolated spaces, the pool the fork's cell splits from, none while every pool is at the top pressure level or the core's own memory has no room for a fork, the ingress labels of the forked instance, which its forks' commits carry, the grants its latest world was built from, when the forks handle its calls, and what their branch makes of specifications and grants.
 struct Forks[C: Components and Copy and Send] {
     components: C
     config: Config
     directory: task::Cown[Directory]
     withheld: Withheld
     vouching: os::Vouching
-    pool: Option[mem::Alloc]
+    pooled: Option[Pooled]
     ingress: Option[os::Ingress]
     given: mem::Map[u64, os::Grant]
     under: os::Rewiring
@@ -283,14 +304,14 @@ fn Forks.run(self, take asked: ForkWork, take intake: task::Sender[os::Call], ta
     }
     let config = try await self.configuration(spec, hosted, moniker: ident::Moniker(text: moniker.text), branch: branch.as_str(), mut minted)
     var rewiring = Some(try await self.rewired(branch.as_str(), intake, mut minted))
-    let Some(pool) = self.pool else {
+    let Some(pooled) = self.pooled else {
         return Some(unbuilt(text::Fixed[32].of(MEMORY_PRESSURE), alloc))
     }
     if spec.budget.limit < start_bytes(spec) {
         return Some(trapped_fork(kind: text::String.of(REFUSED_DRAW, alloc), report: refusal_report(REFUSED_DRAW, spec, alloc), alloc))
     }
-    let isolation = isolation_in(space, spec, vouching: self.vouching.naming(header.sender), relaying: pool)
-    let budget = pool.split(usize.widen(spec.budget.limit))
+    let isolation = isolation_in(space, spec, vouching: self.vouching.naming(header.sender), relaying: pooled.relays)
+    let budget = pooled.alloc.split(usize.widen(spec.budget.limit))
     defer take budget.close()
     let account = self.config.exec.split_on(self.config.share(spec.share), alloc: relayed_through(isolation, cell: budget.alloc()))
     defer take account.close()
@@ -338,7 +359,7 @@ fn Forks.hosted(self, spec: os::InstanceSpec, branch: Str, mut minted: Minted) -
     let Some(code) = found else {
         return Err(text::Fixed[32].of("port.server-stopped"))
     }
-    let described = match try await hosted_of(code, bundle: spec.bundle, component: spec.component.as_str(), alloc) {
+    let described = match try await described_apart(code, bundle: spec.bundle, component: spec.component.as_str(), pool: self.room(), exec: self.config.exec, alloc) {
         Ok(read) => read
         Err(failure) => return Err(failure.code())
     }
@@ -393,7 +414,7 @@ fn Forks.restored(
             let Some(view) = found else {
                 return Ok(None)
             }
-            return try await restored_from(view, moniker: ident::Moniker(text: moniker.text), numbered: number, alloc)
+            return try await self.restored_apart(view, moniker, numbered: number)
         }
         Source.Taken(copy: copies) => {
             var receiver = copies
@@ -405,6 +426,22 @@ fn Forks.restored(
         Source.Given(copy: copy) or Source.Slept(copy: copy) => Ok(Some(self.restoring(spec, take copy)))
     }
 } Forks.restored
+
+/// The checkpoint `restored_from` gives, read in a run contained on the forks' pool; the code of its trap or of the pool's refusal otherwise.
+fn Forks.restored_apart(self, view: store::service::View, moniker: ident::Moniker, numbered: Option[u64]) -> Result[Option[os::Checkpoint], text::Fixed[32]] fails task::Cancelled uses wait {
+    let Some(cell) = contained_cell(self.room(), bytes: 0) else {
+        return Err(text::Fixed[32].of(MEMORY_PRESSURE))
+    }
+    defer take cell.close()
+    let alloc = cell.alloc()
+    let owner = moniker.text
+    return match try await sys::Domain.run_sized(fn() -> Result[Option[os::Checkpoint], text::Fixed[32]] fails task::Cancelled uses wait limits stack 65_536 {
+        return try await restored_from(view, moniker: ident::Moniker(text: owner), numbered, alloc)
+    }, stack: CONTAINED_STACK, exec: self.config.exec, alloc) {
+        Ok(read) => read
+        Err(trap) => Err(journal::trap_code(trap.kind()))
+    }
+} Forks.restored_apart
 
 /// What `under` makes of the directory for a world whose ports reach `intake`: the grants it gives, and an endpoint for each instance it specifies, whose bundle's admission record is read on the branch `branch` through a View whose root entry `minted` keeps.
 fn Forks.rewired(self, branch: Str, intake: task::Sender[os::Call], mut minted: Minted) -> Rewired fails task::Cancelled uses wait {
@@ -533,7 +570,7 @@ fn restored_from(view: store::service::View, moniker: ident::Moniker, numbered: 
     }
 } restored_from
 
-/// The configuration record of the instance `moniker` under `spec` on the branch `branch`, its component one of a bundle as `hosted` describes it, through a View of `/sys/config` of that branch whose root entry `minted` keeps; `None` when its component takes none, the branch holds none for it or `store` does not answer.
+/// The configuration record of the instance `moniker` under `spec` on the branch `branch`, its component one of a bundle as `hosted` describes it, read in a run contained on the forks' pool through a View of `/sys/config` of that branch whose root entry `minted` keeps; `None` when its component takes none, the branch holds none for it, `store` does not answer or the pool has no room for the run.
 fn Forks.configuration(
     self,
     spec: os::InstanceSpec,
@@ -556,12 +593,16 @@ fn Forks.configuration(
     let Some(view) = found else {
         return None
     }
-    let Some(path) = ident::Path(text: text::String.of("/", alloc)).child(moniker.text.as_bytes(), alloc) else {
+    let Some(cell) = contained_cell(self.room(), bytes: 0) else {
         return None
     }
-    return match first attempt await view.get(take path, at: None, alloc) {
-        Ok(read) => read.value
-        Err(store::service::ViewError.Cancelled(cancelled)) => fail cancelled
+    defer take cell.close()
+    let drawn = cell.alloc()
+    let owner = moniker.text
+    return match try await sys::Domain.run_sized(fn() -> Option[Untrusted[mem::Bytes]] fails task::Cancelled uses wait limits stack 65_536 {
+        return try await config_record(view, moniker: ident::Moniker(text: owner), alloc: drawn)
+    }, stack: CONTAINED_STACK, exec: self.config.exec, alloc: drawn) {
+        Ok(read) => read
         Err(_) => None
     }
 } Forks.configuration

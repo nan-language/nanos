@@ -284,7 +284,7 @@ Placement is computed when an instance starts, from its bundle's [admission reco
 4. it acts for `system` or `owner`;
 5. its spec's `placement` is not `isolated`.
 
-Admission records conditions 1 and 2 as the bundle's `shared` field. Every other instance runs in the **isolated space** of its principal and provenance class, one space per pair (requires [N55](22-nan.md#n55), [N63](22-nan.md#n63), [N67](22-nan.md#n67), [N70](22-nan.md#n70), [N71](22-nan.md#n71)), named `<principal>/<class>` in `/live`. `keys` runs alone in the isolated space `keys` (requires [N54](22-nan.md#n54)); the other base instances run in the shared space. The mechanics of spaces are [placement mechanics](04-kernel.md#placement-mechanics); isolated spaces require [N23](22-nan.md#n23).
+Admission records conditions 1 and 2 as the bundle's `shared` field. Every other instance runs in an **isolated space** of its principal and provenance class, which no instance of another pair shares (requires [N55](22-nan.md#n55), [N63](22-nan.md#n63), [N67](22-nan.md#n67), [N70](22-nan.md#n70), [N71](22-nan.md#n71)), named `<principal>/<class>` in `/live`; a pair has as many spaces as its instances need ([placement mechanics](04-kernel.md#placement-mechanics)). `keys` runs alone in the isolated space `keys` (requires [N54](22-nan.md#n54)); the other base instances run in the shared space. The mechanics of spaces are [placement mechanics](04-kernel.md#placement-mechanics); isolated spaces require [N23](22-nan.md#n23).
 
 ### Machine conditions
 
@@ -345,5 +345,5 @@ An instance in the shared space pays none of these.
 | `auth.name-taken` | a principal with the child's name exists | [Delegation](#delegation) |
 | `auth.name-too-long` | the child's name exceeds 64 bytes | [Delegation](#delegation) |
 | `auth.not-delegator` | the session's principal is not a human, an agent or a child | [Delegation](#delegation) |
-| `place.unavailable` | an isolated placement on a machine without `user-mode` | [Machine conditions](#machine-conditions) |
+| `place.unavailable` | an isolated placement on a machine without `user-mode`, or of a bundle whose image no isolated space has room for | [Machine conditions](#machine-conditions), [placement mechanics](04-kernel.md#placement-mechanics) |
 | `place.device-unconfined` | a driver of class `agent` on a machine without `iommu` | [Machine conditions](#machine-conditions) |

@@ -6,6 +6,12 @@ const JOB_SPEC_TYPE: Str = "os::JobSpec"
 /// The type of `/state/<moniker>/result`.
 const JOB_RESULT_TYPE: Str = "os::JobResult"
 
+/// The pause before a job's result is written again when the pools had no room for it, in milliseconds.
+const RESULT_RETRY_MS: u64 = 1_000
+
+/// How many times a job's result is written before its outcome gives way to the pools' refusal.
+const RESULT_TRIES: u32 = 60
+
 /// The grant number the root entry of a job's View of the root of its target branch goes under, which no grant has.
 const BRANCH_GRANT: u64 = 0xFFFF_FFFF_FFFF_FFFD
 
@@ -159,17 +165,17 @@ fn Shared.prepare_job(self, mut driver: Driver, sender: task::Sender[Input], s: 
     }
     let bundle = driver.spec.bundle
     let base = self.components.base_job(bundle)
-    let moniker = ident::Moniker(text: driver.moniker.text)
-    let principal = ident::Principal(text: driver.spec.principal.text)
-    let directory = self.directory.share()
-    let states = await when directory => directory.state_view(mut driver.minted, moniker: ident::Moniker(text: moniker.text), principal: ident::Principal(text: principal.text), alloc)
-    let roots = await when directory => directory.own_view(mut driver.minted, grant: BRANCH_GRANT, prefix: "/", branch: target.as_str(), rights: branching(), moniker: ident::Moniker(text: moniker.text), principal: ident::Principal(text: principal.text), alloc)
+    let states = try await self.state_view(mut driver)
+    let roots = try await self.branch_view(mut driver, branch: target.as_str())
+    let owner = driver.moniker.text
+    let room = try await self.room()
+    let exec = self.config.exec
     let inputs = sender.split()
-    discard s.spawn(fn[take record, take moniker, take inputs]() fails task::Cancelled uses wait limits stack 32_768 {
+    discard s.spawn(fn[take record, take inputs]() fails task::Cancelled uses wait limits stack 16_384 {
         let prepared = match states {
             Some(state) => match roots {
                 Some(root) => match codes {
-                    Some(code) => try await prepared_entry(code, bundle, base, state, root, moniker, take record, renamed: not spec_names, alloc)
+                    Some(code) => try await prepared_apart(code, bundle, base, state, root, moniker: ident::Moniker(text: owner), take record, renamed: not spec_names, pool: room, exec)
                     None => Err(text::Fixed[32].of("port.server-stopped"))
                 }
                 None => Err(text::Fixed[32].of("port.server-stopped"))
@@ -179,6 +185,40 @@ fn Shared.prepare_job(self, mut driver: Driver, sender: task::Sender[Input], s: 
         discard attempt await inputs.send(Input.JobPrepared(outcome: take prepared))
     })
 } Shared.prepare_job
+
+/// The View of the root of `branch` for the job the driver runs, `None` when `store` has no specification.
+fn Shared.branch_view(self, mut driver: Driver, branch: Str) -> Option[store::service::View] fails task::Cancelled uses wait {
+    let alloc = self.config.alloc
+    let directory = self.directory.share()
+    return await when directory => directory.own_view(mut driver.minted, grant: BRANCH_GRANT, prefix: "/", branch, rights: branching(), moniker: ident::Moniker(text: driver.moniker.text), principal: ident::Principal(text: driver.spec.principal.text), alloc)
+} Shared.branch_view
+
+/// The next run of a job as `prepared_entry` prepares it, in a run contained on `pool`, the code of its trap or of the pool's refusal otherwise.
+fn prepared_apart(
+    code: store::service::View,
+    bundle: ident::HashValue,
+    base: bool,
+    state: store::service::View,
+    root: store::service::View,
+    moniker: ident::Moniker,
+    take record: mem::Bytes,
+    renamed: bool,
+    pool: Option[mem::Alloc],
+    exec: task::Executor,
+    ) -> Result[Prepared, text::Fixed[32]] fails task::Cancelled uses wait {
+    let Some(cell) = contained_cell(pool, bytes: 0) else {
+        return Err(text::Fixed[32].of(MEMORY_PRESSURE))
+    }
+    defer take cell.close()
+    let alloc = cell.alloc()
+    let owner = moniker.text
+    return match try await sys::Domain.run_sized(fn[take record]() -> Result[Prepared, text::Fixed[32]] fails task::Cancelled uses wait limits stack 65_536 {
+        return try await prepared_entry(code, bundle, base, state, root, moniker: ident::Moniker(text: owner), take record, renamed, alloc)
+    }, stack: CONTAINED_STACK, exec, alloc) {
+        Ok(prepared) => prepared
+        Err(trap) => Err(journal::trap_code(trap.kind()))
+    }
+} prepared_apart
 
 /// The next run of the job `moniker` of the bundle of code hash `bundle`, a base job when `base`, prepared as `prepared_run` prepares it, with the entry the bundle's admission record, read through `code`, a View of `/sys/code`, gives; the code of what failed otherwise.
 fn prepared_entry(
@@ -303,20 +343,26 @@ fn Driver.job_ready(mut self, take prepared: Prepared) -> bool {
     return redirected
 } Driver.job_ready
 
-/// The run of the job of the driver its preparation made ready, `None` for an instance of a component: the View reading the image of its bundle, the encoding of its typed entry's input or of its host-compatible entry's arguments and environment, and its deadline, the run starting at `started` in the isolated space `space`, none for the shared space.
-fn Driver.take_run(mut self, started: ident::WallTime, space: Option[Isolation]) -> Option[mem::Box[JobRun]] {
+/// The encoding of the input of the run of the job its preparation made ready, that of its typed entry or of its host-compatible entry's arguments and environment, drawn through `alloc`; `None` when that is refused.
+fn Job.prepared_input(self, alloc: mem::Alloc) -> Option[mem::Bytes] {
+    return match self.entry.host {
+        true => copied_if_room(self.order.host_input.view(), alloc)
+        false => copied_if_room(self.order.input.view(), alloc)
+    }
+} Job.prepared_input
+
+/// The run of the job of the driver its preparation made ready, `None` for an instance of a component, which has no `input`: the View reading the image of its bundle, its input, and its deadline, the run starting at `started` in the isolated space `space`, none for the shared space.
+fn Driver.take_run(mut self, take input: Option[mem::Bytes], started: ident::WallTime, space: Option[Isolation]) -> Option[mem::Box[JobRun]] {
+    let Some(given) = input else {
+        return None
+    }
     let Some(job) = mut self.job.extract() else {
         return None
     }
     var running = take job.into_contents()
     var launching: Option[mem::Box[JobRun]] = None
     if running.prepared {
-        var input = mem::Bytes.empty(self.alloc)
-        match running.entry.host {
-            true => mut input.append(running.order.host_input.view())
-            false => mut input.append(running.order.input.view())
-        }
-        launching = Some(mem::Heap.of(self.alloc).boxed(JobRun(code: running.code, bundle: self.spec.bundle, input: take input, deadline_s: running.order.deadline_s, space: space)))
+        launching = Some(mem::Heap.of(self.alloc).boxed(JobRun(code: running.code, bundle: self.spec.bundle, input: take given, deadline_s: running.order.deadline_s, space: space)))
         running.started = Some(started)
         running.prepared = false
     }
@@ -684,10 +730,8 @@ fn Shared.job_ended[J: Journal](
     }
     var ended = outcome
     if unexplained(ended) {
-        ended = os::JobOutcome.Cancelled(reason: text::String.of(match cancelled {
-            Some(reason) => reason.as_str()
-            None => "cancel"
-        }, alloc))
+        let reason = cancelled.value_or(text::Fixed[16].of("cancel"))
+        ended = os::JobOutcome.Cancelled(reason: text::String.of(reason.as_str(), alloc))
     }
     let status = match host {
         true => exit_status(ended, alloc)
@@ -716,29 +760,112 @@ fn Shared.job_ended[J: Journal](
         None => {
         }
     }
-    let moniker = ident::Moniker(text: driver.moniker.text)
-    let principal = ident::Principal(text: driver.spec.principal.text)
-    let directory = self.directory.share()
-    let states = await when directory => directory.state_view(mut driver.minted, moniker: ident::Moniker(text: moniker.text), principal: ident::Principal(text: principal.text), alloc)
-    let roots = await when directory => directory.own_view(mut driver.minted, grant: BRANCH_GRANT, prefix: "/", branch: branch.as_str(), rights: branching(), moniker: ident::Moniker(text: moniker.text), principal: ident::Principal(text: principal.text), alloc)
+    let states = try await self.state_view(mut driver)
+    let roots = try await self.branch_view(mut driver, branch: branch.as_str())
     let ended_at = self.config.wall.now(self.config.clock)
+    let owner = driver.moniker.text
+    let room = try await self.room()
+    let exec = self.config.exec
+    let clock = self.config.clock
     let inputs = sender.split()
-    discard s.spawn(fn[take ended, take moniker, take inputs]() fails task::Cancelled uses wait limits stack 32_768 {
-        let Concluded(commit: commit, failure: failure) = try await concluded(roots, writing, moniker, returned, until: hours_after(ended_at, hours: keep_h), alloc)
+    discard s.spawn(fn[take ended, take inputs]() fails task::Cancelled uses wait limits stack 16_384 {
+        let Concluded(commit: commit, failure: failure) = try await concluded_apart(roots, writing, moniker: ident::Moniker(text: owner), returned, until: hours_after(ended_at, hours: keep_h), pool: room, exec, alloc)
         let kind = outcome_name(ended)
         let result = os::JobResult(outcome: take ended, status: status, commit: commit, commit_failure: take failure, seed: seed, started: started.value_or(ended_at), ended: ended_at, cpu_ns: cpu_ns)
         match states {
-            Some(state) => {
-                var bytes = mem::Bytes.empty(alloc)
-                mem::wire::Codec[os::JobResult].encode(result, out: mut bytes)
-                discard try await put_record(state, path: state_dir(moniker, name: "result", alloc), type: store::TypeRef.of(JOB_RESULT_TYPE, schema: mem::wire::Codec[os::JobResult].schema_hash(), alloc), take bytes, alloc)
-            }
+            Some(state) => try await keep_result(state, moniker: ident::Moniker(text: owner), take result, pool: room, exec, clock, alloc)
             None => {
             }
         }
         discard attempt await inputs.send(Input.JobRecorded(Recorded(outcome: kind, commit: commit)))
     })
 } Shared.job_ended
+
+/// Keeps `result` at `/<moniker>/result` of `state`, a View of `/state`, in a run contained on `pool`, tried again while the pool has no room for it; once it had none `RESULT_TRIES` times, the result keeps the pool's refusal for its outcome.
+fn keep_result(
+    state: store::service::View,
+    moniker: ident::Moniker,
+    take result: os::JobResult,
+    pool: Option[mem::Alloc],
+    exec: task::Executor,
+    clock: sys::Clock,
+    alloc: mem::Alloc,
+    ) fails task::Cancelled uses wait {
+    var kept = result
+    for _ in 0..<RESULT_TRIES {
+        if try await wrote_result(state, moniker, result: kept, pool, exec) {
+            return
+        }
+        try await clock.sleep(RESULT_RETRY_MS)
+    }
+    kept.outcome = os::JobOutcome.Failed(text: text::String.of(MEMORY_PRESSURE, alloc))
+    var bytes = mem::Bytes.empty(alloc)
+    mem::wire::Codec[os::JobResult].encode(kept, out: mut bytes)
+    discard try await put_result(state, moniker, take bytes, alloc)
+} keep_result
+
+/// Whether a run contained on `pool` had room to put `result`, which the store may refuse.
+fn wrote_result(
+    state: store::service::View,
+    moniker: ident::Moniker,
+    result: os::JobResult,
+    pool: Option[mem::Alloc],
+    exec: task::Executor,
+    ) -> bool fails task::Cancelled uses wait {
+    let Some(bytes) = encoded_in(result, most: result_bytes(result), pool) else {
+        return false
+    }
+    let Some(cell) = contained_cell(pool, bytes: bytes.len()) else {
+        return false
+    }
+    defer take cell.close()
+    let alloc = cell.alloc()
+    let owner = moniker.text
+    return (try await sys::Domain.run_sized(fn[take bytes]() fails task::Cancelled uses wait limits stack 65_536 {
+        discard try await put_result(state, moniker: ident::Moniker(text: owner), take bytes, alloc)
+    }, stack: CONTAINED_STACK, exec, alloc)).is_ok()
+} wrote_result
+
+/// No fewer bytes than the encoding of `result` takes.
+fn result_bytes(result: os::JobResult) -> usize {
+    let outcome = match result.outcome {
+        os::JobOutcome.Returned(bytes: bytes) => bytes.len()
+        os::JobOutcome.Failed(text: text) or os::JobOutcome.Trapped(text: text) => text.byte_len()
+        os::JobOutcome.Cancelled(reason: reason) => reason.byte_len()
+        os::JobOutcome.Interrupted => 0
+    }
+    return outcome.saturating_add(4_096)
+} result_bytes
+
+/// Puts `bytes`, the encoding of a `JobResult`, at `/<moniker>/result` of `state`; the code of the commit's failure, `None` once committed.
+fn put_result(state: store::service::View, moniker: ident::Moniker, take bytes: mem::Bytes, alloc: mem::Alloc) -> Option[text::Fixed[32]] fails task::Cancelled uses wait {
+    return try await put_record(state, path: state_dir(moniker, name: "result", alloc), type: store::TypeRef.of(JOB_RESULT_TYPE, schema: mem::wire::Codec[os::JobResult].schema_hash(), alloc), take bytes, alloc)
+} put_result
+
+/// What the end of a run does to its branch, as `concluded` does it, in a run contained on `pool`, its failure drawn through `alloc`; nothing, for the code of the pool's refusal, when it has no room for the run.
+fn concluded_apart(
+    root: Option[store::service::View],
+    writing: Option[store::service::View],
+    moniker: ident::Moniker,
+    returned: bool,
+    until: ident::WallTime,
+    pool: Option[mem::Alloc],
+    exec: task::Executor,
+    alloc: mem::Alloc,
+    ) -> Concluded fails task::Cancelled uses wait {
+    let Some(cell) = contained_cell(pool, bytes: 0) else {
+        return Concluded(commit: None, failure: Some(text::String.of(MEMORY_PRESSURE, alloc)))
+    }
+    defer take cell.close()
+    let drawn = cell.alloc()
+    let owner = moniker.text
+    return match try await sys::Domain.run_sized(fn() -> Concluded fails task::Cancelled uses wait limits stack 65_536 {
+        return try await concluded(root, writing, moniker: ident::Moniker(text: owner), returned, until, alloc: drawn)
+    }, stack: CONTAINED_STACK, exec, alloc: drawn) {
+        Ok(ended) => ended
+        Err(trap) => Concluded(commit: None, failure: Some(text::String.of(journal::trap_code(trap.kind()).as_str(), alloc)))
+    }
+} concluded_apart
 
 /// Takes the end of a run of the job of `driver`, once its result is kept as `recorded` tells: emits `instance.job-ended`, then carries out what follows, as the order that stopped it or its restart policy asks.
 fn Shared.job_recorded[J: Journal](

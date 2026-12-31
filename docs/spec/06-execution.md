@@ -15,13 +15,13 @@ An **instance** is a running component ([NaN 26 §Components](https://github.com
 - a durability class, a restart policy and a lifecycle state, defined below;
 - an **incarnation**, a number the runner gives it at every start other than a revival, greater than every earlier incarnation of the instance in the current boot and than the incarnation of the checkpoint it restores.
 
-The **supervisor** of an instance is the instance its moniker's prefix names (`app` for `app.mail`); a top-level instance's supervisor is the base instance `supervisor` ([Base instances](20-base.md)). A plan is refused (`instance.supervisor-missing`) when it writes an instance specification or runs a job whose supervisor does not exist, or removes the specification of an instance that supervises another specification. Removing an instance stops the jobs it supervises. The top-level moniker of a base instance names only that base instance: a plan that writes its specification with another `component`, or creates it on a machine without that base instance, is refused (`instance.reserved-moniker`). The moniker `auth` names no instance ([/sys/config](13-tree.md#sysconfig)): a plan that writes `/sys/instances/auth` or runs a job named `auth` is refused (`instance.reserved-moniker`).
+The **supervisor** of an instance is the instance its moniker's prefix names (`app` for `app.mail`); a top-level instance's supervisor is the base instance `supervisor` ([Base instances](20-base.md)). A plan is refused (`instance.supervisor-missing`) when it writes an instance specification or runs a job whose supervisor does not exist, or removes the specification of an instance that supervises another specification. Removing an instance stops the jobs it supervises. The top-level moniker of a base instance names only that base instance: a plan that writes its specification with another `component`, or creates it on a machine without that base instance, is refused (`instance.reserved-moniker`). The moniker `auth` names no instance ([/sys/config](13-tree.md#sysconfig)): a plan that writes `/sys/instances/auth` or runs a job named `auth` is refused (`instance.reserved-moniker`). A plan that specifies a new instance under the moniker of a [job](#jobs) is refused (`instance.moniker-taken`).
 
 `supervisor` reconciles `/sys/instances` with the instances that exist: as specifications change, it has the runner create, start, update, stop and remove instances. The runner carries out every transition of [Lifecycle](#lifecycle). Base instances follow the rules of this chapter; their specifications come from [genesis](13-tree.md#genesis).
 
 ### Instance specifications
 
-`/sys/instances/<moniker>` holds the **instance specification** of every instance other than a job, an `InstanceSpec` record:
+`/sys/instances/<moniker>` holds the **instance specification** of every instance other than a job, an `InstanceSpec` record whose encoding takes at most 64 KiB (`instance.specification-too-large`):
 
 | Field | Type | Default | Meaning |
 | --- | --- | --- | --- |
@@ -39,7 +39,7 @@ The **supervisor** of an instance is the instance its moniker's prefix names (`a
 | `lazy` | `bool` | `false` | [Lazy start](#lazy-start) |
 | `stopped` | `bool` | `false` | `true` keeps the instance stopped |
 
-The plan steps `start <moniker>` and `stop <moniker>` write `stopped`, and `update <moniker> <hash>` writes `bundle` ([steps](14-changes.md#steps)). Reconciliation applies a change to a running instance as follows:
+A plan that writes a `bundle` that is not admitted is refused with `store.not-found`, and one that writes a `component` its bundle does not hold with `request.invalid-operand`. The plan steps `start <moniker>` and `stop <moniker>` write `stopped`, and `update <moniker> <hash>` writes `bundle` ([steps](14-changes.md#steps)). Reconciliation applies a change to a running instance as follows:
 
 | Change | Effect |
 | --- | --- |
@@ -68,7 +68,7 @@ Each handler call costs one timestamp read, folded into the [account](08-schedul
 
 Every effect a handler requests through its `sys::Cx` (`send`, `after`, `spawn`, `cancel`, and NaN OS's `send_to`, `reply`, `publish` and `sync`) and every store write it requests is held until the handler returns, then released in the order requested. A keyed task the handler spawns starts at release (requires [N8](22-nan.md#n8)). A trap discards the held effects of the handler call it interrupts. `send_to` and `reply` check their credit, port and id when requested, so their failures reach the handler at once ([sends](07-communication.md#sends)).
 
-`Cx.publish(summary)` replaces the instance's published summary, a value of the summary type its protocol declares (requires [N3](22-nan.md#n3), [N4](22-nan.md#n4)). `/live/instances/<moniker>` serves the latest one without calling a handler ([/live](13-tree.md#live)).
+`Cx.publish(summary)` replaces the instance's published summary, a value of the summary type its protocol declares (requires [N3](22-nan.md#n3), [N4](22-nan.md#n4)). A summary takes at most 4 KiB; publishing a longer one fails and leaves the last one. `/live/instances/<moniker>` serves the latest one without calling a handler ([/live](13-tree.md#live)).
 
 ### Runner tables
 
@@ -142,6 +142,7 @@ A **stop** is a specification change setting `stopped` or removing the specifica
 | State | Event | Next | Effect |
 | --- | --- | --- | --- |
 | none | specification created | `starting`; `hibernated` when `lazy`; `stopped` when `stopped` | the intake is created |
+| none | specification created, and the runner refuses the instance: the core has no [memory to spare](05-memory.md#core-reserve), or no admitted bundle holds the component | `failed` | `instance.failed`; the instance has no intake |
 | `stopped` | `stopped` cleared | `starting`, or `hibernated` when `lazy` | |
 | `starting` | [starting](#starting) completes | `running` | `instance.started`; the intake delivers |
 | `starting` | a step of starting sends it to `failed` | `failed` | `instance.failed` |
@@ -253,6 +254,8 @@ The message a handler call was handling when its domain was abandoned is deliver
 | `report` | `text::String` | the trap report ([NaN 11 §Trap reports](https://github.com/nan-language/nan/blob/main/docs/spec/11-errors-domains.md#trap-reports)) or the [fault](04-kernel.md#faults) report |
 | `redeliveries` | `mem::List[Redelivery]` | each redelivery, `Redelivery {cause: Cause, outcome}`, its `outcome` `handled` or the `seq` of the dead letter it became |
 
+While the store takes none, the runner holds the last 16 of an instance, and the messages of the latest up to 1 MiB in all.
+
 The plan step `redeliver <moniker> <seq>` appends the message to the instance's intake under the plan's cause, with the redelivered flag of its header. It fails with `instance.no-dead-letter` when `seq` is not kept, and with `instance.dead-letter-empty` when the record has no `message`. A redelivered request has no caller, so its reply is discarded; its capability fields arrive as stale ids.
 
 ## Hibernation
@@ -335,7 +338,7 @@ A field whose grant is absent denies every operation (requires [N65](22-nan.md#n
 
 `Cancelled` gives its reason: `cancel`, `deadline`, `freeze` or `stop`. When the machine stops while a job runs, the runner records `Interrupted` at the next boot. After `keep_h` hours the job's moniker is free.
 
-`/state/<moniker>/stdout` and `/state/<moniker>/stderr` are [streams](11-store.md#streams) of the bytes the job writes, one record per write, each keeping its last 16 MiB.
+`/state/<moniker>/stdout` and `/state/<moniker>/stderr` are [streams](11-store.md#streams) of the bytes the job writes, one entry per write, or per 32 KiB of a longer one, each keeping its last 16 MiB.
 
 ## Events
 
@@ -357,14 +360,15 @@ A field whose grant is absent denies every operation (requires [N65](22-nan.md#n
 | `instance.checkpoint-too-large` | the encoded state exceeds `Durability.max_bytes` | [Checkpoints](#checkpoints) |
 | `instance.checkpoint-undecodable` | a checkpoint or a hibernation image does not decode under the instance's bundle | [Starting](#starting) |
 | `instance.dead-letter-empty` | the dead letter holds no message | [Dead letters](#dead-letters) |
-| `instance.env-incomplete` | an Env or World field has no source, or a source of another type | [Starting](#starting) |
+| `instance.env-incomplete` | an Env or World field has no source, or a source of another type, or an isolated instance's Env holds more capabilities than a space has room for | [Starting](#starting), [placement mechanics](04-kernel.md#placement-mechanics) |
 | `instance.handler-limit` | a handler call ran past `Limits.handler_s`, and its domain was abandoned | [Handler limits](#handler-limits) |
 | `instance.input-mismatch` | a job's input does not decode as its entry's input type | [Job entries](#job-entries) |
-| `instance.moniker-taken` | a job names a moniker in use | [Job entries](#job-entries) |
+| `instance.moniker-taken` | a job names a moniker in use, or a new instance that of a job | [Job entries](#job-entries), [Instances](#instances) |
 | `instance.no-checkpoint` | the checkpoint named is not kept | [Checkpoints](#checkpoints) |
 | `instance.no-dead-letter` | the dead letter named is not kept | [Dead letters](#dead-letters) |
 | `instance.not-running` | the operation needs a `running` instance | [Hibernation](#hibernation) |
 | `instance.reserved-moniker` | the moniker is reserved for a base instance, or is `auth` | [Instances](#instances) |
+| `instance.specification-too-large` | an instance specification's encoding takes more than 64 KiB | [Instance specifications](#instance-specifications) |
 | `instance.stale-capability` | a `CapId` is stale | [Runner tables](#runner-tables) |
 | `instance.stale-resource` | a `ResId` is stale, or its entry is vacant or occupied against the operation | [Runner tables](#runner-tables) |
 | `instance.supervisor-missing` | a plan leaves an instance without its supervisor | [Instances](#instances) |

@@ -84,7 +84,8 @@ A **credit** bounds what one sending instance has in flight through one minted p
 
 - A one-way message counts from its release until a handler call of the target takes it; a request, from its release until its call ends.
 - A waiting message's memory is charged as [cells and limits](05-memory.md#cells-and-limits) and [transfers](05-memory.md#transfers) state.
-- When the message credit is exhausted, `send_to` fails with `port.full` and `post` waits; when the call credit is exhausted, `call` waits.
+- When the message credit is exhausted, `send_to` fails with `port.full` and `post` waits; when the call credit is exhausted, `call` waits. Those waiting take the credit given back in the order they came, and fail with `port.revoked` once the port is revoked.
+- Each incarnation of the sender starts with the full credit of its ports: what an earlier one had in flight counts against it no more.
 - Messages an instance sends itself, through `Cx.send`, `Cx.after` and its outboxes, take no credit; their entries are charged the same way, and exhaustion traps ([NaN 26 §Component context](https://github.com/nan-language/nan/blob/main/docs/spec/26-components.md#component-context)).
 
 An idle port costs nothing. A message costs one intake entry and two updates of its credit count.

@@ -1,0 +1,410 @@
+//! Starts: a driver starts an incarnation of its instance by drawing its cell, looking up what the store holds for it, building its world and running its domain.
+
+/// The capabilities a world holds without a grant: its source of events, and the one on its ingress labels.
+const OWN_CAPABILITIES: u64 = 2
+
+/// What a start restores: nothing, its component's `start` running; a checkpoint the driver has, of its hibernation image or of the state an earlier domain handed; a copy of the one a restore read, which becomes the latest; or the latest, without which a revival fails, as `needed` tells.
+enum Restoring {
+    Nothing
+    Held(checkpoint: os::Checkpoint)
+    Copied(checkpoint: os::Checkpoint)
+    Latest(needed: bool)
+} Restoring
+
+/// What a start looks up through Views minted before: the component `component` of the bundle `bundle` in the bundle's admission record, the instance's configuration record, and what it restores, its checkpoints kept as `keeping` tells.
+struct Lookup {
+    moniker: ident::Moniker
+    bundle: ident::HashValue
+    component: text::String
+    codes: Option[store::service::View]
+    configs: Option[store::service::View]
+    keeping: Option[Keeping]
+    restoring: Restoring
+} Lookup
+
+/// What a start found: the placement facts of its component's bundle, its configuration record, how its checkpoints are kept, `None` for an instance that keeps none or while `store` takes no calls, the checkpoint it restores, the inputs a revert handles again, and the encoding of the input of a job.
+struct Found {
+    facts: Option[Facts]
+    config: Option[Untrusted[mem::Bytes]]
+    keeping: Option[Keeping]
+    restore: Option[os::Checkpoint]
+    replay: Option[task::Receiver[os::RecordedInput]]
+    input: Option[mem::Bytes]
+} Found
+
+/// Starts an incarnation: draws its cell, looks up through it what the store holds for the instance, builds its world, and runs its domain; for a job, first prepares its run, then runs its `main`.
+fn Shared.start[J: Journal](
+    self,
+    mut driver: Driver,
+    sender: task::Sender[Input],
+    journal: J,
+    s: task::Scope,
+    ) fails task::Cancelled uses wait {
+    driver.lifecycle = Some(os::Lifecycle.Starting)
+    driver.grounded = false
+    if driver.job_unprepared() {
+        try await self.prepare_job(mut driver, sender, s)
+        return
+    }
+    driver.abandonment = Abandonment.Inside
+    driver.cause = driver.changed_by
+    driver.suspended = false
+    driver.started_ns = now(self.config.clock)
+    let kind = driver.starts_as()
+    driver.hibernated = false
+    let budget = match try await self.resources(mut driver) {
+        Ok(cell) => cell
+        Err(code) => {
+            try await self.open_incarnation(mut driver, kind, journal)
+            try await self.not_started(mut driver, code, sender, journal, s)
+            return
+        }
+    }
+    defer take budget.close()
+    let alloc = budget.alloc()
+    let looked = try await self.look_up(mut driver, kind, alloc, s)
+    try await self.open_incarnation(mut driver, kind, journal)
+    let found = match looked {
+        Ok(read) => read
+        Err(code) => {
+            try await self.not_started(mut driver, code, sender, journal, s)
+            return
+        }
+    }
+    self.place(mut driver, facts: found.facts, journal)
+    let drawn = match try await self.incarnation(mut driver, cell: alloc, s) {
+        Ok(built) => built
+        Err(code) => {
+            try await self.not_started(mut driver, code, sender, journal, s)
+            return
+        }
+    }
+    undefer budget
+    try await self.enter(mut driver, take budget, take drawn, take found, kind, sender, journal, s)
+    try await driver.pause_started()
+    if driver.job.is_none() and driver.letters.written.is_none() {
+        try await self.write_letters(mut driver, sender, s)
+    }
+} Shared.start
+
+/// Runs the incarnation `drawn` on the cell `budget`, as a start of kind `kind` that found `found`: gives it its channels, launches its component, or the `main` of a job, and watches it.
+fn Shared.enter[J: Journal](
+    self,
+    mut driver: Driver,
+    take budget: mem::Budget,
+    take drawn: Incarnation,
+    take found: Found,
+    kind: StartKind,
+    sender: task::Sender[Input],
+    journal: J,
+    s: task::Scope,
+    ) fails task::Cancelled uses wait {
+    let alloc = budget.alloc()
+    let Found(facts: _, config: config, keeping: keeping, restore: restore, replay: replay, input: input) = found
+    let Incarnation(space: space, account: account, serial: serial, views: views, world: world, exec: exec) = drawn
+    driver.lost = mem::Set[u64].empty(self.config.alloc)
+    let task::Channel(sender: deliveries, receiver: delivered) = task::Channel[Delivery].bounded(2, alloc: self.config.alloc)
+    let task::Channel(sender: marks, receiver: marked) = task::Channel[Mark].bounded(2, alloc: self.config.alloc)
+    let gauged = marks.split()
+    driver.orders.renew()
+    driver.pulse.contents().renew()
+    let abandoner = mem::Shared.of(sys::Abandoner.new(), alloc: self.config.alloc)
+    let task::Channel(sender: staying, receiver: left) = task::Channel[Unit].bounded(1, alloc: self.config.alloc)
+    let executor = account.id()
+    self.bind(executor, account: driver.slot, reservation: driver.reservation, group: 0)
+    let held = Held(budget: take budget, reserved: driver.spec.budget.reserved, account: take account, serial: take serial, views: take views, shares: self.config.shares(driver.spec.share), intake: driver.intake.share(), bundle: driver.spec.bundle, traps: driver.traps)
+    let header = os::Header.of_work(cause: driver.cause, slot: driver.slot)
+    match mut driver.take_run(take input, started: self.config.wall.now(self.config.clock), space) {
+        Some(ready) => {
+            self.launch_job(s, take ready, take world, take staying, take left, exec, alloc, abandoner: abandoner.share(), take marks, ended: sender.split(), incarnation: driver.incarnation, header)
+            driver.lifecycle = Some(os::Lifecycle.Running)
+            journal.record(driver.slot, cause: driver.cause, event: Event.Started(incarnation: driver.incarnation, from: journal::StartedFrom.Start))
+        }
+        None => self.launch(s, launched: Launched(component: text::String.of(driver.spec.component.as_str(), alloc: self.config.alloc), bundle: driver.bundled(), world: take world, serving: Serving(deliveries: take delivered, orders: driver.orders.share(), reports: sender.split(), marks: take marks, pulse: driver.pulse.share(), slow_ns: u64.widen(driver.spec.handlers.slow_ms) * NS_PER_MS, incarnation: driver.incarnation, clock: self.config.clock, abandoner: abandoner.share(), suspend_ms: driver.suspend_ms.value_or(0), keeping: keeping, restore: take restore, kind: kind, replay: take replay, config: take config, forking: None, recorder: Some(driver.recorder.share()), postponed: driver.unanswered(), space: space, staying: take staying)), take left, exec, alloc, ended: sender.split(), incarnation: driver.incarnation, header)
+    }
+    let limit_ns: Option[u64] = match driver.job {
+        Some(_) => None
+        None => Some(handler_limit_ns(driver.spec.handlers))
+    }
+    self.watch(s, marks: take marked, take held, pulse: driver.pulse.share(), abandoner: abandoner.share(), inputs: sender.split(), incarnation: driver.incarnation, limit_ns, number: driver.slot)
+    if kind == StartKind.Update {
+        match driver.ticking() {
+            Some(ticking) => self.probation(s, inputs: sender.split(), incarnation: driver.incarnation, take ticking)
+            None => {
+            }
+        }
+    }
+    driver.domain = Some(Domain(deliveries: take deliveries, abandoner: take abandoner, outstanding: None, executor: executor, cell: alloc))
+    try await self.gauges.watch(driver.moniker.text.as_str(), watch: take gauged, alloc: self.config.alloc)
+} Shared.enter
+
+/// The kind of the start the instance begins: from the state its former domain handed, for a rebuild of its Env, or for an update or its revert; its revival once it hibernated; otherwise that of a new incarnation.
+fn Driver.starts_as(self) -> StartKind {
+    if self.rebuilt.is_some() {
+        return StartKind.Rebuild
+    }
+    if self.updates() and self.handing() {
+        return StartKind.Update
+    }
+    return match self.hibernated {
+        true => StartKind.Revival
+        false => StartKind.Fresh
+    }
+} Driver.starts_as
+
+/// Opens the start cause of the incarnation a start of kind `kind` begins, a new one but for a revival or a rebuild of its Env, which no component is left to answer the requests postponed before.
+fn Shared.open_incarnation[J: Journal](self, mut driver: Driver, kind: StartKind, journal: J) fails task::Cancelled uses wait {
+    if kind == StartKind.Fresh or kind == StartKind.Update {
+        driver.incarnation += 1
+        mut driver.end_postponed(Ending.ServerStopped)
+        driver.minted.refill()
+    }
+    mut driver.minted.end_log()
+    try await self.recall_labels(mut driver)
+    driver.cause = journal.open(driver.slot, moniker: ident::Moniker(text: driver.moniker.text), incarnation: driver.incarnation, parent: driver.changed_by)
+    driver.own_cause.contents().store(driver.cause)
+} Shared.open_incarnation
+
+/// What a start of kind `kind` of the instance finds, drawn through `alloc`, that of its cell, its incarnation raised to that of a checkpoint a new one restores; or the code of what ends the start. What it looks up in the store, it reads in a run contained on the cell, and tasks of `s` feed a revert its inputs.
+fn Shared.look_up(
+    self,
+    mut driver: Driver,
+    kind: StartKind,
+    alloc: mem::Alloc,
+    s: task::Scope,
+    ) -> Result[Found, text::Fixed[32]] fails task::Cancelled uses wait {
+    let restoring = match mut driver.restores(kind, time: self.config.wall.now(self.config.clock), alloc) {
+        Ok(chosen) => chosen
+        Err(code) => return Err(code)
+    }
+    let lookup = Lookup(moniker: ident::Moniker(text: driver.moniker.text), bundle: driver.spec.bundle, component: text::String.of(driver.spec.component.as_str(), alloc: self.config.alloc), codes: driver.code_view(), configs: try await self.config_view(mut driver), keeping: try await self.keeping(mut driver, alloc), restoring: take restoring)
+    let looked = match lookup.reads() {
+        true => try await sys::Domain.run_sized(fn[take lookup]() -> Result[Found, text::Fixed[32]] fails task::Cancelled uses wait limits stack 65_536 {
+            return try await take lookup.read(alloc)
+        }, stack: CONTAINED_STACK, exec: self.config.exec, alloc)
+        false => Ok(try await take lookup.read(alloc))
+    }
+    var found = match looked {
+        Ok(Ok(read)) => read
+        Ok(Err(code)) => return Err(code)
+        Err(trap) => return Err(journal::trap_code(trap.kind()))
+    }
+    if kind == StartKind.Fresh {
+        driver.incarnation = driver.incarnation.max(found.last_incarnation())
+    }
+    if kind == StartKind.Update and driver.reverts() {
+        found.replay = Some(try await self.feed(driver, cell: alloc, s))
+    }
+    match driver.job {
+        Some(job) => {
+            found.input = job.contents().prepared_input(alloc)
+            if found.input.is_none() {
+                return Err(text::Fixed[32].of(REFUSED_DRAW))
+            }
+        }
+        None => {
+        }
+    }
+    return Ok(take found)
+} Shared.look_up
+
+/// The incarnation whose state the checkpoint to restore holds, 0 without one.
+fn Found.last_incarnation(self) -> u64 {
+    return match self.restore {
+        Some(saved) => saved.incarnation
+        None => 0
+    }
+} Found.last_incarnation
+
+/// What a start of kind `kind` at `time` restores, drawn through `alloc`; the code of what ends the start: `REFUSED_DRAW` when `alloc` cannot supply it, `instance.checkpoint-undecodable` for an image that does not read.
+fn Driver.restores(mut self, kind: StartKind, time: ident::WallTime, alloc: mem::Alloc) -> Result[Restoring, text::Fixed[32]] {
+    let copy = mut self.restoring.extract()
+    let image = mut self.image.extract()
+    let handed = mut self.rebuilt.extract()
+    match kind {
+        StartKind.Rebuild => {
+            let Some(os::StateCopy(schema: schema, state: state)) = handed else {
+                return Ok(Restoring.Nothing)
+            }
+            return Ok(Restoring.Held(checkpoint: os::Checkpoint(number: 0, incarnation: self.incarnation, bundle: self.spec.bundle, schema: schema, time: time, state: take state)))
+        }
+        StartKind.Update => return match self.handed_over(time, alloc) {
+            Some(before) => Ok(Restoring.Held(checkpoint: take before))
+            None => Err(text::Fixed[32].of(REFUSED_DRAW))
+        }
+        StartKind.Revival => {
+            let Some(kept) = image else {
+                return Ok(Restoring.Latest(needed: true))
+            }
+            return match attempt kept.checkpoint(self.incarnation, bundle: self.spec.bundle, time, alloc) {
+                Ok(Some(saved)) => Ok(Restoring.Held(checkpoint: take saved))
+                Ok(None) => Err(text::Fixed[32].of(UNREADABLE_STATE))
+                Err(_) => Err(text::Fixed[32].of(REFUSED_DRAW))
+            }
+        }
+        StartKind.Fresh => {
+        }
+    }
+    if self.spec.durability.class != os::DurabilityClass.Checkpointed {
+        return Ok(Restoring.Nothing)
+    }
+    return Ok(match copy {
+        Some(saved) => Restoring.Copied(checkpoint: take saved)
+        None => Restoring.Latest(needed: false)
+    })
+} Driver.restores
+
+/// Whether looking up asks the store anything.
+fn Lookup.reads(self) -> bool {
+    let restores = match self.restoring {
+        Restoring.Copied(checkpoint: _) or Restoring.Latest(needed: _) => self.keeping.is_some()
+        Restoring.Nothing or Restoring.Held(checkpoint: _) => false
+    }
+    return restores or self.codes.is_some() or self.configs.is_some()
+} Lookup.reads
+
+/// Looks up what the start needs, drawn through `alloc`; the code of the checkpoint it cannot do without.
+fn Lookup.read(take self, alloc: mem::Alloc) -> Result[Found, text::Fixed[32]] fails task::Cancelled uses wait {
+    let Lookup(moniker: moniker, bundle: bundle, component: component, codes: codes, configs: configs, keeping: keeping, restoring: restoring) = self
+    let facts = match codes {
+        Some(code) => match try await hosted_of(code, bundle, component: component.as_str(), alloc) {
+            Ok(hosted) => Some(hosted.facts())
+            Err(_) => None
+        }
+        None => None
+    }
+    let config = match configs {
+        Some(view) => try await config_record(view, moniker, alloc)
+        None => None
+    }
+    match try await restored_state(take restoring, keeping) {
+        Restored.Checkpoint(saved: saved) => return Ok(Found(facts: facts, config: take config, keeping: keeping, restore: Some(take saved), replay: None, input: None))
+        Restored.Nothing => return Ok(Found(facts: facts, config: take config, keeping: keeping, restore: None, replay: None, input: None))
+        Restored.Unreachable => return Ok(Found(facts: facts, config: take config, keeping: None, restore: None, replay: None, input: None))
+        Restored.Unreadable => return Err(text::Fixed[32].of(UNREADABLE_STATE))
+    }
+} Lookup.read
+
+/// Places the incarnation the driver starts, a bundle's component as `facts`, those its bundle's admission record holds now, give it, which a change of the policy may rewrite, and records `place.moved` when its space differs from its previous incarnation's.
+fn Shared.place[J: Journal](self, mut driver: Driver, facts: Option[Facts], journal: J) {
+    match facts {
+        Some(read) => mut driver.replace(read)
+        None => {
+        }
+    }
+    let space = self.space_of(driver)
+    match driver.placed {
+        Some(before) => {
+            if before != space {
+                journal.record(driver.slot, cause: driver.cause, event: Event.Moved(old: before.label(), new: space.label()))
+            }
+        }
+        None => {
+        }
+    }
+    driver.placed = Some(take space)
+} Shared.place
+
+/// What an incarnation runs on: the isolated space it runs in, none for the shared space, its account and the serial executor it runs on when it has one, a job's views, its world, and the executor its tasks run on.
+linear struct Incarnation {
+    space: Option[Isolation]
+    account: task::Account
+    serial: Option[task::Account]
+    views: Option[JobViews]
+    world: nanos::World
+    exec: task::Executor
+} Incarnation
+
+/// The space the instance runs in on this machine: the one its placement gives, the shared space for a base instance alone in a space of its own on a machine without `user-mode`.
+fn Shared.space_of(self, driver: Driver) -> os::Space {
+    let space = driver.space()
+    if self.config.user_mode {
+        return space
+    }
+    return match space {
+        os::Space.Alone(moniker: _) => os::Space.Shared
+        else => space
+    }
+} Shared.space_of
+
+/// The isolated space `space` of an instance under `spec`, the headers of whose work `vouching` vouches for, drawing up to its memory limit, its world holding the capabilities of its wires and grants and those of its events and ingress labels, the core drawing through `relaying` to serve it; `None` for the shared space.
+fn isolation_in(space: os::Space, spec: os::InstanceSpec, vouching: os::Vouching, relaying: mem::Alloc) -> Option[Isolation] {
+    if space == os::Space.Shared {
+        return None
+    }
+    return Some(Isolation(space: space.label(), key: space.key(), principal: spec.principal.text, bytes: spec.budget.limit, capabilities: u64.widen(spec.wiring.len()) + u64.widen(spec.grants.len()) + OWN_CAPABILITIES, vouching: vouching, relaying: relaying))
+} isolation_in
+
+/// The isolated space of the incarnation the driver starts, none for the shared space, or the code of what it lacks: `place.unavailable` on a machine without `user-mode`, `MEMORY_PRESSURE` while every pool is at the top pressure level.
+fn Shared.isolation(self, driver: Driver) -> Result[Option[Isolation], text::Fixed[32]] fails task::Cancelled uses wait {
+    let space = self.space_of(driver)
+    if space == os::Space.Shared {
+        return Ok(None)
+    }
+    if not self.config.user_mode {
+        return Err(text::Fixed[32].of("place.unavailable"))
+    }
+    let Some(pooled) = try await self.machine.pool() else {
+        return Err(text::Fixed[32].of(MEMORY_PRESSURE))
+    }
+    return Ok(isolation_in(space, spec: driver.spec, vouching: self.vouching.naming(driver.slot), relaying: pooled.relays))
+} Shared.isolation
+
+/// The space, account, executor, streams and world of the incarnation the driver starts on the cell `cell`, or the code of what it lacks.
+fn Shared.incarnation(self, mut driver: Driver, cell: mem::Alloc, s: task::Scope) -> Result[Incarnation, text::Fixed[32]] fails task::Cancelled uses wait {
+    let space = match try await self.isolation(driver) {
+        Ok(placed) => placed
+        Err(code) => return Err(code)
+    }
+    let pacing = try await self.pacing(mut driver)
+    let account = self.config.exec.split_on(self.config.share(driver.spec.share), alloc: relayed_through(space, cell))
+    var sources = Some(Sources(clock: self.config.clock, random: self.config.random))
+    if driver.hosted.is_some() or self.components.forkable(driver.spec.component.as_str()) {
+        sources = mut driver.minted.taped_sources(clock: self.config.clock, random: self.config.random, alloc: self.config.alloc)
+    }
+    let Some(drawn) = sources else {
+        take account.close()
+        return Err(text::Fixed[32].of("instance.env-incomplete"))
+    }
+    let serial = pacing.serial(account)
+    let exec = executor_of(account, serial)
+    let request = Request(moniker: ident::Moniker(text: driver.moniker.text), slot: driver.slot, speaks: declared_ports(driver.hosted, alloc: self.config.alloc), cell: cell, exec: exec, clock: pacing.clock(drawn.clock), wall: pacing.wall(self.config.wall), random: drawn.random, withheld: self.withheld, attribution: Some(os::Attribution.of(self.vouching.naming(driver.slot), own: driver.own_cause)), isolated: space.is_some(), orders: self.orders.split(), logs: self.logs.split(), forking: None, alloc: self.config.alloc)
+    let directory = self.directory.share()
+    let built = await when directory => directory.world(driver.spec, minted: mut driver.minted, request)
+    let granted = match built {
+        Ok(found) => found
+        Err(code) => {
+            close_serial(take serial)
+            take account.close()
+            return Err(code)
+        }
+    }
+    var world = granted
+    let viewed = attempt await self.job_views(mut driver, mut world, cell, s)
+    match viewed {
+        Ok(Ok(views)) => return Ok(Incarnation(space: space, account: take account, serial: take serial, views: take views, world: take world, exec: exec))
+        Ok(Err(code)) => {
+            close_serial(take serial)
+            take account.close()
+            return Err(code)
+        }
+        Err(cancelled) => {
+            close_serial(take serial)
+            take account.close()
+            fail cancelled
+        }
+    }
+} Shared.incarnation
+
+/// What a new incarnation takes: the CPU reservation of a `latency` share, admitted unless one is, `budget.over-reservation` when no CPU holds it, then its cell, the reservation ending when the cell is refused.
+fn Shared.resources(self, mut driver: Driver) -> Result[mem::Budget, text::Fixed[32]] fails task::Cancelled uses wait {
+    if not try await self.admit(mut driver) {
+        return Err(text::Fixed[32].of("budget.over-reservation"))
+    }
+    let refusal = match try await self.cell(mut driver) {
+        Ok(cell) => return Ok(take cell)
+        Err(code) => code
+    }
+    try await self.end_reservation(mut driver)
+    return Err(refusal)
+} Shared.resources

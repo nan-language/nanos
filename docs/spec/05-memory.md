@@ -17,12 +17,13 @@ A **pool** is a NaN memory store over one region that the frame allocator gives 
 
 | Pool | Region | Supplies |
 | --- | --- | --- |
-| the core pool | part of the [core reserve](#core-reserve) | the core's cells: journal rings, runner records, capability tables |
+| the core pool | part of the [core reserve](#core-reserve), the top of the largest free range of the node with the most memory | the core's cells: journal rings, runner records, capability tables |
 | a node pool | at start, the largest free range of each NUMA node | instances, principals' sessions and hibernation images |
 | an extra pool | a free range of at least 64 MiB, made when a node pool reaches [pressure](#pressure) level 4 | instances and sessions that start after it |
 
-- The node pool of the node with the most memory leaves RAM ÷ 16 of its range to the frame allocator, which keeps it with every other free range for reserved instances, page tables beyond the core reserve and extra pools.
+- Below the core pool, the node pool of the node with the most memory leaves RAM ÷ 16 of its range to the frame allocator, which keeps it with every other free range for reserved instances, page tables beyond the core reserve and extra pools.
 - Below that part, it gives RAM ÷ 32 of its range to NaN's boot heap, which holds the runtime's records and the core's task stacks.
+- What the core draws in a size that an instance, its messages or the store decide, as a state, a checkpoint, a recording or a record of the store, comes from the cell of the instance it works for or from a node or extra pool, never from the core pool. Work on it runs in a domain of its own, which a refused draw ends without touching the core.
 - At each start, revival and update of a top-level instance, and when a principal's first session opens, the core splits its cell from the pool with the most free memory among the pools of the node of the CPU that runs the start, or of any node when that node has none.
 - An idle pool costs nothing.
 
@@ -39,16 +40,19 @@ A **pool** is a NaN memory store over one region that the frame allocator gives 
 Memory quotas are NaN cells only ([NaN 12 §Budgets](https://github.com/nan-language/nan/blob/main/docs/spec/12-memory.md#budgets)). The cells of a node pool form this tree:
 
 ```text
-node pool          root cell of the pool's store
-├── hibernation    hibernation images, at most a sixteenth of the pool
-├── app            a top-level instance: InstanceSpec.budget.limit, with its intake cell
-│   └── app.mail   a nested instance, split from its supervisor's cell
-├── store          its own cell, with its store cache cell and blob cache cell
-└── agent.ops      a principal's sessions: its memory budget
-    └── s12        one session
+node pool              root cell of the pool's store
+├── lent               all the pool but half its watermark
+│   ├── hibernation    hibernation images, at most a sixteenth of the pool
+│   ├── app            a top-level instance: InstanceSpec.budget.limit, with its intake cell
+│   │   └── app.mail   a nested instance, split from its supervisor's cell
+│   ├── store          its own cell, with its store cache cell and blob cache cell
+│   └── agent.ops      a principal's sessions: its memory budget
+│       └── s12        one session
+└── store, lasting     what outlives a restart of store: at most pool ÷ 64 and 16 MiB
 ```
 
-- An instance's cell has the limit of its specification's `budget` ([`/sys`](13-tree.md#sys)). A top-level instance's cell is split from a pool's root cell ([Pools](#pools)), a nested instance's from its supervisor's cell.
+- The half watermark the lent cell leaves is for what the core draws on the pool itself, as the stacks of [the tasks relaying calls](#stacks): instances and sessions cannot take it.
+- An instance's cell has the limit of its specification's `budget` ([`/sys`](13-tree.md#sys)). A top-level instance's cell is split from a pool's lent cell ([Pools](#pools)), a nested instance's from its supervisor's cell.
 - The runner draws the intake entries and encodings of an instance's waiting messages ([credits](07-communication.md#credits)) through an intake cell split from the sender's cell, so the sender's limit bounds them.
 - A draw is charged to every cell of its chain, and a draw exceeding any limit of the chain is exhaustion where it is made ([NaN 12 §Budgets](https://github.com/nan-language/nan/blob/main/docs/spec/12-memory.md#budgets)).
 - The limits of the cells of one pool may sum to more than the pool's memory.
@@ -80,9 +84,11 @@ The limits of reserved instances sum to at most RAM minus the core reserve: a pl
 
 ## Core reserve
 
-The **core reserve** is 8 MiB + 256 KiB per CPU + the frame metadata. The core sets it aside at [start](04-kernel.md#start-sequence) step 3: the frame metadata, frames for page tables and IOMMU tables, and the core pool, of 4 MiB + 256 KiB per CPU. Only the core draws from it. Page tables beyond its frames come from the frame allocator's free memory; when it has none, the instance whose start needs them fails to start as [starting](06-execution.md#starting) states for a refused draw.
+The **core reserve** is 8 MiB + 256 KiB per CPU + RAM ÷ 256 + the frame metadata. The core sets it aside at [start](04-kernel.md#start-sequence) step 3: the frame metadata, frames for page tables and IOMMU tables, and the core pool, of 4 MiB + 256 KiB per CPU + RAM ÷ 256. Only the core draws from it. Page tables beyond its frames come from the frame allocator's free memory; when it has none, the instance whose start needs them fails to start as [starting](06-execution.md#starting) states for a refused draw.
 
-On the sandbox, with 4 CPUs and 512 MiB, the core reserve is 8 MiB + 1 MiB + 128 KiB.
+On the sandbox, with 4 CPUs and 512 MiB, the core reserve is 8 MiB + 1 MiB + 2 MiB + 128 KiB.
+
+A draw that the core pool or NaN's boot heap refuses halts the core. While either has an eighth of its size free or less, the core therefore refuses with [`budget.memory-pressure`](18-link.md#codes) every creation, job and fork, and every start but those of reserved instances.
 
 ## Pressure
 

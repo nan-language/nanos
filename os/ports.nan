@@ -92,10 +92,11 @@ pub closed enum Answer {
     Unplugged
 } Answer
 
-/// The credit a call holds until its runner releases it.
+/// The credit a call holds until its runner releases it: whose, whether it is a call's or a message's, and the measure it is of; none for a message the runner itself queues.
 pub open struct Lease derives Send {
-    credits: task::Cown[Credits]
+    held: Option[Credits]
     request: bool
+    measure: u32
 } Lease
 
 pub closed enum PortError[E: Send] derives Render {
@@ -139,32 +140,23 @@ struct Route {
     gate: Gate
     protocols: Protocols
     mask: Mask
-    credits: task::Cown[Credits]
+    credits: Credits
     clock: sys::Clock
     attribution: Option[Attribution]
     mismatched: core::atomic::AtomicBool
-    alloc: mem::Alloc
 } Route
-
-/// The credit a minted port has left, and the senders waiting for some.
-struct Credits {
-    messages: u16
-    calls: u16
-    waiting_messages: mem::List[Waiter]
-    waiting_calls: mem::List[Waiter]
-} Credits
-
-/// A sender waiting for credit: what wakes it, and whether it still awaits the credit.
-struct Waiter {
-    wakes: task::Sender[Unit]
-    awaited: Awaited
-} Waiter
 
 /// What a caller awaiting its answer, or a sender awaiting credit, holds: what it is given through, and whether it still awaits it.
 struct Awaiting[T: Send] {
     given: task::Receiver[T]
     awaited: Awaited
 } Awaiting
+
+/// A request sent, which awaits its answer, and the measure of the credit it took.
+struct Asked {
+    awaiting: Awaiting[Answer]
+    measure: u32
+} Asked
 
 /// What a call through a port needs: where its minted port's calls go, and the work that sends it.
 struct Reached {
@@ -233,7 +225,7 @@ pub fn Call.is_given_up(self) -> bool {
 } Call.is_given_up
 
 /// Ends a call of the credit `lease`: a request is answered with `answer`, unless its caller gave it up and its credit back.
-pub fn Lease.end(take self, take reply: Option[Asker], take answer: Answer) fails task::Cancelled uses wait {
+pub fn Lease.end(take self, take reply: Option[Asker], take answer: Answer) {
     match reply {
         Some(Asker(answers: answers, awaited: awaited)) => {
             if not awaited.answer() {
@@ -244,22 +236,22 @@ pub fn Lease.end(take self, take reply: Option[Asker], take answer: Answer) fail
         None => {
         }
     }
-    try await take self.release()
+    take self.release()
 } Lease.end
 
-/// A port minted for one sender: its calls of the operations `mask` lets through go to `intake` while `gate` is open, under `credit`, to an instance serving `protocols`, each carrying its sending task's deadline as `clock` reads it. Those of a sender in an isolated space carry the work `attribution` gives; without it, they are refused as revoked.
+/// A port minted for one sender: its calls of the operations `mask` lets through go to `intake` while `gate` is open, under `credit`, more of which its sender waits for at `desk`, to an instance serving `protocols`, each carrying its sending task's deadline as `clock` reads it. Those of a sender in an isolated space carry the work `attribution` gives; without it, they are refused as revoked.
 pub fn MintedPort.of(
     intake: task::Sender[Call],
     gate: Gate,
     protocols: Protocols,
     take mask: Mask,
     credit: Credit,
+    desk: Desk,
     clock: sys::Clock,
     take attribution: Option[Attribution],
     alloc: mem::Alloc,
     ) -> MintedPort {
-    let credits = task::Cown.of(Credits(messages: credit.messages, calls: credit.calls, waiting_messages: mem::List.empty(alloc), waiting_calls: mem::List.empty(alloc)), alloc)
-    let route = Route(intake: intake.split(), gate: gate.share(), protocols: protocols, mask: take mask, credits: take credits, clock: clock, attribution: take attribution, mismatched: core::atomic::AtomicBool.of(false), alloc: alloc)
+    let route = Route(intake: intake.split(), gate: gate.share(), protocols: protocols, mask: take mask, credits: Credits.of(credit, desk, alloc), clock: clock, attribution: take attribution, mismatched: core::atomic::AtomicBool.of(false))
     let minter = sys::Minter[PortHandle, mem::Shared[Route], u8].of(mem::Shared.of(take route, alloc), alloc)
     let root = minter.mint(0)
     return MintedPort(minter: take minter, root: root)
@@ -272,11 +264,21 @@ pub fn MintedPort.mismatched(self) -> bool {
     return sys::reach(self.root, body: fn(state: mem::Shared[Route], record: u8) => state.contents().mismatched.load()).value_or(false)
 } MintedPort.mismatched
 
-/// Revokes every port of this minted port.
+/// Revokes every port of this minted port, those waiting for its credit included.
 pub fn MintedPort.close(take self) {
+    match self.route() {
+        Some(route) => route.contents().credits.close()
+        None => {
+        }
+    }
     let MintedPort(minter: minter, root: _) = self
     take minter.close()
 } MintedPort.close
+
+/// Where the port's calls go.
+fn MintedPort.route(self) -> Option[mem::Shared[Route]] {
+    return sys::reach(self.root, body: fn(state: mem::Shared[Route], record: u8) => state.share())
+} MintedPort.route
 
 /// The port of protocol P a handle gives, `None` when it is stale or its instance serves neither P nor P's calls; in an isolated space, which reaches no instance, every live handle gives one, and each call through it is refused as revoked when its instance serves neither.
 pub fn Port.of(handle: PortHandle) -> Option[Port[P]] {
@@ -318,7 +320,7 @@ pub fn Port.post(self, take call: sys::Encoded, alloc: mem::Alloc) fails PortErr
 /// Posts the one-way call `call` of the protocol of hash `hash` through this handle, waiting for credit, and returns once it is in the instance's intake.
 pub fn PortHandle.post(self, hash: sys::ProtocolHash, take call: sys::Encoded, alloc: mem::Alloc) fails PortError[Never] uses wait {
     match self.reach(hash, encoded: call.bytes.view(), from_space: false) {
-        Ok(reached) => try await reached.post(hash, take call)
+        Ok(reached) => try await reached.post(hash, take call, alloc)
         Err(Refusal.Unreached) => {
             discard try replied(try await self.relayed(CROSS_POST, hash, take call, alloc), alloc)
         }
@@ -481,7 +483,7 @@ fn Reached.make(
     }
     var taken = true
     if operation == CROSS_POST {
-        try await self.post(hash, take call)
+        try await self.post(hash, take call, alloc)
     } else {
         taken = try await self.offer(hash, take call)
     }
@@ -542,16 +544,22 @@ fn Relayed.of_failure(failure: PortError[Never]) -> Relayed {
     }
 } Relayed.of_failure
 
-/// Puts the call `encoded` of the protocol of hash `hash`, whose credit its sender took, in the instance's intake, a request when `reply` awaits its answer; gives the credit back when the intake does not take it.
-fn Reached.deliver(self, hash: sys::ProtocolHash, take encoded: sys::Encoded, take reply: Option[Asker]) fails PortError[Never] uses wait {
+/// Puts the call `encoded` of the protocol of hash `hash`, whose credit of the measure `measure` its sender took, in the instance's intake, a request when `reply` awaits its answer; gives the credit back when the intake does not take it.
+fn Reached.deliver(
+    self,
+    hash: sys::ProtocolHash,
+    take encoded: sys::Encoded,
+    take reply: Option[Asker],
+    measure: u32,
+    ) fails PortError[Never] uses wait {
     let route = self.route.contents()
     let request = reply.is_some()
     let header = self.work.sent(request, capabilities: encoded.handles.len() > 0, deadline_ns: task::deadline_ns(route.clock))
-    let sent = attempt await route.intake.send(Call(hash: hash, encoded: take encoded, reply: take reply, lease: route.lease(request), header: header))
+    let sent = attempt await route.intake.send(Call(hash: hash, encoded: take encoded, reply: take reply, lease: route.lease(request, measure), header: header))
     if sent.is_ok() {
         return
     }
-    try await route.lease(request).release()
+    route.credits.give_back(request, measure)
     match sent {
         Err(task::SendError.Cancelled(cancelled)) => fail cancelled
         else => fail PortError.Stopped
@@ -559,23 +567,21 @@ fn Reached.deliver(self, hash: sys::ProtocolHash, take encoded: sys::Encoded, ta
 } Reached.deliver
 
 /// Posts `call` of the protocol of hash `hash` once the port has a message's credit.
-fn Reached.post(self, hash: sys::ProtocolHash, take call: sys::Encoded) fails PortError[Never] uses wait {
+fn Reached.post(self, hash: sys::ProtocolHash, take call: sys::Encoded, alloc: mem::Alloc) fails PortError[Never] uses wait {
     let route = self.route.contents()
-    try await acquire(route.credits, request: false, alloc: route.alloc)
-    try await self.deliver(hash, encoded: take call, reply: None)
+    let Some(measure) = try await route.credits.acquire(request: false, alloc) else {
+        fail PortError.Revoked
+    }
+    try await self.deliver(hash, encoded: take call, reply: None, measure)
 } Reached.post
 
 /// Posts `call` of the protocol of hash `hash` when the port has a message's credit left, giving whether it did.
 fn Reached.offer(self, hash: sys::ProtocolHash, take call: sys::Encoded) -> bool fails PortError[Never] uses wait {
-    var granted = false
-    let credits = self.route.contents().credits
-    await when mut credits {
-        granted = mut credits.take_one(request: false)
+    let Some(measure) = self.route.contents().credits.take_one(request: false) else {
+        return false
     }
-    if granted {
-        try await self.deliver(hash, encoded: take call, reply: None)
-    }
-    return granted
+    try await self.deliver(hash, encoded: take call, reply: None, measure)
+    return true
 } Reached.offer
 
 /// Calls `call` of the protocol of hash `hash` once the port has a call's credit, and gives the encoding of its reply; cancelled, gives the request up with its credit unless its instance answered it.
@@ -585,12 +591,14 @@ fn Reached.request(self, hash: sys::ProtocolHash, take call: sys::Encoded, alloc
 } Reached.request
 
 /// Waits for the answer to the request `asked`, `None` when its instance stopped; cancelled, gives the request up with its credit unless its instance answered it.
-fn Reached.answer(self, take asked: Awaiting[Answer]) -> Option[Answer] fails task::Cancelled uses wait {
-    match attempt await take asked.receive() {
+fn Reached.answer(self, take asked: Asked) -> Option[Answer] fails task::Cancelled uses wait {
+    let Asked(awaiting: awaiting, measure: measure) = asked
+    match attempt await take awaiting.receive() {
         Ok(answer) => return answer
         Err(cancelled) => {
-            self.route.contents().gate.gating.contents().given_up.store(true)
-            try await self.route.contents().lease(request: true).release()
+            let route = self.route.contents()
+            route.gate.gating.contents().given_up.store(true)
+            route.credits.give_back(request: true, measure)
             fail cancelled
         }
     }
@@ -609,12 +617,14 @@ fn Answer.reply(take answer: Option[Answer]) -> sys::Encoded fails PortError[Nev
 } Answer.reply
 
 /// Sends `call` of the protocol of hash `hash` as a request once the port has a call's credit, giving what its answer comes through.
-fn Reached.ask(self, hash: sys::ProtocolHash, take call: sys::Encoded, alloc: mem::Alloc) -> Awaiting[Answer] fails PortError[Never] uses wait {
-    try await acquire(self.route.contents().credits, request: true, alloc)
+fn Reached.ask(self, hash: sys::ProtocolHash, take call: sys::Encoded, alloc: mem::Alloc) -> Asked fails PortError[Never] uses wait {
+    let Some(measure) = try await self.route.contents().credits.acquire(request: true, alloc) else {
+        fail PortError.Revoked
+    }
     let task::Channel(sender: answers, receiver: given) = task::Channel[Answer].bounded(1, alloc)
     let awaited = Awaited.of(alloc)
-    try await self.deliver(hash, encoded: take call, reply: Some(Asker(answers: take answers, awaited: awaited.share())))
-    return Awaiting(given: take given, awaited: take awaited)
+    try await self.deliver(hash, encoded: take call, reply: Some(Asker(answers: take answers, awaited: awaited.share())), measure)
+    return Asked(awaiting: Awaiting(given: take given, awaited: take awaited), measure: measure)
 } Reached.ask
 
 /// Waits for what this awaits, `None` when nothing is left to give it; cancelled, gives it up unless it was given already.
@@ -661,91 +671,32 @@ fn PortHandle.reach(self, hash: sys::ProtocolHash, encoded: Slice[u8], from_spac
     return outcome
 } PortHandle.reach
 
-/// The credit of a message sent through the route, or of a call when `request`.
-fn Route.lease(self, request: bool) -> Lease {
-    return Lease(credits: self.credits.share(), request: request)
+/// The credit of the measure `measure` of a message sent through the route, or of a call when `request`.
+fn Route.lease(self, request: bool, measure: u32) -> Lease {
+    return Lease(held: Some(self.credits.share()), request: request, measure: measure)
 } Route.lease
 
-/// Waits until a minted port has a message's credit left in `credits`, or a call's when `request`, and takes it.
-fn acquire(credits: task::Cown[Credits], request: bool, alloc: mem::Alloc) fails task::Cancelled uses wait {
-    var waiting: Option[Awaiting[Unit]] = None
-    await when mut credits {
-        if not mut credits.take_one(request) {
-            waiting = Some(mut credits.wait(request, alloc))
-        }
-    }
-    match waiting {
-        Some(awaiting) => {
-            discard try await take awaiting.receive()
-        }
+/// A lease of no port's credit, for a message the runner itself queues.
+pub fn Lease.free() -> Lease = Lease(held: None, request: false, measure: 0)
+
+/// Gives the credit back to the minted port, for the first sender still waiting for it if any.
+pub fn Lease.release(take self) {
+    let Lease(held: held, request: request, measure: measure) = self
+    match held {
+        Some(credits) => credits.give_back(request, measure)
         None => {
         }
     }
-} acquire
-
-/// A lease of no port's credit, for a message the runner itself queues.
-pub fn Lease.free(alloc: mem::Alloc) -> Lease {
-    let credits = Credits(messages: 0, calls: 0, waiting_messages: mem::List.empty(alloc), waiting_calls: mem::List.empty(alloc))
-    return Lease(credits: task::Cown.of(take credits, alloc), request: false)
-} Lease.free
-
-/// Gives the credit back to the minted port: to the first sender still waiting for it, else to the port.
-pub fn Lease.release(take self) fails task::Cancelled uses wait {
-    let Lease(credits: credits, request: request) = self
-    await when mut credits {
-        mut credits.give_back(request)
-    }
 } Lease.release
 
-fn Credits.take_one(mut self, request: bool) -> bool {
-    if request and self.calls > 0 {
-        self.calls -= 1
-        return true
-    }
-    if not request and self.messages > 0 {
-        self.messages -= 1
-        return true
-    }
-    return false
-} Credits.take_one
-
-/// Has the sender holding what this gives wait for a credit after those waiting for one.
-fn Credits.wait(mut self, request: bool, alloc: mem::Alloc) -> Awaiting[Unit] {
-    let task::Channel(sender: wakes, receiver: given) = task::Channel[Unit].bounded(1, alloc)
-    let awaited = Awaited.of(alloc)
-    let waiter = Waiter(wakes: take wakes, awaited: awaited.share())
-    if request {
-        mut self.waiting_calls.retain(keep: fn(each: Waiter) => not each.awaited.is_given_up())
-        mut self.waiting_calls.push(take waiter)
-    } else {
-        mut self.waiting_messages.retain(keep: fn(each: Waiter) => not each.awaited.is_given_up())
-        mut self.waiting_messages.push(take waiter)
-    }
-    return Awaiting(given: take given, awaited: take awaited)
-} Credits.wait
-
-/// Hands a credit to the first sender still waiting for one, else returns it to the port.
-fn Credits.give_back(mut self, request: bool) {
-    if request {
-        if not hand_over(mut self.waiting_calls) {
-            self.calls += 1
-        }
-    } else if not hand_over(mut self.waiting_messages) {
-        self.messages += 1
-    }
-} Credits.give_back
-
-/// Wakes the first of `waiting` that still awaits its credit; whether one did.
-fn hand_over(mut waiting: mem::List[Waiter]) -> bool {
-    while waiting.len() > 0 {
-        let Waiter(wakes: wakes, awaited: awaited) = mut waiting.remove(0)
-        if awaited.answer() {
-            discard wakes.offer(Unit)
-            return true
+/// Has the port's sender start with a full measure of its credit, none of its tasks waiting for more.
+pub fn MintedPort.renew(self) {
+    match self.route() {
+        Some(route) => route.contents().credits.renew()
+        None => {
         }
     }
-    return false
-} hand_over
+} MintedPort.renew
 
 protocol Pinging {
     pub fn ping() limits traceless
@@ -757,7 +708,7 @@ test offers_take_the_credit_left_and_refuse_once_it_is_spent for Port.offer {
     let task::Channel(sender: intake, receiver: calls) = task::Channel[Call].bounded(4, alloc)
     let gate = Gate.of(alloc)
     gate.set(open: true)
-    let minted = MintedPort.of(intake, gate: gate.share(), protocols: Protocols(own: sys::Wire[Pinging].hash(), serves: None), mask: Mask.Every, credit: Credit(messages: 1, calls: 1), clock: world.clock, attribution: None, alloc)
+    let minted = MintedPort.of(intake, gate: gate.share(), protocols: Protocols(own: sys::Wire[Pinging].hash(), serves: None), mask: Mask.Every, credit: Credit(messages: 1, calls: 1), desk: Desk.unattended(alloc), clock: world.clock, attribution: None, alloc)
     defer take minted.close()
     let Some(port) = Port[Pinging].of(minted.handle()) else {
         expect false
@@ -775,7 +726,7 @@ test offers_take_the_credit_left_and_refuse_once_it_is_spent for Port.offer {
         expect false
         return
     }
-    try await take lease.release()
+    take lease.release()
     var third = sys::Encoded.empty(alloc)
     sys::Wire[Pinging].ping(mut third)
     let again = try await port.offer(call: take third, alloc)
@@ -790,9 +741,9 @@ test ports_carry_out_the_calls_of_isolated_spaces_their_kernels_relay for PortHa
     gate.set(open: true)
     let protocols = Protocols(own: sys::Wire[Pinging].hash(), serves: None)
     let attribution = Attribution.of(Vouching.of(7, k1: 9).naming(4), own: mem::Shared.of(core::atomic::AtomicU64.of(0), alloc))
-    let minted = MintedPort.of(intake.split(), gate: gate.share(), protocols, mask: Mask.Every, credit: Credit(messages: 1, calls: 1), clock: world.clock, attribution: Some(attribution.share()), alloc)
+    let minted = MintedPort.of(intake.split(), gate: gate.share(), protocols, mask: Mask.Every, credit: Credit(messages: 1, calls: 1), desk: Desk.unattended(alloc), clock: world.clock, attribution: Some(attribution.share()), alloc)
     defer take minted.close()
-    let gone = MintedPort.of(intake, gate: gate.share(), protocols, mask: Mask.Every, credit: Credit(messages: 1, calls: 1), clock: world.clock, attribution: Some(take attribution), alloc)
+    let gone = MintedPort.of(intake, gate: gate.share(), protocols, mask: Mask.Every, credit: Credit(messages: 1, calls: 1), desk: Desk.unattended(alloc), clock: world.clock, attribution: Some(take attribution), alloc)
     let stale = gone.handle()
     take gone.close()
     var ping = sys::Encoded.empty(alloc)
@@ -814,7 +765,7 @@ test ports_carry_out_the_calls_of_isolated_spaces_their_kernels_relay for PortHa
         expect false
         return
     }
-    try await take lease.release()
+    take lease.release()
     expect relayed == Relayed.Taken and posted.bytes.len() == sent and posted.handles.len() == 1
     let none = mem::List[sys::Handle].empty(alloc)
     let undecodable = attempt await sys::Handle.of(minted.handle()).call(CROSS_REQUEST, args: b"", handles: none.view(), alloc)
@@ -837,7 +788,7 @@ test calls_from_a_space_carry_the_work_the_core_gave_their_sender for PortHandle
     let hash = sys::Wire[Pinging].hash()
     let vouching = Vouching.of(7, k1: 9).naming(4)
     let attribution = Attribution.of(vouching, own: mem::Shared.of(core::atomic::AtomicU64.of(21), alloc))
-    let minted = MintedPort.of(intake, gate, protocols: Protocols(own: hash, serves: None), mask: Mask.Every, credit: Credit(messages: 2, calls: 1), clock: world.clock, attribution: Some(take attribution), alloc)
+    let minted = MintedPort.of(intake, gate, protocols: Protocols(own: hash, serves: None), mask: Mask.Every, credit: Credit(messages: 2, calls: 1), desk: Desk.unattended(alloc), clock: world.clock, attribution: Some(take attribution), alloc)
     defer take minted.close()
     let handle = sys::Handle.of(minted.handle())
     let none = mem::List[sys::Handle].empty(alloc)
@@ -889,7 +840,7 @@ test requests_given_up_return_their_credit_and_those_answered_give_their_reply f
     let task::Channel(sender: intake, receiver: calls) = task::Channel[Call].bounded(4, alloc)
     let gate = Gate.of(alloc)
     gate.set(open: true)
-    let minted = MintedPort.of(intake, gate: gate.share(), protocols: Protocols(own: hash, serves: None), mask: Mask.Every, credit: Credit(messages: 1, calls: 1), clock, attribution: None, alloc)
+    let minted = MintedPort.of(intake, gate: gate.share(), protocols: Protocols(own: hash, serves: None), mask: Mask.Every, credit: Credit(messages: 1, calls: 1), desk: Desk.unattended(alloc), clock, attribution: None, alloc)
     defer take minted.close()
     let port = minted.handle()
     let untold = gate.take_given_up()
@@ -904,7 +855,7 @@ test requests_given_up_return_their_credit_and_those_answered_give_their_reply f
         return
     }
     let given_up = dropped.awaited.is_given_up()
-    try await take spent.end(Some(take dropped), answer: Answer.Malformed)
+    take spent.end(Some(take dropped), answer: Answer.Malformed)
     var answered: Option[usize] = None
     try await task::scope(world.exec, body: fn[mut receiver, mut answered](s: task::Scope) fails PortError[Never] uses wait {
         let asking = s.spawn(fn() -> Option[sys::Encoded] fails PortError[Never] uses wait {
@@ -919,7 +870,7 @@ test requests_given_up_return_their_credit_and_those_answered_give_their_reply f
             try await clock.sleep(ms: 60)
             var reply = sys::Encoded.empty(alloc)
             mut reply.bytes.append(b"pong")
-            try await take lease.end(Some(take second), answer: Answer.Replied(take reply))
+            take lease.end(Some(take second), answer: Answer.Replied(take reply))
         }
         match try await take asking.join() {
             Some(given) => {
@@ -931,18 +882,3 @@ test requests_given_up_return_their_credit_and_those_answered_give_their_reply f
     })
     expect given_up and answered == Some(4)
 } requests_given_up_return_their_credit_and_those_answered_give_their_reply
-
-test credit_passes_over_the_senders_that_stopped_waiting_for_it for acquire {
-    let world = testing::world()
-    let alloc = world.alloc
-    let credits = task::Cown.of(Credits(messages: 1, calls: 0, waiting_messages: mem::List.empty(alloc), waiting_calls: mem::List.empty(alloc)), alloc)
-    try await acquire(credits, request: false, alloc)
-    let held = Lease(credits: credits.share(), request: false)
-    let refused = try await task::within(world.clock, ms: 20, body: fn() fails task::Cancelled uses wait {
-        try await acquire(credits, request: false, alloc)
-    })
-    expect refused.is_none()
-    try await take held.release()
-    let left = await when credits => credits.messages
-    expect left == 1
-} credit_passes_over_the_senders_that_stopped_waiting_for_it

@@ -31,6 +31,7 @@ struct Holding {
     suspended: bool
     paused: bool
     tasks: mem::List[u64]
+    armed: Option[Armed]
 } Holding
 
 /// Why a holder leaves its component: a hibernation took its image, or it stops, handing the driver the encoding of its state when `hand` holds.
@@ -129,7 +130,7 @@ fn started_from(restored: Option[u64], kind: StartKind) -> journal::StartedFrom 
 /// A component that just began, its handlers having run and none of its messages come.
 fn Holding.of(keeping: Option[Keeping], suspend_ms: u32, clock: sys::Clock, alloc: mem::Alloc) -> Holding {
     let now_ns = now(clock)
-    return Holding(keeping: keeping, kept: None, due_ns: epoch_after(keeping, now_ns), suspend_ms: suspend_ms, quiet_since: now_ns, suspended: false, paused: false, tasks: mem::List.empty(alloc))
+    return Holding(keeping: keeping, kept: None, due_ns: epoch_after(keeping, now_ns), suspend_ms: suspend_ms, quiet_since: now_ns, suspended: false, paused: false, tasks: mem::List.empty(alloc), armed: None)
 } Holding.of
 
 /// Notes that a handler of the component ran, returning at `now_ns`: its next checkpoint falls due an epoch later unless one was due already.
@@ -265,7 +266,7 @@ fn Holder.call_handlers[H: Stepping and Any](self, mut held: H, mut holding: Hol
         discard steps.begun.fetch_add(1)
         let began = now(telling.clock)
         telling.begin_step(began)
-        let Some(took) = try await self.step(mut held) else {
+        let Some(took) = try await self.step(mut held, mut holding) else {
             discard try await telling.end_step(began, taken: None)
             try await telling.count_step()
             break
@@ -287,7 +288,7 @@ fn Holder.call_handlers[H: Stepping and Any](self, mut held: H, mut holding: Hol
         }
     }
     try await mark(telling.marks, marked: Mark.Idle)
-    try await self.rebase(held)
+    try await self.rebase(held, mut holding)
 } Holder.call_handlers
 
 /// Whether the holder has something to do before the component's next handler call: an order, or a checkpoint due at `now_ns` or asked for.
@@ -295,63 +296,28 @@ fn Holder.interrupted(self, holding: Holding, now_ns: u64) -> bool {
     return self.orders.waiting() or holding.is_due(now_ns) or self.outgoing.contents().syncing.load()
 } Holder.interrupted
 
-/// Has an armed flight recorder past its bound take the component's quiescent state as its base.
-fn Holder.rebase[H: Stepping and Any](self, held: H) fails nanos::InstanceError uses wait {
-    let Some(recorder) = self.telling.armed() else {
-        return
-    }
-    if try await recorder.rebase_due() {
-        try await recorder.rebase(base: try await held.state(under: None, alloc: self.telling.alloc))
-    }
-} Holder.rebase
-
-/// Has the component handle its next message, the flight recorder recording it when armed with the clock and random reads of its handler call, under the number the recorder gives it; `None` when no message waits.
-fn Holder.step[H: Stepping and Any](self, mut held: H) -> Option[Took] fails nanos::InstanceError uses wait {
+/// Has the component handle its next message, which the flight recorder records when armed, with the clock and random reads of its handler call, under the number the recorder gives it; `None` when no message waits.
+fn Holder.step[H: Stepping and Any](self, mut held: H, mut holding: Holding) -> Option[Took] fails nanos::InstanceError uses wait {
     let alloc = self.telling.alloc
     let steps = self.telling.steps.contents()
     let pace = self.telling.pace()
-    let taping = match self.telling.armed() {
-        Some(recorder) => try await recorder.tape()
-        None => None
-    }
-    let Some(tape) = taping else {
+    let Some(armed) = self.armed(mut holding) else {
         let Some(stepped) = try await mut held.step(pace, encoded: false, alloc) else {
             return None
         }
         return Some(steps.took(stepped, alloc))
     }
-    let Some(recorder) = self.telling.recorder else {
-        return None
-    }
-    let seq = recorder.next_seq()
-    tape.record()
-    let handled = try await mut held.step(pace, encoded: true, alloc)
-    let recorded = tape.recorded(alloc)
+    let seq = self.telling.next_seq()
+    armed.tape.record()
+    let handled = try await mut held.step(pace, encoded: true, alloc: armed.alloc)
+    let recorded = armed.tape.recorded(armed.alloc)
     let Some(stepped) = handled else {
         return None
     }
     let took = steps.took(stepped, alloc)
-    try await record_input(armed: self.telling.recorder, seq, hash: held.protocol(), take stepped, take recorded)
+    try await self.record(mut holding, seq, hash: held.protocol(), take stepped, take recorded)
     return Some(took)
 } Holder.step
-
-/// Has the armed flight recorder `armed`, if any, record the message `stepped` tells of, a call of the protocol `hash`, as its input `seq`, with the reads its handler took.
-fn record_input(
-    armed: Option[Recorder],
-    seq: u64,
-    hash: sys::ProtocolHash,
-    take stepped: Stepped,
-    take recorded: os::Recorded,
-    ) fails task::Cancelled uses wait {
-    let Some(recorder) = armed else {
-        return
-    }
-    match stepped.encoded {
-        Some(bytes) => try await recorder.take_input(os::RecordedInput(seq: seq, hash: hash, encoded: take bytes, recorded: take recorded))
-        None => {
-        }
-    }
-} record_input
 
 /// Starts the held keyed tasks of the component but those `kept` names.
 fn start_unkept[H: Stepping and Any](mut held: H, kept: mem::List[u64], alloc: mem::Alloc) fails nanos::InstanceError uses wait {
@@ -372,14 +338,15 @@ fn Holder.checkpoint[H: Stepping and Any](self, held: H, mut holding: Holding) -
     let Some(keeping) = holding.keeping else {
         return false
     }
-    let alloc = self.telling.alloc
-    let base = try await held.state(under: None, alloc)
-    let blake3 = ident::HashValue.of_content(base.state.view())
+    let os::StateCopy(schema: schema, state: state) = try await held.state(under: None, alloc: self.telling.alloc)
+    let blake3 = ident::HashValue.of_content(state.view())
+    let bytes = u64.widen(state.len())
+    let filmed = self.checkpoint_base(mut holding, schema, state: state.view())
     if holding.kept != Some(blake3) {
-        match try await keeping.keep(copied(base.state.view(), alloc), schema: mem::wire::SchemaHash(bytes: base.schema.bytes), incarnation: self.telling.incarnation) {
+        match try await keeping.keep(take state, schema: mem::wire::SchemaHash(bytes: schema.bytes), incarnation: self.telling.incarnation) {
             Some(code) => {
                 holding.due_ns = epoch_after(holding.keeping, now_ns: now(self.telling.clock))
-                try await self.telling.tell(report: Report.CheckpointFailed(code: code, bytes: u64.widen(base.state.len())))
+                try await self.telling.tell(report: Report.CheckpointFailed(code: code, bytes: bytes))
                 return false
             }
             None => {
@@ -387,12 +354,7 @@ fn Holder.checkpoint[H: Stepping and Any](self, held: H, mut holding: Holding) -
             }
         }
     }
-    let Some(recorder) = self.telling.armed() else {
-        return true
-    }
-    if try await recorder.checkpointed(base) {
-        try await self.telling.tell(report: Report.RecordingEnded)
-    }
+    try await self.recording_kept(mut holding, base: take filmed)
     return true
 } Holder.checkpoint
 

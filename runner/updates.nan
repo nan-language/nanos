@@ -3,14 +3,20 @@
 /// How often a probation is looked at, in nanoseconds.
 const PROBATION_TICK_NS: u64 = 1_000_000_000
 
-/// A live update of an instance: the code hash it ran before, the commit that wrote the specification it moves to, the specification and the description of the component it ran before, the old code's encoding of its state once handed, the inputs its new code handled during its probation, the revert under way, the old bundle running again from that encoding and replaying those inputs, the probation it runs under, the p99 handler latency of the old bundle in µs when it handled enough messages to give one, when the new code began running and when its health was last asked, in monotonic nanoseconds, 0 until it runs, and whether its probation is still looked at.
+/// The pause before a revert tries again to copy an input the pools had no room for, in milliseconds.
+const FEED_RETRY_MS: u64 = 100
+
+/// How many times a revert tries to copy an input before its replay ends without it and those after it.
+const FEED_TRIES: u32 = 600
+
+/// A live update of an instance: the code hash it ran before, the commit that wrote the specification it moves to, the specification and the description of the component it ran before, the old code's encoding of its state once handed, the recording of its probation once that ended, the revert under way, the old bundle running again from that encoding and replaying those inputs, the probation it runs under, the p99 handler latency of the old bundle in µs when it handled enough messages to give one, when the new code began running and when its health was last asked, in monotonic nanoseconds, 0 until it runs, and whether its probation is still looked at.
 struct Updating {
     old: ident::HashValue
     commit: u64
     spec: Option[os::InstanceSpec]
     hosted: Option[mem::Box[Hosted]]
     handed: Option[PreUpdate]
-    inputs: mem::List[os::RecordedInput]
+    filmed: Option[Filmed]
     reverting: Option[Reverting]
     probation: os::Probation
     baseline_us: Option[u64]
@@ -26,6 +32,13 @@ struct Reverting derives Copy {
     replaying: Option[u64]
     dead_lettered: u64
 } Reverting
+
+/// The recording a probation made, which the commit that keeps it shares: a revert has the old code replay the first `count` of its inputs, those the new code handled, but those numbered `skipped`, whose replay trapped.
+struct Filmed {
+    recording: mem::Shared[os::Recording]
+    count: usize
+    skipped: mem::List[u64]
+} Filmed
 
 /// How the latest update of an instance ended: the bundle it moved to, the commit that wrote the specification naming it, and how.
 struct Probated derives Copy, Eq {
@@ -59,9 +72,11 @@ fn Shared.update(
     let component = text::String.of(renewed.contents().component.as_str(), alloc)
     let directory = self.directory.share()
     let codes = await when directory => directory.own_view(mut driver.minted, grant: CODE_GRANT, prefix: "/sys/code", branch: "main", rights: store::service::Rights.reading(), moniker: ident::Moniker(text: driver.moniker.text), principal: ident::Principal(text: text::Fixed[64].of("system")), alloc)
+    let room = try await self.room()
+    let exec = self.config.exec
     let inputs = sender.split()
-    discard s.spawn(fn[take renewed, take component, take inputs]() fails task::Cancelled uses wait limits stack 65_536 {
-        let described = try await described_in(codes, bundle, base, component: component.as_str(), alloc)
+    discard s.spawn(fn[take renewed, take component, take inputs]() fails task::Cancelled uses wait limits stack 16_384 {
+        let described = try await described_in(codes, bundle, base, component: component.as_str(), room, exec, alloc)
         discard attempt await inputs.send(Input.Redescribed(number: number, renewal: Renewal(spec: take renewed, commit: commit, described: take described)))
     })
 } Shared.update
@@ -72,12 +87,14 @@ struct Moving {
     described: Result[Option[mem::Box[Hosted]], os::ControlError]
 } Moving
 
-/// The description of the component `component` in the bundle `bundle`, read through `codes`; none for the base bundle `base`, whose components need none.
+/// The description of the component `component` in the bundle `bundle`, read through `codes` as `described_apart` reads it, contained on `room`; none for the base bundle `base`, whose components need none.
 fn described_in(
     codes: Option[store::service::View],
     bundle: ident::HashValue,
     base: ident::HashValue,
     component: Str,
+    room: Option[mem::Alloc],
+    exec: task::Executor,
     alloc: mem::Alloc,
     ) -> Result[Option[mem::Box[Hosted]], os::ControlError] fails task::Cancelled uses wait {
     if bundle == base {
@@ -86,7 +103,7 @@ fn described_in(
     let Some(code) = codes else {
         return Err(os::ControlError.Invalid)
     }
-    return match try await hosted_of(code, bundle, component, alloc) {
+    return match try await described_apart(code, bundle, component, pool: room, exec, alloc) {
         Ok(hosted) => Ok(Some(mem::Heap.of(alloc).boxed(take hosted)))
         Err(failure) => Err(take failure)
     }
@@ -212,7 +229,7 @@ fn Shared.redescribed[J: Journal](
         None => None
     }
     let before = mut driver.hosted.extract()
-    let updating = Updating(old: driver.spec.bundle, commit: commit, spec: duplicate(driver.spec, alloc), hosted: take before, handed: None, inputs: mem::List.empty(alloc), reverting: None, probation: probation, baseline_us: baseline_us, started_ns: None, probed_ns: 0, ticking: mem::Shared.of(core::atomic::AtomicBool.of(true), alloc))
+    let updating = Updating(old: driver.spec.bundle, commit: commit, spec: duplicate(driver.spec, alloc), hosted: take before, handed: None, filmed: None, reverting: None, probation: probation, baseline_us: baseline_us, started_ns: None, probed_ns: 0, ticking: mem::Shared.of(core::atomic::AtomicBool.of(true), alloc))
     driver.hosted = hosted
     try await self.take_bundle(mut driver, take renewed)
     driver.updating = Some(mem::Heap.of(alloc).boxed(take updating))
@@ -404,7 +421,7 @@ fn Driver.probation_ends_ns(self) -> Option[u64] {
     }
 } Driver.probation_ends_ns
 
-/// Looks at the probation of the incarnation `incarnation` at `now_ns`: asks its health when due, and ends it once its bounds are met, reverting the update on a latency regression, or once its recording reached its bound.
+/// Looks at the probation of the incarnation `incarnation` at `now_ns`: asks its health when due, and ends it once its bounds are met, reverting the update on a latency regression.
 fn Shared.probation_tick[J: Journal](
     self,
     mut driver: Driver,
@@ -432,11 +449,6 @@ fn Shared.probation_tick[J: Journal](
     let Some(gauge) = try await self.gauges.read(driver.moniker.text.as_str(), alloc: self.config.alloc) else {
         return
     }
-    if driver.recorder.is_armed() and try await driver.recorder.bytes() >= probation.max_record_bytes {
-        mut driver.pass_probation(messages: gauge.messages, ended: journal::ProbationEnd.Recording, journal)
-        try await mut driver.settle()
-        return
-    }
     let elapsed_s = now_ns.saturating_sub(started_ns.value_or(now_ns)) / NS_PER_S
     let bounded = elapsed_s >= u64.widen(probation.max_s) or (elapsed_s >= u64.widen(probation.min_s) and gauge.messages >= probation.min_messages)
     if not bounded {
@@ -461,6 +473,9 @@ fn Shared.revert_update[J: Journal](
     ) fails task::Cancelled uses wait {
     if not mut driver.revert(reason) {
         return
+    }
+    if driver.domain.is_none() {
+        try await self.end_probation_recording(mut driver, s)
     }
     try await self.stop(mut driver, then: Then.Update, sender, journal, s)
     try await mut driver.settle()
@@ -544,58 +559,95 @@ fn Driver.handing(self) -> bool {
     }
 } Driver.handing
 
-/// What a start under an update keeps checkpoints through, `keeping`, and restores at `time`: a copy of the old code's encoding of the state, which the update keeps for a revert, and after a revert the inputs the old code replays first. A new state type that is a flexible struct and reads no earlier schema of that encoding decodes it as its own schema, keeping the fields it does not know.
-fn Driver.handed_restored(mut self, keeping: Option[Keeping], time: ident::WallTime) -> Option[Restored] {
-    var state = mem::Bytes.empty(self.alloc)
-    var schema: Option[ident::HashValue] = None
-    var old = self.spec.bundle
-    var replay: Option[mem::List[os::RecordedInput]] = None
-    match self.updating {
-        Some(boxed) => {
-            let updating = boxed.contents()
-            match updating.handed {
-                Some(handed) => {
-                    mut state.append(handed.state.view())
-                    schema = Some(handed.schema)
-                }
-                None => {
-                }
-            }
-            old = updating.old
-            if updating.reverting.is_some() {
-                replay = Some(copied_inputs(updating.inputs.view(), alloc: self.alloc))
-            }
-        }
-        None => {
-        }
+/// The checkpoint a start under an update restores at `time`, its state drawn through `alloc`: a copy of the old code's encoding of the state, which the update keeps for a revert; `None` when `alloc` has no room for it. A new state type that is a flexible struct and reads no earlier schema of that encoding decodes it as its own schema, keeping the fields it does not know.
+fn Driver.handed_over(self, time: ident::WallTime, alloc: mem::Alloc) -> Option[os::Checkpoint] {
+    let Some(boxed) = self.updating else {
+        return None
     }
-    let Some(handed) = schema else {
-        return Some(Restored(keeping: keeping, restore: None, kind: StartKind.Fresh, replay: None))
+    let updating = boxed.contents()
+    let Some(handed) = updating.handed else {
+        return None
     }
-    var encoded = handed
+    let Some(state) = copied_if_room(handed.state.view(), alloc) else {
+        return None
+    }
+    var schema = handed.schema
     match self.hosted {
         Some(described) => {
             let target = described.contents()
-            let readable = handed == target.schema or target.reads.position(fn(each: ident::HashValue) => each == handed).is_some()
-            if replay.is_none() and target.flexible and not readable {
-                encoded = target.schema
+            let readable = schema == target.schema or target.reads.position(fn(each: ident::HashValue) => each == schema).is_some()
+            if updating.reverting.is_none() and target.flexible and not readable {
+                schema = target.schema
             }
         }
         None => {
         }
     }
-    return Some(Restored(keeping: keeping, restore: Some(os::Checkpoint(number: 0, incarnation: self.incarnation, bundle: old, schema: encoded, time: time, state: take state)), kind: StartKind.Update, replay: take replay))
-} Driver.handed_restored
+    return Some(os::Checkpoint(number: 0, incarnation: self.incarnation, bundle: updating.old, schema: schema, time: time, state: take state))
+} Driver.handed_over
 
-/// Keeps `inputs`, those the new code of the update under way handled during its probation, for a revert to replay.
-fn Driver.keep_inputs(mut self, take inputs: mem::List[os::RecordedInput]) {
+/// Keeps `filmed`, the recording of the probation of the update under way, for a revert to replay.
+fn Driver.keep_filmed(mut self, take filmed: Filmed) {
     let Some(boxed) = mut self.updating.extract() else {
         return
     }
     var updating = take boxed.into_contents()
-    updating.inputs = inputs
+    updating.filmed = Some(take filmed)
     self.updating = Some(mem::Heap.of(self.alloc).boxed(take updating))
-} Driver.keep_inputs
+} Driver.keep_filmed
+
+/// The recording whose inputs the revert under way replays, `None` when there is none.
+fn Driver.filmed(self) -> Option[Filmed] {
+    let Some(boxed) = self.updating else {
+        return None
+    }
+    let updating = boxed.contents()
+    if updating.reverting.is_none() {
+        return None
+    }
+    let Some(filmed) = updating.filmed else {
+        return None
+    }
+    var skipped = mem::List[u64].empty(self.alloc)
+    for seq in filmed.skipped {
+        mut skipped.push(seq)
+    }
+    return Some(Filmed(recording: filmed.recording.share(), count: filmed.count, skipped: take skipped))
+} Driver.filmed
+
+/// Whether the replay of the input `seq` trapped.
+fn Filmed.skips(self, seq: u64) -> bool = self.skipped.position(fn(each: u64) => each == seq).is_some()
+
+/// Gives the old code of the revert under way, through the channel whose end this returns, a copy of each input it replays, in order, as it takes them: a task of `s` draws each from a pool of the machine once that has room for it, or through `cell`, the instance's, when every pool was at the top pressure level.
+fn Shared.feed(self, driver: Driver, cell: mem::Alloc, s: task::Scope) -> task::Receiver[os::RecordedInput] fails task::Cancelled uses wait {
+    let room = (try await self.room()).value_or(cell)
+    let clock = self.config.clock
+    let task::Channel(sender: feeding, receiver: fed) = task::Channel[os::RecordedInput].bounded(1, alloc: self.config.alloc)
+    let Some(replayed) = driver.filmed() else {
+        return fed
+    }
+    discard s.spawn(fn[take replayed, take feeding]() fails task::Cancelled uses wait limits stack 16_384 {
+        for at in 0..<replayed.count {
+            if replayed.skips(replayed.recording.contents().inputs[at].seq) {
+                continue
+            }
+            var tries = FEED_TRIES
+            var copy = input_copy(replayed.recording.contents().inputs[at], alloc: room)
+            while copy.is_none() and tries > 0 {
+                tries -= 1
+                try await clock.sleep(FEED_RETRY_MS)
+                copy = input_copy(replayed.recording.contents().inputs[at], alloc: room)
+            }
+            let Some(input) = copy else {
+                return
+            }
+            if (attempt await feeding.send(take input)).is_err() {
+                return
+            }
+        }
+    })
+    return fed
+} Shared.feed
 
 /// Notes that the old code of the revert under way replays the input numbered `seq`.
 fn Driver.replays(mut self, seq: u64) {
@@ -615,39 +667,58 @@ fn Driver.replays(mut self, seq: u64) {
     self.updating = Some(mem::Heap.of(self.alloc).boxed(take updating))
 } Driver.replays
 
-/// The input the old code of the revert under way was replaying as its domain ended, taken out of those it replays and counted as dead-lettered; `None` when it replayed none.
-fn Driver.take_replaying(mut self) -> Option[os::RecordedInput] {
+/// The input the old code of the revert under way was replaying as its domain ended, as the call its handler call was handling, its encoding drawn through `room`: the next replay goes without it, and it counts as dead-lettered; `None` when it replayed none.
+fn Driver.take_replaying(mut self, room: Option[mem::Alloc]) -> Option[Handled] {
     let Some(boxed) = mut self.updating.extract() else {
         return None
     }
     var updating = take boxed.into_contents()
-    var taken: Option[os::RecordedInput] = None
+    var taken: Option[Handled] = None
     match updating.reverting {
-        Some(reverting) => {
-            match reverting.replaying {
-                Some(seq) => {
-                    match updating.inputs.position(fn(input: os::RecordedInput) => input.seq == seq) {
-                        Some(at) => {
-                            taken = Some(mut updating.inputs.remove(at))
-                        }
-                        None => {
-                        }
-                    }
-                    var noted = reverting
-                    noted.replaying = None
-                    noted.dead_lettered += 1
-                    updating.reverting = Some(noted)
-                }
-                None => {
-                }
-            }
+        Some(Reverting(new: new, reason: reason, replaying: Some(seq), dead_lettered: count)) => {
+            taken = updating.filmed_call(seq, cause: self.cause, room, alloc: self.alloc)
+            mut updating.skip(seq)
+            updating.reverting = Some(Reverting(new: new, reason: reason, replaying: None, dead_lettered: count + 1))
         }
-        None => {
+        else => {
         }
     }
     self.updating = Some(mem::Heap.of(self.alloc).boxed(take updating))
     return taken
 } Driver.take_replaying
+
+/// The input `seq` of the probation's recording as the call of a handler call in work of the cause `cause`, its encoding drawn through `room`, left out when there is no room for it; `None` when the recording holds no such input.
+fn Updating.filmed_call(
+    self,
+    seq: u64,
+    cause: u64,
+    room: Option[mem::Alloc],
+    alloc: mem::Alloc,
+    ) -> Option[Handled] {
+    let Some(filmed) = self.filmed else {
+        return None
+    }
+    let recording = filmed.recording.contents()
+    let Some(at) = recording.inputs.position(fn(input: os::RecordedInput) => input.seq == seq) else {
+        return None
+    }
+    let encoded = recording.inputs[at].encoded.view()
+    let message = match room {
+        Some(pool) => copied_if_room(encoded, alloc: pool)
+        None => None
+    }
+    return Some(Handled(header: os::Header.of_work(cause, slot: 0), hash: recording.inputs[at].hash, operation: operation_of(encoded, alloc), message: take message, redelivery: None))
+} Updating.filmed_call
+
+/// Has a revert's next replay go without the input `seq`.
+fn Updating.skip(mut self, seq: u64) {
+    let Some(kept) = mut self.filmed.extract() else {
+        return
+    }
+    var filmed = kept
+    mut filmed.skipped.push(seq)
+    self.filmed = Some(take filmed)
+} Updating.skip
 
 /// Ends the revert under way once its old code replayed `count` inputs: records `update.reverted` and drops the update.
 fn Driver.reverted[J: Journal](mut self, count: u64, journal: J) {
@@ -661,15 +732,6 @@ fn Driver.reverted[J: Journal](mut self, count: u64, journal: J) {
     }
     journal.record(self.slot, cause: self.cause, event: Event.UpdateReverted(old: updating.old, new: reverting.new, reason: reverting.reason, replayed: count, dead_lettered: reverting.dead_lettered))
 } Driver.reverted
-
-/// A copy of `inputs`.
-fn copied_inputs(inputs: Slice[os::RecordedInput], alloc: mem::Alloc) -> mem::List[os::RecordedInput] {
-    var copies = mem::List[os::RecordedInput].empty(alloc)
-    for input in inputs {
-        mut copies.push(os::RecordedInput(seq: input.seq, hash: input.hash, encoded: copied(input.encoded.view(), alloc), recorded: input.recorded.copied(alloc)))
-    }
-    return copies
-} copied_inputs
 
 /// Has the driver look at the probation of the update its incarnation `incarnation` started every second, on a task of `s`, until `ticking` clears.
 fn Shared.probation(
@@ -708,17 +770,15 @@ fn Driver.handed(mut self, take image: Image) {
     for message in take delayed {
         delay(mut self.delayed, take message)
     }
-    var kept = mem::Bytes.empty(self.alloc)
-    mut kept.append(state.view())
     if self.then == Then.Rebuild {
-        self.rebuilt = Some(os::StateCopy(schema: schema, state: take kept))
+        self.rebuilt = Some(os::StateCopy(schema: schema, state: take state))
         return
     }
     let Some(boxed) = mut self.updating.extract() else {
         return
     }
     var updating = take boxed.into_contents()
-    updating.handed = Some(PreUpdate(state: take kept, schema: schema))
+    updating.handed = Some(PreUpdate(state: take state, schema: schema))
     self.updating = Some(mem::Heap.of(self.alloc).boxed(take updating))
 } Driver.handed
 

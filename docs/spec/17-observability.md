@@ -115,7 +115,7 @@ A continuation record holds 32 further payload bytes; an event takes at most 3. 
 | `record` | `moniker: Moniker`, `duration_s: u32` (at most 3,600) | — | `journal.not-forkable` | `none` |
 | `export` | `stream: text`, `from: u64`, `to: Option[u64]` | a blob of the entries in that range | `journal.not-retained` | `none` |
 
-Only base instances hold `audit`; operation masks keep it off every other port ([ports](07-communication.md#ports)). Every instance's `sys::Log` sends its records to `journal` ([Env construction](09-authority.md#env-construction)); a record the instance's credit cannot carry is counted in `journal.lost`.
+Only base instances hold `audit`; operation masks keep it off every other port ([ports](07-communication.md#ports)). Every instance's `sys::Log` sends its records to `journal` ([Env construction](09-authority.md#env-construction)), drawing them from the instance's cell; a record the cell has no room for or the instance's credit cannot carry is counted in `journal.lost`.
 
 | Stream | Entry value | Kept by default (`JournalConfig` field) | Share |
 | --- | --- | --- | --- |
@@ -126,7 +126,7 @@ Only base instances hold `audit`; operation masks keep it off every other port (
 | `faults` | `FaultRecord { moniker, incarnation, kind, report, dead_letter, cause }` | 2,160 h (`faults_h`) | 5% |
 | `audit` | `AuditEntry`, `AuditAnchor` | 9,600 h (`audit_h`) | 20% |
 
-- A `LogRecord` holds the cause of the work that logged it (requires [N73](22-nan.md#n73) in an isolated space), the `sys::Log` level (`info`, `warn`, `error`), the message, the rendering of the value within NaN's 1,024-byte render budget ([NaN 14 §Std capabilities](https://github.com/nan-language/nan/blob/main/docs/spec/14-authority.md#std-capabilities)), and `origin`, the label `principal.inst.<moniker>` under which the link renders its texts ([taint](19-oversight.md#taint)).
+- A `LogRecord` holds the cause of the work that logged it (requires [N73](22-nan.md#n73) in an isolated space), the `sys::Log` level (`info`, `warn`, `error`), the message, cut to 4 KiB, the rendering of the value within NaN's 1,024-byte render budget ([NaN 14 §Std capabilities](https://github.com/nan-language/nan/blob/main/docs/spec/14-authority.md#std-capabilities)), and `origin`, the label `principal.inst.<moniker>` under which the link renders its texts ([taint](19-oversight.md#taint)).
 - A `FaultRecord` is named `f<n>`, n its sequence number, and is written at every trap and integrity fault ([trap handling](06-execution.md#trap-handling)).
 - `/journal` holds at most 10% of the store's capacity (`JournalConfig.max_pct`), each stream the share of it the table gives; the stream's `max_age_s` and `max_bytes` follow ([streams](11-store.md#streams)). A stream that drops entries emits `journal.trimmed` with the stream and the first and last sequence numbers removed.
 - `audit` drops only whole prefixes ending at an anchor, which it keeps as its first entry. Lowering `JournalConfig.audit_h` or the share of `audit` is a retention change ([presets](19-oversight.md#presets)).
@@ -233,7 +233,7 @@ The **flight recorder** of an instance always holds the headers of its last 16 i
 
 An **armed** recorder also keeps a **recording**: the state's encoding at arming, the base, then each input's encoding, moved inputs encoded on arrival (requires [N46](22-nan.md#n46)), and the result of every nondeterministic call its handler calls make: clock and random reads, store reads with the commit they read, `/live` reads and the outcomes of `Cx` operations. A recorder is armed by `record` for its `duration_s`, from the instance's next start on when it does not run, during [probation](10-code.md#probation), and after a trap ([trap handling](06-execution.md#trap-handling)) for 10 min or until the next checkpoint.
 
-- A recording holds at most 4 MiB (`JournalConfig.recording_bytes`), charged to the instance's cell; probation's bound is its own. Past the bound, the runner takes a new base at the next quiescence and drops the inputs before it; each checkpoint also becomes the base.
+- A recording holds at most 4 MiB (`JournalConfig.recording_bytes`), drawn from a [pool](05-memory.md#pools) and not from the instance's cell; probation's bound is its own. The armed period ends when the pool has no room for the next input. Past the bound, the runner takes a new base at the next quiescence and drops the inputs before it; each checkpoint also becomes the base.
 - When an armed period ends, and at a trap while armed, the runner commits the recording's `mem::wire` encoding to `/state/<moniker>/recording` as a [blob](11-store.md#nodes), replacing the previous one ([durability and checkpoints](06-execution.md#durability)).
 - An instance holding a resource is never forked, so `record` of it fails with `journal.not-forkable`.
 

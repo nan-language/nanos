@@ -1,7 +1,10 @@
-//! What lasts of the store while the machine runs, held by the core, so that a restart of `store` ends no subscription, forks no trial branch again and needs no `keys`: the subscriptions, the trial branch taken into `main`, and the volume key.
+//! What lasts of the store while the machine runs, held by the core, so that a restart of `store` ends no subscription, forks no trial branch again and needs no `keys`: the subscriptions, the trial branch taken into `main`, and the volume key. The domain of `store` writes there only what holds no memory; the core's task adds and ends subscriptions for it.
 
 /// The most subscriptions an instance holds, a further one ending its oldest.
 const MOST_SUBSCRIPTIONS: usize = 128
+
+/// The changes of subscriptions waiting for the core's task before `store` waits itself, which asks for one at a time.
+const QUEUED_CHANGES: usize = 4
 
 /// A capability reaching what the core holds of the store.
 pub open struct Lasting {
@@ -21,28 +24,69 @@ struct Subscription {
     lost: u64
 } Subscription
 
-/// What the core holds, in memory `alloc` draws on.
-struct Held {
-    subscriptions: mem::List[Subscription]
-    taken: Option[text::String]
-    volume: Option[VolumeKey]
-    alloc: mem::Alloc
-} Held
+/// A subscription as the core holds it: as it was made, and what changed of it since.
+struct Watching {
+    made: Subscription
+    known: hw::SpinLock[Known]
+} Watching
 
+/// What changes of a subscription: the last commit it knows of, how many of those before it could not be told, and whether it watches `main` since its trial branch was taken into it.
+struct Known derives Copy {
+    told: ident::CommitId
+    lost: u64
+    on_main: bool
+} Known
+
+/// The key of a volume, and the hash of its sealing.
+struct HeldKey derives Copy {
+    key: Array[u8, 32]
+    sealed: ident::HashValue
+} HeldKey
+
+/// What the core holds: the subscriptions, oldest first, which its task alone replaces, the trial branch taken into `main`, the volume key, and where the changes of subscriptions go.
 struct Holding {
-    held: task::Cown[Held]
+    subscriptions: hw::SpinLock[mem::Shared[mem::List[mem::Shared[Watching]]]]
+    taken: hw::SpinLock[Option[text::Fixed[MOST_BRANCH_BYTES]]]
+    volume: hw::SpinLock[Option[HeldKey]]
+    changes: task::Sender[Change]
 } Holding
+
+/// A change of the subscriptions, and where what came of it goes: `store.full` when the core has no room for it, `store.not-found` when there is no such subscription.
+struct Change {
+    wanted: Wanted
+    done: task::Sender[Result[Unit, Failure]]
+} Change
+
+enum Wanted {
+    Made(Subscription)
+    Ended(number: u64)
+} Wanted
 
 /// The root entry the capabilities of the core derive from, revoked when it closes.
 pub open linear struct MintedLasting derives Send {
     minter: sys::Minter[Lasting, Holding, u8]
 } MintedLasting
 
-/// A root entry of a store without subscription nor trial branch taken.
-pub fn MintedLasting.of(alloc: mem::Alloc) -> MintedLasting {
-    let held = Held(subscriptions: mem::List.empty(alloc), taken: None, volume: None, alloc: alloc)
-    return MintedLasting(minter: sys::Minter[Lasting, Holding, u8].of(Holding(held: task::Cown.of(take held, alloc)), alloc))
-} MintedLasting.of
+/// The work of the core's task that adds and ends subscriptions.
+pub open struct LastingWork derives Send {
+    lasting: Lasting
+    changed: task::Receiver[Change]
+} LastingWork
+
+/// A root entry, and the work of the task that goes with it.
+pub closed linear struct OpenLasting {
+    pub minted: MintedLasting
+    pub work: LastingWork
+} OpenLasting
+
+/// A root entry of a store without subscription nor trial branch taken, what it holds drawn through `alloc`.
+pub fn MintedLasting.open(alloc: mem::Alloc) -> OpenLasting {
+    let task::Channel(sender: changes, receiver: changed) = task::Channel[Change].bounded(QUEUED_CHANGES, alloc)
+    let none = mem::Shared.of(mem::List[mem::Shared[Watching]].empty(alloc), alloc)
+    let minter = sys::Minter[Lasting, Holding, u8].of(Holding(subscriptions: hw::SpinLock.of(take none), taken: hw::SpinLock.of(None), volume: hw::SpinLock.of(None), changes: take changes), alloc)
+    let lasting = minter.mint(0)
+    return OpenLasting(minted: MintedLasting(minter: take minter), work: LastingWork(lasting: lasting, changed: take changed))
+} MintedLasting.open
 
 pub fn MintedLasting.mint(self) -> Lasting {
     return self.minter.mint(0)
@@ -54,6 +98,126 @@ pub fn MintedLasting.close(take self) {
     take minter.close()
 } MintedLasting.close
 
+/// Adds and ends the subscriptions `store` asks for until nothing is left to ask for one, drawing what the core holds through `alloc`.
+pub fn LastingWork.attend(take self, alloc: mem::Alloc) fails task::Cancelled uses wait {
+    let LastingWork(lasting: lasting, changed: changed) = self
+    var receiver = changed
+    loop {
+        let Some(Change(wanted: wanted, done: done)) = try await mut receiver.receive() else {
+            return
+        }
+        let outcome = sys::reach(lasting, body: fn(state: Holding, record: u8) -> Result[Unit, Failure] {
+            return match wanted {
+                Wanted.Made(made) => state.subscribe(made, alloc)
+                Wanted.Ended(number: number) => state.unsubscribe(number, alloc)
+            }
+        })
+        match outcome {
+            Some(came) => {
+                discard done.offer(take came)
+            }
+            None => return
+        }
+    }
+} LastingWork.attend
+
+/// The subscriptions held, oldest first.
+fn Holding.watched(self) -> mem::Shared[mem::List[mem::Shared[Watching]]] {
+    return hw::without_irqs(fn(t: hw::IrqsDisabled) -> mem::Shared[mem::List[mem::Shared[Watching]]] limits notrap, terminates {
+        return self.subscriptions.with(t, body: fn(mut held: mem::Shared[mem::List[mem::Shared[Watching]]]) -> mem::Shared[mem::List[mem::Shared[Watching]]] limits notrap, terminates, noalloc {
+            return held.share()
+        })
+    })
+} Holding.watched
+
+/// Puts `next` in place of the subscriptions, as the core's task alone does.
+fn Holding.replace(self, next: mem::Shared[mem::List[mem::Shared[Watching]]]) {
+    let former = hw::without_irqs(fn(t: hw::IrqsDisabled) -> mem::Shared[mem::List[mem::Shared[Watching]]] limits notrap, terminates {
+        return self.subscriptions.with(t, body: fn(mut held: mem::Shared[mem::List[mem::Shared[Watching]]]) -> mem::Shared[mem::List[mem::Shared[Watching]]] limits notrap, terminates, noalloc {
+            let replaced = held.share()
+            held = next.share()
+            return replaced
+        })
+    })
+    discard former
+} Holding.replace
+
+/// Keeps the subscription `made`, in place of the oldest of an instance that holds as many as it may.
+fn Holding.subscribe(self, made: Subscription, alloc: mem::Alloc) -> Result[Unit, Failure] {
+    let Ok(last) = attempt Watching.of(made, alloc) else {
+        return Err(Failure.Full)
+    }
+    return self.change(ended: self.oldest_of(made.instance), added: Some(take last), alloc)
+} Holding.subscribe
+
+fn Holding.unsubscribe(self, number: u64, alloc: mem::Alloc) -> Result[Unit, Failure] {
+    if self.watched().contents().position(fn(each: mem::Shared[Watching]) => each.contents().made.number == number).is_none() {
+        return Err(Failure.NotFound)
+    }
+    return self.change(ended: Some(number), added: None, alloc)
+} Holding.unsubscribe
+
+/// Holds the subscriptions but for the one numbered `ended`, with `added` after them.
+fn Holding.change(self, ended: Option[u64], added: Option[mem::Shared[Watching]], alloc: mem::Alloc) -> Result[Unit, Failure] {
+    let Ok(next) = attempt altered(self.watched().contents(), ended, added, alloc) else {
+        return Err(Failure.Full)
+    }
+    self.replace(next)
+    return Ok(Unit)
+} Holding.change
+
+/// The subscriptions `watched` but for the one numbered `ended`, with `added` after them.
+fn altered(watched: mem::List[mem::Shared[Watching]], ended: Option[u64], added: Option[mem::Shared[Watching]], alloc: mem::Alloc) -> mem::Shared[mem::List[mem::Shared[Watching]]] fails mem::OutOfMemory {
+    var next = mem::List[mem::Shared[Watching]].empty(alloc)
+    for each in watched {
+        if Some(each.contents().made.number) != ended {
+            try mut next.try_push(each.share())
+        }
+    }
+    match added {
+        Some(last) => try mut next.try_push(last.share())
+        None => {
+        }
+    }
+    return try mem::Shared.try_of(take next, alloc)
+} altered
+
+/// The number of the oldest subscription of `instance`, when it holds as many as it may.
+fn Holding.oldest_of(self, instance: Option[ident::Moniker]) -> Option[u64] {
+    let watched = self.watched()
+    var count: usize = 0
+    var oldest: Option[u64] = None
+    for each in watched.contents() {
+        if each.contents().made.instance == instance {
+            if count == 0 {
+                oldest = Some(each.contents().made.number)
+            }
+            count += 1
+        }
+    }
+    return match count >= MOST_SUBSCRIPTIONS {
+        true => oldest
+        false => None
+    }
+} Holding.oldest_of
+
+/// What changed of the subscription since it was made.
+fn Watching.now(self) -> Known {
+    return hw::without_irqs(fn(t: hw::IrqsDisabled) -> Known limits notrap, terminates {
+        return self.known.with(t, body: fn(mut known: Known) -> Known limits notrap, terminates, noalloc {
+            return known
+        })
+    })
+} Watching.now
+
+fn Watching.note(self, change: Known) {
+    hw::without_irqs(fn(t: hw::IrqsDisabled) limits notrap, terminates {
+        self.known.with(t, body: fn(mut known: Known) limits notrap, terminates, noalloc {
+            known = change
+        })
+    })
+} Watching.note
+
 /// This subscription, in memory drawn through `alloc`.
 fn Subscription.copied(self, alloc: mem::Alloc) -> Subscription {
     let instance = match self.instance {
@@ -63,141 +227,158 @@ fn Subscription.copied(self, alloc: mem::Alloc) -> Subscription {
     return Subscription(number: self.number, view: self.view, instance: take instance, prefix: ident::Path(text: text::String.of(self.prefix.text.as_str(), alloc)), branch: text::String.of(self.branch.as_str(), alloc), port: self.port, told: self.told, lost: self.lost)
 } Subscription.copied
 
-/// Where the subscription of number `number` is among those held.
-fn Held.place_of(self, number: u64) -> Option[usize] {
-    return self.subscriptions.position(fn(each: Subscription) => each.number == number)
-} Held.place_of
-
-/// Keeps the subscription `made`, in place of the oldest of an instance that holds as many as it may.
-fn Held.subscribe(mut self, made: Subscription) {
-    var held: usize = 0
-    var oldest: usize = 0
-    for at in 0..<self.subscriptions.len() {
-        if self.subscriptions[at].instance == made.instance {
-            if held == 0 {
-                oldest = at
-            }
-            held += 1
-        }
+/// The subscription as the core comes to hold it, drawn through `alloc`.
+fn Watching.of(made: Subscription, alloc: mem::Alloc) -> mem::Shared[Watching] fails mem::OutOfMemory {
+    let instance = match made.instance {
+        Some(moniker) => Some(ident::Moniker(text: moniker.text))
+        None => None
     }
-    if held >= MOST_SUBSCRIPTIONS {
-        discard mut self.subscriptions.remove(oldest)
+    let kept = Subscription(number: made.number, view: made.view, instance: take instance, prefix: ident::Path(text: try text::String.try_of(made.prefix.text.as_str(), alloc)), branch: try text::String.try_of(made.branch.as_str(), alloc), port: made.port, told: made.told, lost: made.lost)
+    return try mem::Shared.try_of(Watching(made: take kept, known: hw::SpinLock.of(Known(told: made.told, lost: made.lost, on_main: false))), alloc)
+} Watching.of
+
+/// The subscriptions held, none once the capability is stale.
+fn Lasting.watched(self) -> Option[mem::Shared[mem::List[mem::Shared[Watching]]]] {
+    return sys::reach(self, body: fn(state: Holding, record: u8) => state.watched())
+} Lasting.watched
+
+/// The subscription of number `number`.
+fn Lasting.watching(self, number: u64) -> Option[mem::Shared[Watching]] {
+    let Some(watched) = self.watched() else {
+        return None
     }
-    let kept = made.copied(self.alloc)
-    mut self.subscriptions.push(take kept)
-} Held.subscribe
-
-fn Held.unsubscribe(mut self, number: u64) -> Result[Unit, Failure] {
-    let Some(at) = self.place_of(number) else {
-        return Err(Failure.NotFound)
+    let Some(at) = watched.contents().position(fn(each: mem::Shared[Watching]) => each.contents().made.number == number) else {
+        return None
     }
-    discard mut self.subscriptions.remove(at)
-    return Ok(Unit)
-} Held.unsubscribe
+    return Some(watched.contents()[at].share())
+} Lasting.watching
 
-/// What the core holds, `None` once the capability is stale.
-fn Lasting.held(self) -> Option[task::Cown[Held]] {
-    return sys::reach(self, body: fn(state: Holding, record: u8) => state.held.share())
-} Lasting.held
-
-/// The subscriptions `wanted` picks, oldest first.
-fn Lasting.subscriptions(self, wanted: fn(each: Subscription) -> bool, alloc: mem::Alloc) -> mem::List[Subscription] fails task::Cancelled uses wait {
+/// The subscriptions `wanted` picks by the branch they watch and how many commits they missed, oldest first.
+fn Lasting.subscriptions(self, wanted: fn(branch: Str, missed: u64) -> bool, alloc: mem::Alloc) -> mem::List[Subscription] {
     var found = mem::List[Subscription].empty(alloc)
-    let Some(held) = self.held() else {
+    let Some(watched) = self.watched() else {
         return found
     }
-    await when held {
-        for each in held.subscriptions {
-            if wanted(each) {
-                mut found.push(each.copied(alloc))
-            }
+    for each in watched.contents() {
+        let known = each.contents().now()
+        let branch = match known.on_main {
+            true => text::String.of("main", alloc)
+            false => text::String.of(each.contents().made.branch.as_str(), alloc)
+        }
+        if wanted(branch.as_str(), missed: known.lost) {
+            var subscription = each.contents().made.copied(alloc)
+            subscription.branch = branch
+            subscription.told = known.told
+            subscription.lost = known.lost
+            mut found.push(take subscription)
         }
     }
     return found
 } Lasting.subscriptions
 
-fn Lasting.subscribe(self, made: Subscription) fails task::Cancelled uses wait {
-    let Some(held) = self.held() else {
-        return
-    }
-    await when mut held {
-        mut held.subscribe(made)
-    }
+/// Keeps the subscription `made`, in place of the oldest of an instance that holds as many as it may: `store.full` when the core has no room for it.
+fn Lasting.subscribe(self, take made: Subscription, alloc: mem::Alloc) -> Result[Unit, Failure] fails task::Cancelled uses wait {
+    return try await self.ask(Wanted.Made(take made), alloc)
 } Lasting.subscribe
 
 /// Ends the subscription of number `number`, `store.not-found` when there is none.
-fn Lasting.unsubscribe(self, number: u64) -> Result[Unit, Failure] fails task::Cancelled uses wait {
-    let Some(held) = self.held() else {
-        return Err(Failure.NotFound)
-    }
-    return await when mut held => mut held.unsubscribe(number)
+fn Lasting.unsubscribe(self, number: u64, alloc: mem::Alloc) -> Result[Unit, Failure] fails task::Cancelled uses wait {
+    return try await self.ask(Wanted.Ended(number: number), alloc)
 } Lasting.unsubscribe
 
-/// Notes that the subscription of number `number` knows of the commit `told` and those before, but for `lost` it could not be told.
-fn Lasting.note(self, number: u64, told: ident::CommitId, lost: u64) fails task::Cancelled uses wait {
-    let Some(held) = self.held() else {
-        return
+/// Has the core's task carry out `wanted`, which it does even when the wait for what came of it is cancelled, drawing what asking takes through `alloc`: `store.not-found` once the core holds nothing.
+fn Lasting.ask(self, take wanted: Wanted, alloc: mem::Alloc) -> Result[Unit, Failure] fails task::Cancelled uses wait {
+    let Some(changes) = sys::reach(self, body: fn(state: Holding, record: u8) => state.changes.split()) else {
+        return Err(Failure.NotFound)
     }
-    await when mut held {
-        match held.place_of(number) {
-            Some(at) => {
-                held.subscriptions[at].told = told
-                held.subscriptions[at].lost = lost
-            }
-            None => {
+    let task::Channel(sender: done, receiver: outcome) = task::Channel[Result[Unit, Failure]].bounded(1, alloc)
+    match changes.offer(Change(wanted: take wanted, done: take done)) {
+        Some(left) => {
+            match attempt await changes.send(take left) {
+                Err(task::SendError.Cancelled(cancelled)) => fail cancelled
+                else => {
+                }
             }
         }
+        None => {
+        }
     }
+    var receiver = outcome
+    return match try await mut receiver.receive() {
+        Some(came) => came
+        None => Err(Failure.NotFound)
+    }
+} Lasting.ask
+
+/// Notes that the subscription of number `number` knows of the commit `told` and those before, but for `lost` it could not be told.
+fn Lasting.note(self, number: u64, told: ident::CommitId, lost: u64) {
+    let Some(watched) = self.watching(number) else {
+        return
+    }
+    let known = watched.contents().now()
+    watched.contents().note(Known(told: told, lost: lost, on_main: known.on_main))
 } Lasting.note
 
 /// The trial branch taken into `main`.
-fn Lasting.taken(self, alloc: mem::Alloc) -> Option[text::String] fails task::Cancelled uses wait {
-    let Some(held) = self.held() else {
-        return None
-    }
-    return await when held => match held.taken {
-        Some(trial) => Some(text::String.of(trial.as_str(), alloc))
-        None => None
+fn Lasting.taken(self, alloc: mem::Alloc) -> Option[text::String] {
+    let held = sys::reach(self, body: fn(state: Holding, record: u8) -> Option[text::Fixed[MOST_BRANCH_BYTES]] {
+        return hw::without_irqs(fn(t: hw::IrqsDisabled) -> Option[text::Fixed[MOST_BRANCH_BYTES]] limits notrap, terminates {
+            return state.taken.with(t, body: fn(mut taken: Option[text::Fixed[MOST_BRANCH_BYTES]]) -> Option[text::Fixed[MOST_BRANCH_BYTES]] limits notrap, terminates, noalloc {
+                return taken
+            })
+        })
+    })
+    return match held {
+        Some(Some(trial)) => Some(text::String.of(trial.as_str(), alloc))
+        else => None
     }
 } Lasting.taken
 
 /// Notes that the commit `commit` took the trial branch `trial` into `main`, which the subscriptions of `trial` watch from then on, knowing of it.
-fn Lasting.take_trial(self, trial: Str, commit: ident::CommitId) fails task::Cancelled uses wait {
-    let Some(held) = self.held() else {
+fn Lasting.take_trial(self, trial: Str, commit: ident::CommitId) {
+    let Some(watched) = self.watched() else {
         return
     }
-    await when mut held {
-        for at in 0..<held.subscriptions.len() {
-            if held.subscriptions[at].branch.as_str() == trial {
-                held.subscriptions[at].branch = text::String.of("main", alloc: held.alloc)
-                held.subscriptions[at].told = commit
-            }
+    for each in watched.contents() {
+        let known = each.contents().now()
+        if not known.on_main and each.contents().made.branch.as_str() == trial {
+            each.contents().note(Known(told: commit, lost: known.lost, on_main: true))
         }
-        held.taken = Some(text::String.of(trial, alloc: held.alloc))
     }
+    let Ok(name) = attempt text::Fixed[MOST_BRANCH_BYTES].try_of(trial) else {
+        return
+    }
+    discard sys::reach(self, body: fn(state: Holding, record: u8) {
+        hw::without_irqs(fn(t: hw::IrqsDisabled) limits notrap, terminates {
+            state.taken.with(t, body: fn(mut taken: Option[text::Fixed[MOST_BRANCH_BYTES]]) limits notrap, terminates, noalloc {
+                taken = Some(name)
+            })
+        })
+    })
 } Lasting.take_trial
 
 /// The key of the volume of binding `sealed`, once it was opened.
-fn Lasting.volume_key(self, sealed: Slice[u8]) -> Option[Array[u8, 32]] fails task::Cancelled uses wait {
-    let Some(held) = self.held() else {
-        return None
-    }
-    return await when held => match held.volume {
-        Some(VolumeKey(key: key, sealed: binding)) => match binding.view() == sealed {
-            true => Some(key)
-            false => None
-        }
-        None => None
+fn Lasting.volume_key(self, sealed: Slice[u8]) -> Option[Array[u8, 32]] {
+    let held = sys::reach(self, body: fn(state: Holding, record: u8) -> Option[HeldKey] {
+        return hw::without_irqs(fn(t: hw::IrqsDisabled) -> Option[HeldKey] limits notrap, terminates {
+            return state.volume.with(t, body: fn(mut volume: Option[HeldKey]) -> Option[HeldKey] limits notrap, terminates, noalloc {
+                return volume
+            })
+        })
+    })
+    return match first held {
+        Some(Some(volume)) if volume.sealed == ident::HashValue.of_content(sealed) => Some(volume.key)
+        else => None
     }
 } Lasting.volume_key
 
-fn Lasting.keep_volume_key(self, opened: VolumeKey) fails task::Cancelled uses wait {
-    let Some(held) = self.held() else {
-        return
-    }
-    await when mut held {
-        var sealed = mem::Bytes.empty(held.alloc)
-        mut sealed.append(opened.sealed.view())
-        held.volume = Some(VolumeKey(key: opened.key, sealed: take sealed))
-    }
+fn Lasting.keep_volume_key(self, opened: VolumeKey) {
+    let kept = HeldKey(key: opened.key, sealed: ident::HashValue.of_content(opened.sealed.view()))
+    discard sys::reach(self, body: fn(state: Holding, record: u8) {
+        hw::without_irqs(fn(t: hw::IrqsDisabled) limits notrap, terminates {
+            state.volume.with(t, body: fn(mut volume: Option[HeldKey]) limits notrap, terminates, noalloc {
+                volume = Some(kept)
+            })
+        })
+    })
 } Lasting.keep_volume_key
