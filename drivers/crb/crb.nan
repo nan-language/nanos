@@ -63,10 +63,11 @@ pub protocol CrbDevice {
     fn poll(issued: u64) limits irreversible(emit, actuate, erase, spend)
 } CrbDevice
 
-/// The driver's Env: the interface's registers, its clock and its cell.
+/// The driver's Env: the interface's registers, its clock, its counts and its cell.
 pub open linear struct CrbEnv derives Send {
     regs: hw::Mmio[Regs]
     clock: sys::Clock
+    tally: devices::Tally
     alloc: mem::Alloc
 } CrbEnv
 
@@ -118,11 +119,12 @@ pub closed struct Waiting derives Encode {
     pub failure: Option[devices::DeviceError]
 } Waiting
 
-/// The driver's state: the requests waiting, the first one's step on the TPM when `busy`, the commands issued, the polls of the current one, and when it started.
+/// The driver's state: the requests waiting, the first one's step on the TPM when `busy`, the commands issued, the bytes and the polls of the current one, and when it started.
 pub closed struct Crb derives Encode {
     pub waiting: mem::List[Waiting]
     pub busy: bool
     pub issued: u64
+    pub sent: u32
     pub polls: u32
     pub started_ns: u64
 } Crb
@@ -130,7 +132,13 @@ pub closed struct Crb derives Encode {
 impl Crb: sys::Component[CrbEnv, CrbDevice]
 
 /// The Env over the interface at `regs`, `base` being its physical address: `None` unless its command and response buffer lies at offset 0x80 and the TPM grants locality 0.
-pub fn CrbEnv.of(take regs: hw::Mmio[Regs], base: u64, clock: sys::Clock, alloc: mem::Alloc) -> Option[CrbEnv] {
+pub fn CrbEnv.of(
+    take regs: hw::Mmio[Regs],
+    base: u64,
+    clock: sys::Clock,
+    take tally: devices::Tally,
+    alloc: mem::Alloc,
+    ) -> Option[CrbEnv] {
     var mapped = regs
     let command = u64.widen(mut mapped.read(Regs.command_low)) | (u64.widen(mut mapped.read(Regs.command_high)) << 32)
     let response = u64.widen(mut mapped.read(Regs.response_low)) | (u64.widen(mut mapped.read(Regs.response_high)) << 32)
@@ -143,7 +151,7 @@ pub fn CrbEnv.of(take regs: hw::Mmio[Regs], base: u64, clock: sys::Clock, alloc:
     mut mapped.write(Regs.locality_control, value: REQUEST_ACCESS)
     for _ in 0..<READINGS {
         if (mut mapped.read(Regs.locality_status) & GRANTED) != 0 {
-            return Some(CrbEnv(regs: take mapped, clock: clock, alloc: alloc))
+            return Some(CrbEnv(regs: take mapped, clock: clock, tally: take tally, alloc: alloc))
         }
     }
     take mapped.unmap()
@@ -151,11 +159,11 @@ pub fn CrbEnv.of(take regs: hw::Mmio[Regs], base: u64, clock: sys::Clock, alloc:
 } CrbEnv.of
 
 pub fn CrbEnv.abandon(take self) {
-    let CrbEnv(regs: regs, clock: _, alloc: _) = self
+    let CrbEnv(regs: regs, clock: _, tally: _, alloc: _) = self
     take regs.unmap()
 } CrbEnv.abandon
 
-pub fn Crb.start(mut env: CrbEnv) -> Crb = Crb(waiting: mem::List.empty(env.alloc), busy: false, issued: 0, polls: 0, started_ns: 0)
+pub fn Crb.start(mut env: CrbEnv) -> Crb = Crb(waiting: mem::List.empty(env.alloc), busy: false, issued: 0, sent: 0, polls: 0, started_ns: 0)
 
 pub fn Crb.random(mut self, take count: u16, mut env: CrbEnv, mut cx: sys::Cx[CrbDevice]) -> Untrusted[mem::Bytes] fails devices::DeviceError {
     if count == 0 or count > MOST_RANDOM {
@@ -226,6 +234,7 @@ fn Crb.poll(mut self, take issued: u64, mut env: CrbEnv, mut cx: sys::Cx[CrbDevi
         }
         mut env.regs.write(Regs.cancel, value: CANCEL)
         self.busy = false
+        env.tally.failed()
         let Waiting(request: request, operation: operation, step: _, primary: _, item: _, session: _, policy: _, result: _, failure: _) = mut self.waiting.remove(0)
         answer(request, take operation, result: None, failure: Some(devices::DeviceError.Timeout), alloc: env.alloc, mut cx)
         mut self.issue(mut env, mut cx)
@@ -258,6 +267,7 @@ fn Crb.issue(mut self, mut env: CrbEnv, mut cx: sys::Cx[CrbDevice]) {
         return
     }
     while self.waiting.len() > 0 and not ready(mut env.regs) {
+        env.tally.failed()
         let Waiting(request: request, operation: operation, step: _, primary: _, item: _, session: _, policy: _, result: _, failure: _) = mut self.waiting.remove(0)
         answer(request, take operation, result: None, failure: Some(devices::DeviceError.Io), alloc: env.alloc, mut cx)
     }
@@ -273,6 +283,7 @@ fn Crb.issue(mut self, mut env: CrbEnv, mut cx: sys::Cx[CrbDevice]) {
     mut env.regs.write(Regs.start, value: START)
     self.busy = true
     self.issued += 1
+    self.sent = u32.saturate(command.len())
     self.polls = 0
     self.started_ns = elapsed_ns(env.clock)
     mut self.wait(mut cx)
@@ -297,10 +308,18 @@ fn Crb.wait(mut self, mut cx: sys::Cx[CrbDevice]) {
 fn Crb.advance(mut self, take raw: Slice[u8], mut env: CrbEnv, mut cx: sys::Cx[CrbDevice]) {
     let alloc = env.alloc
     let step = self.waiting[0].step
+    let answered = u64.widen(raw.len())
     let read = attempt tpm::Response.read(Untrusted.of(take raw), handle: creates(step), sessions: authorized(step), alloc)
-    let next = match read {
-        Ok(found) => mut self.waiting.at_mut(0).took(take found, alloc)
-        Err(error) => mut self.waiting.at_mut(0).refused(error)
+    var next: Option[Step] = None
+    match read {
+        Ok(found) => {
+            env.tally.completed(read: answered, written: u64.widen(self.sent))
+            next = mut self.waiting.at_mut(0).took(take found, alloc)
+        }
+        Err(error) => {
+            env.tally.failed()
+            next = mut self.waiting.at_mut(0).refused(error)
+        }
     }
     let Some(following) = next else {
         let Waiting(request: request, operation: operation, step: _, primary: _, item: _, session: _, policy: _, result: result, failure: failure) = mut self.waiting.remove(0)

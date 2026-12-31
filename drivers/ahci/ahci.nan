@@ -147,23 +147,19 @@ pub open linear struct Disk derives Send {
     segments: dma::Buffers[Segment]
 } Disk
 
-/// The driver's Env: its function, its window over the HBA's generic host control, its disks in port order, its interrupt, the signal that interrupt posts, its clock, its alarm, the meter its transfers are charged through and its cell.
+/// The driver's Env: its function, its window over the HBA's generic host control, its disks in port order, its interrupt, the signal that interrupt posts, its clock, its alarm, the meter its transfers are charged through, the controller's counts and its cell.
 pub open linear struct AhciEnv derives Send {
     function: hw::PciFunction
     abar: hw::Mmio[Hba]
     disks: mem::List[Disk]
-    irq: hw::IrqShared[Interrupt]
+    irq: hw::IrqShared[devices::Interrupt]
     signal: mem::Shared[hw::Signal[Unit]]
     clock: sys::Clock
     alarm: devices::Alarm
     meter: os::Meter
+    tally: devices::Tally
     alloc: mem::Alloc
 } AhciEnv
-
-/// What the driver's interrupt fn holds: the signal its keyed task waits on.
-pub closed struct Interrupt {
-    pub signal: mem::Shared[hw::Signal[Unit]]
-} Interrupt
 
 /// What a request asks of a disk.
 pub closed enum Operation derives Copy, Eq, Encode {
@@ -193,13 +189,6 @@ impl Ahci: sys::Component[AhciEnv, AhciDevice]
 
 impl Ahci: sys::Resume[AhciEnv, AhciDevice]
 
-/// Posts the signal for each interrupt of the controller.
-pub interrupt fn Interrupt.on_irq(mut self, take irq: hw::IrqContext) -> hw::IrqExit limits stack 512 {
-    self.signal.contents().post(irq.irqs_disabled(), value: Unit)
-    take irq.complete()
-    return hw::IrqExit.Resume
-} Interrupt.on_irq
-
 /// The Env over the attached function `attached`: its ABAR mapped, AHCI mode on, each port holding an ATA disk set up and identified, its memory in the function's DMA space, and the controller's interrupt on its MSI vector of CPU 0 under the storm limit; `None` when the controller does not allow it or holds no disk, the function then handed back.
 pub fn AhciEnv.of(
     take attached: devices::Attached,
@@ -208,7 +197,7 @@ pub fn AhciEnv.of(
     meter: os::Meter,
     alloc: mem::Alloc,
     ) -> Option[AhciEnv] {
-    let devices::Attached(function: function, space: space, external: external) = attached
+    let devices::Attached(function: function, space: space, external: external, tally: tally) = attached
     var held = function
     let Ok(window) = attempt hw::Mmio[Hba].of_bar(mut held, index: 5, offset: 0) else {
         take held.release()
@@ -234,7 +223,7 @@ pub fn AhciEnv.of(
         return None
     }
     let signal = mem::Shared.of(hw::Signal[Unit].empty(), alloc)
-    var irq = match mut held.msi(cpu: 0, dev: Interrupt(signal: signal.share()), on_irq: Interrupt.on_irq) {
+    var irq = match mut held.msi(cpu: 0, dev: devices::Interrupt(signal: signal.share(), tally: tally.share()), on_irq: devices::Interrupt.on_irq) {
         Ok(shared) => shared
         Err(_) => {
             release(take held, take abar, take disks, clock)
@@ -244,12 +233,12 @@ pub fn AhciEnv.of(
     mut irq.limit(per_second: devices::STORM_LIMIT)
     mut abar.write(Hba.is, value: 0xFFFF_FFFF)
     mut abar.write(Hba.ghc, value: mut abar.read(Hba.ghc) | INTERRUPT_ENABLE)
-    return Some(AhciEnv(function: take held, abar: take abar, disks: take disks, irq: take irq, signal: take signal, clock: clock, alarm: take alarm, meter: meter, alloc: alloc))
+    return Some(AhciEnv(function: take held, abar: take abar, disks: take disks, irq: take irq, signal: take signal, clock: clock, alarm: take alarm, meter: meter, tally: take tally, alloc: alloc))
 } AhciEnv.of
 
 /// Stops the ports, then releases the interrupt, the window and the buffers, and hands the function back.
 pub fn AhciEnv.abandon(take self) {
-    let AhciEnv(function: function, abar: abar, disks: disks, irq: irq, signal: _, clock: clock, alarm: _, meter: _, alloc: _) = self
+    let AhciEnv(function: function, abar: abar, disks: disks, irq: irq, signal: _, clock: clock, alarm: _, meter: _, tally: _, alloc: _) = self
     discard take irq.uninstall()
     release(take function, take abar, take disks, clock)
 } AhciEnv.abandon
@@ -404,7 +393,7 @@ fn set_up_port(
         return None
     }
     mut regs.write(Port.cmd, value: mut regs.read(Port.cmd) | RUN)
-    var disk = Disk(regs: take regs, info: devices::BlockInfo(units: 1, block_bytes: 512, blocks: 0, max_transfer_bytes: TRANSFER_BYTES, zone_blocks: 0, cache: false, fua: false, discards: false, read_only: false), area: take area, list: list, table: table, segments: take segments)
+    var disk = Disk(regs: take regs, info: devices::BlockInfo(units: 1, block_bytes: 512, blocks: 0, max_transfer_bytes: TRANSFER_BYTES, zone_blocks: 0, cache: false, fua: false, discards: false, read_only: false, storage: os::Storage.Rotational), area: take area, list: list, table: table, segments: take segments)
     mut disk.segments.submit()
     issue(mut disk, command: IDENTIFY, lba: 0, sectors: 1, bytes: 512, write: false)
     let until = deadline(clock, ms: ANSWER_MS)
@@ -427,7 +416,7 @@ fn set_up_port(
     return Some(take disk)
 } set_up_port
 
-/// The geometry the IDENTIFY DEVICE data in the disk's first segment gives: its LBA48 capacity, its logical sector size and its write cache; `None` without LBA48.
+/// The geometry the IDENTIFY DEVICE data in the disk's first segment gives: its LBA48 capacity, its logical sector size, its write cache, and an SSD when its nominal rotation rate is 1; `None` without LBA48.
 fn identified(mut disk: Disk) -> Option[devices::BlockInfo] {
     let supported = word(mut disk, index: 83)
     if (supported & (1 << 10)) == 0 {
@@ -446,7 +435,11 @@ fn identified(mut disk: Disk) -> Option[devices::BlockInfo] {
         return None
     }
     let cache = (word(mut disk, index: 82) & (1 << 5)) != 0
-    return Some(devices::BlockInfo(units: 1, block_bytes: block_bytes, blocks: sectors, max_transfer_bytes: TRANSFER_BYTES, zone_blocks: 0, cache: cache, fua: false, discards: false, read_only: false))
+    let storage = match word(mut disk, index: 217) {
+        1 => os::Storage.Ssd
+        else => os::Storage.Rotational
+    }
+    return Some(devices::BlockInfo(units: 1, block_bytes: block_bytes, blocks: sectors, max_transfer_bytes: TRANSFER_BYTES, zone_blocks: 0, cache: cache, fua: false, discards: false, read_only: false, storage: storage))
 } identified
 
 /// The 16-bit word `index` of the IDENTIFY data in the disk's first segment.
@@ -527,7 +520,7 @@ pub fn Ahci.resume(mut self, reason: sys::ResumeReason, mut env: AhciEnv, mut cx
 
 pub fn Ahci.info(mut self, take unit: u16, mut env: AhciEnv, mut cx: sys::Cx[AhciDevice]) -> devices::BlockInfo fails devices::DeviceError {
     let info = try env.info_of(unit)
-    return devices::BlockInfo(units: u16.fit(env.disks.len()), block_bytes: info.block_bytes, blocks: info.blocks, max_transfer_bytes: info.max_transfer_bytes, zone_blocks: info.zone_blocks, cache: info.cache, fua: info.fua, discards: info.discards, read_only: info.read_only)
+    return devices::BlockInfo(units: u16.fit(env.disks.len()), block_bytes: info.block_bytes, blocks: info.blocks, max_transfer_bytes: info.max_transfer_bytes, zone_blocks: info.zone_blocks, cache: info.cache, fua: info.fua, discards: info.discards, read_only: info.read_only, storage: info.storage)
 } Ahci.info
 
 /// Queues a read of `count` blocks from `block`, answered once the disk has moved them.
@@ -605,7 +598,7 @@ fn Ahci.queue_request(
     }
     let waiting = Waiting(request: request, account: os::Header.current().account, unit: unit, operation: operation, issued: false, data: take data)
     if self.lost {
-        refuse(take waiting, error: devices::DeviceError.Reset, alloc: env.alloc, mut cx)
+        env.refuse(take waiting, error: devices::DeviceError.Reset, mut cx)
         return
     }
     mut self.waiting.push(take waiting)
@@ -637,7 +630,9 @@ fn Ahci.completed(mut self, mut env: AhciEnv, mut cx: sys::Cx[AhciDevice]) {
         }
         let Waiting(request: request, account: account, unit: _, operation: operation, issued: _, data: _) = mut self.waiting.remove(at)
         let failed = (errors & (1u32 << u32.fit(unit))) != 0 or (mut env.disks.at_mut(unit).regs.read(Port.tfd) & TASK_ERROR) != 0
-        if not failed {
+        if failed {
+            env.tally.failed()
+        } else {
             env.charge(account, unit, operation)
         }
         match operation {
@@ -650,18 +645,21 @@ fn Ahci.completed(mut self, mut env: AhciEnv, mut cx: sys::Cx[AhciDevice]) {
     mut self.submit(mut env, mut cx)
 } Ahci.completed
 
-/// Charges the bytes `operation` moved on unit `unit` to the account `account`.
+/// Counts `operation` on unit `unit` as completed and charges the bytes it moved to the account `account`.
 fn AhciEnv.charge(self, account: u32, unit: usize, operation: Operation) {
     let block_bytes = u64.widen(self.disks[unit].info.block_bytes)
     match operation {
         Operation.Read(block: _, count: count) => {
-            discard self.meter.charge(account, bytes: u64.widen(count) * block_bytes, way: os::Way.Read)
+            let bytes = u64.widen(count) * block_bytes
+            self.tally.completed(read: bytes, written: 0)
+            discard self.meter.charge(account, bytes, way: os::Way.Read)
         }
         Operation.Write(block: _, count: count) => {
-            discard self.meter.charge(account, bytes: u64.widen(count) * block_bytes, way: os::Way.Written)
+            let bytes = u64.widen(count) * block_bytes
+            self.tally.completed(read: 0, written: bytes)
+            discard self.meter.charge(account, bytes, way: os::Way.Written)
         }
-        Operation.Flush => {
-        }
+        Operation.Flush => self.tally.completed(read: 0, written: 0)
     }
 } AhciEnv.charge
 
@@ -683,18 +681,20 @@ fn Ahci.expired(
         return
     }
     let late = mut self.waiting.remove(at)
-    refuse(take late, error: devices::DeviceError.Timeout, alloc: env.alloc, mut cx)
+    env.refuse(take late, error: devices::DeviceError.Timeout, mut cx)
+    env.tally.reset()
     if mut env.disks.at_mut(index).restart(env.clock) {
         mut self.submit(mut env, mut cx)
         return
     }
+    env.tally.reset()
     self.lost = not mut env.restart()
     for each in 0..<self.handed.len() {
         mut cx.cancel(key: TIMING + u64.widen(each))
     }
     while self.waiting.len() > 0 {
         let waiting = mut self.waiting.remove(0)
-        refuse(take waiting, error: devices::DeviceError.Reset, alloc: env.alloc, mut cx)
+        env.refuse(take waiting, error: devices::DeviceError.Reset, mut cx)
     }
 } Ahci.expired
 
@@ -705,20 +705,21 @@ fn answer[R: Encode](request: u64, take result: Result[R, devices::DeviceError],
     discard attempt mut cx.reply(request, reply)
 } answer
 
-/// Fails the request `waiting` holds with `error`.
-fn refuse(take waiting: Waiting, error: devices::DeviceError, alloc: mem::Alloc, mut cx: sys::Cx[AhciDevice]) {
+/// Counts the request `waiting` holds as failed and fails it with `error`.
+fn AhciEnv.refuse(self, take waiting: Waiting, error: devices::DeviceError, mut cx: sys::Cx[AhciDevice]) {
+    self.tally.failed()
     let Waiting(request: request, account: _, unit: _, operation: operation, issued: _, data: _) = waiting
     match operation {
         Operation.Read(block: _, count: _) => {
             let failed: Result[Untrusted[mem::Bytes], devices::DeviceError] = Err(error)
-            answer(request, result: take failed, alloc, mut cx)
+            answer(request, result: take failed, alloc: self.alloc, mut cx)
         }
         else => {
             let failed: Result[Unit, devices::DeviceError] = Err(error)
-            answer(request, result: failed, alloc, mut cx)
+            answer(request, result: failed, alloc: self.alloc, mut cx)
         }
     }
-} refuse
+} AhciEnv.refuse
 
 /// Issues the first waiting request of each unit with no command on its disk, its time then starting.
 fn Ahci.submit(mut self, mut env: AhciEnv, mut cx: sys::Cx[AhciDevice]) {

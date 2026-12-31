@@ -102,7 +102,7 @@ The **system definition** is the content of `/sys` on the running branch. `/sys/
 
 ## /journal
 
-`/journal` holds six streams in the machine tree, written only by `journal`: `events`, `audit`, `log`, `metrics`, `traces` and `faults`. Their entry types and retention are in [17-observability.md](17-observability.md#the-journal-and-its-streams). Every branch sees the same streams.
+`/journal` holds six streams in the machine tree, written only by `journal`: `events`, `audit`, `log`, `metrics`, `traces` and `faults`, `metrics` being a dir of streams, one per [resolution](17-observability.md#metrics). Their entry types and retention are in [17-observability.md](17-observability.md#the-journal-and-its-streams). Every branch sees the same streams.
 
 ## /history
 

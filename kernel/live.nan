@@ -30,6 +30,12 @@ const LIVE_CPUS: Str = "/live/cpus"
 /// The path of the memory summary.
 const LIVE_MEMORY: Str = "/live/memory"
 
+/// The dir of the records of devices.
+const LIVE_DEVICES: Str = "/live/devices/"
+
+/// The type of a device's record.
+const DEVICE_TYPE: Str = "devices::LiveDevice"
+
 /// The idle state a resting CPU is in.
 const HALTED: Str = "hlt"
 
@@ -52,21 +58,28 @@ fn Origin.of(handoff: bootfmt::Handoff, clock: sys::Clock, wall: os::WallClock) 
     return Origin(generation: handoff.generation, mode: mode, clock: clock, wall: wall)
 } Origin.of
 
+/// What the board reads as of now: the scheduler's state, the gauges of the running incarnations, the memory keeper's counters, the latest event's cursor and what each device has done; and where it keeps the epoch of the checkpoints of instances that state none.
+struct Sources {
+    cpus: mem::Shared[sched::State]
+    gauges: runner::Gauges
+    memory: Counters
+    latest: journal::LatestEvent
+    tallies: devices::Tallies
+    epoch_s: mem::Shared[core::atomic::AtomicU32]
+} Sources
+
 /// Holds `machine`, `security` and the records published through `postings`, a withdrawal taking those below its path too, and answers their reads, those of the CPUs of `cpus`, and those of the accounts and counters `gauges` reads and of the memory summary `memory` counts, these on tasks of its own through `exec`, until every sender is gone; `latest` tells the cursor `/live/status` shows.
 fn serve_board(
     take postings: task::Receiver[os::Posting],
     origin: Origin,
     machine: os::Machine,
     take security: os::LiveSecurity,
-    cpus: mem::Shared[sched::State],
-    gauges: runner::Gauges,
-    memory: Counters,
-    latest: journal::LatestEvent,
+    sources: Sources,
     exec: task::Executor,
     alloc: mem::Alloc,
     ) fails task::Cancelled uses wait {
     var records = mem::Map[text::String, os::Published].empty(alloc)
-    discard mut records.insert(text::String.of("/live/machine", alloc), value: os::published("os::Machine", value: machine, alloc))
+    discard mut records.insert(text::String.of(LIVE_MACHINE, alloc), value: os::published("os::Machine", value: machine, alloc))
     discard mut records.insert(text::String.of(LIVE_SECURITY, alloc), value: os::published("os::LiveSecurity", value: security, alloc))
     var receiver = postings
     try await task::scope(exec, body: fn[mut records, mut receiver](s: task::Scope) fails task::Cancelled uses wait {
@@ -77,29 +90,33 @@ fn serve_board(
             }
             match posting {
                 os::Posting.Publish(path: path, record: record) => {
+                    let telling = tells_machine(path.as_str())
                     discard mut records.insert(take path, value: take record)
+                    if telling {
+                        keep_epoch(records, sources, alloc)
+                    }
                 }
                 os::Posting.Withdraw(path: path) => withdraw(mut records, path: path.as_str(), alloc)
                 os::Posting.Get(path: path, reply: reply) => {
                     match gauged_at(records, path: path.as_str(), alloc) {
                         Some(wanted) => {
-                            let reading = gauges.share()
-                            let counting = memory.share()
-                            let scheduling = cpus.share()
+                            let reading = sources.gauges.share()
+                            let counting = sources.memory.share()
+                            let scheduling = sources.cpus.share()
                             discard s.spawn(fn[take wanted, take reading, take counting, take scheduling, take reply]() fails task::Cancelled uses wait limits stack 16_384 {
                                 let found = try await read_gauged(reading, counters: counting, cpus: scheduling, take wanted, origin, alloc)
                                 try await answer(reply, value: take found)
                             })
                         }
-                        None => try await answer(reply, value: read_at(records, cpus: cpus.contents(), path: path.as_str(), origin, cursor: latest.cursor(), alloc))
+                        None => try await answer(reply, value: read_at(records, sources, path: path.as_str(), origin, alloc))
                     }
                 }
                 os::Posting.List(path: path, after: after, limit: limit, reply: reply) => {
                     var accounts = mem::List[text::String].empty(alloc)
                     if path.as_str() == "/live/accounts" {
-                        accounts = try await gauges.instances(alloc)
+                        accounts = try await sources.gauges.instances(alloc)
                     }
-                    try await answer(reply, value: children(records, accounts, cpus: cpus.contents().count(), path: path.as_str(), after, limit, alloc))
+                    try await answer(reply, value: children(records, accounts, cpus: sources.cpus.contents().count(), path: path.as_str(), after, limit, alloc))
                 }
             }
         }
@@ -174,26 +191,66 @@ fn read_gauged(
     }
 } read_gauged
 
-/// The record at `path` as of now: the status or a CPU computed, or the record a provider published.
+/// Keeps the epoch of the checkpoints of instances that state none, as the machine `records` tell of sets it.
+fn keep_epoch(records: mem::Map[text::String, os::Published], sources: Sources, alloc: mem::Alloc) {
+    match machine_at(records, alloc) {
+        Some(shown) => sources.epoch_s.contents().store(shown.epoch_s())
+        None => {
+        }
+    }
+} keep_epoch
+
+/// The record at `path` as of now: the status, the machine or a CPU computed, or the record a provider published, a device's with its counters.
 fn read_at(
     records: mem::Map[text::String, os::Published],
-    cpus: sched::State,
+    sources: Sources,
     path: Str,
     origin: Origin,
-    cursor: ident::Cursor,
     alloc: mem::Alloc,
     ) -> Option[os::Published] {
     if path == LIVE_STATUS {
-        return Some(status_of(records, origin, cursor, alloc))
+        return Some(status_of(records, origin, cursor: sources.latest.cursor(), alloc))
     }
     if path == LIVE_SECURITY {
         return security_at(records, alloc)
     }
-    return match records.get(text::String.of(path, alloc)) {
-        Some(record) => Some(os::Published(type: text::String.of(record.type.as_str(), alloc), schema: record.schema, bytes: copy_of(record.bytes.view(), alloc)))
-        None => cpu_at(cpus, path, origin, alloc)
+    if path == LIVE_MACHINE {
+        return match machine_at(records, alloc) {
+            Some(shown) => Some(os::published("os::Machine", value: shown, alloc))
+            None => None
+        }
+    }
+    let Some(record) = records.get(text::String.of(path, alloc)) else {
+        return cpu_at(sources.cpus.contents(), path, origin, alloc)
+    }
+    match device_at(record, path, tallies: sources.tallies, alloc) {
+        Some(counted) => return Some(take counted)
+        None => return Some(os::Published(type: text::String.of(record.type.as_str(), alloc), schema: record.schema, bytes: copy_of(record.bytes.view(), alloc)))
     }
 } read_at
+
+/// The record of the device `path` names with what `tallies` tell it has done, `None` when `path` or `record` is no device's.
+fn device_at(record: os::Published, path: Str, tallies: devices::Tallies, alloc: mem::Alloc) -> Option[os::Published] {
+    let Some(parts) = path.as_bytes().split_at(LIVE_DEVICES.as_bytes().len()) else {
+        return None
+    }
+    if parts.head != LIVE_DEVICES.as_bytes() or record.type.as_str() != DEVICE_TYPE {
+        return None
+    }
+    let Some(device) = device_of(Untrusted.of(record.bytes.view()), alloc) else {
+        return None
+    }
+    var counted = device
+    counted.counters = tallies.read(counted.path)
+    return Some(os::published(DEVICE_TYPE, value: counted, alloc))
+} device_at
+
+validator fn device_of(raw: Untrusted[Slice[u8]], alloc: mem::Alloc) -> Option[devices::LiveDevice] {
+    return match attempt mem::wire::Codec[devices::LiveDevice].decode(raw, alloc) {
+        Ok(found) => Some(take found)
+        Err(_) => None
+    }
+} device_of
 
 /// The name that `path` holds directly below `dir`, `None` when it lies elsewhere.
 fn name_below(path: Str, dir: Str, alloc: mem::Alloc) -> Option[text::String] {
@@ -572,19 +629,6 @@ fn security_of(handoff: bootfmt::Handoff, machine: os::Machine, alloc: mem::Allo
     return os::LiveSecurity(rollback: rollback, loader: loader, secure_boot: machine.conditions.secure_boot, measured: machine.conditions.tpm and handoff.event_log_size > 0, dma: dma, isolated_spaces: machine.conditions.user_mode, keys: os::KeysSpace.Unconfined, key_storage: key_storage, link_keys: take link_keys, audit: os::AuditChain.Intact, audit_key: mem::Bytes.empty(alloc), volume: os::VolumeCipher.Plain, as_of: 0)
 } security_of
 
-/// The record of `/live/machine` the measured facts `facts` give, the store's device not yet measured, on mains power.
-fn machine_of(facts: Facts) -> os::Machine {
-    let level = match facts.features.level {
-        cpu::Level.X86v1 => os::Level.X86v1
-        cpu::Level.X86v2 => os::Level.X86v2
-        cpu::Level.X86v3 => os::Level.X86v3
-        cpu::Level.X86v4 => os::Level.X86v4
-    }
-    let features = facts.features
-    let conditions = os::Conditions(iommu: facts.iommu, tpm: facts.conditions.tpm, secure_boot: facts.conditions.secure_boot, user_mode: facts.user_mode, invariant_tsc: features.invariant_tsc, tsc_deadline: features.tsc_deadline, pcid: features.pcid, pages_1g: features.pages_1g, mwait: features.mwait, watchdog: facts.watchdog, nic: false)
-    return os::Machine(arch: os::Arch.Amd64, conditions: conditions, ram_bytes: facts.ram_bytes, cpus: facts.cpus, level: level, smt: features.smt, numa_nodes: facts.nodes, storage: os::Storage.File, power: os::PowerSource.Mains)
-} machine_of
-
 fn copy_of(bytes: Slice[u8], alloc: mem::Alloc) -> mem::Bytes {
     var copied = mem::Bytes.empty(alloc)
     mut copied.append(bytes)
@@ -648,7 +692,7 @@ test boards_list_what_providers_publish_and_compute_status_and_cpus for serve_bo
             return
         }
         discard s.spawn(fn[take board]() fails task::Cancelled uses wait limits stack 32_768 {
-            try await serve_board(take board, origin, machine, security: security_of(bootfmt::Handoff.empty(), machine, alloc), cpus: two_cpus(world.clock, alloc), gauges: runner::Gauges.empty(alloc), memory: Counters.of(unkept(alloc), alloc), latest, exec: world.exec, alloc)
+            try await serve_board(take board, origin, machine, security: security_of(bootfmt::Handoff.empty(), machine, alloc), sources: Sources(cpus: two_cpus(world.clock, alloc), gauges: runner::Gauges.empty(alloc), memory: Counters.of(unkept(alloc), alloc), latest: latest.share(), tallies: devices::Tallies.of(1, seed: 0, alloc), epoch_s: mem::Shared.of(core::atomic::AtomicU32.of(1), alloc)), exec: world.exec, alloc)
         })
         try await os::publish(posted, path: "/live/instances/a", type: "os::LiveInstance", value: instance_record(os::Lifecycle.Running, reconciled: os::ReconcileState.Converged, alloc), alloc)
         try await os::publish(posted, path: "/live/instances/b", type: "os::LiveInstance", value: instance_record(os::Lifecycle.Failed, reconciled: os::ReconcileState.Failed(code: text::String.of("trap.unreachable", alloc), detail: text::String.empty(alloc)), alloc), alloc)
@@ -695,3 +739,24 @@ test boards_list_what_providers_publish_and_compute_status_and_cpus for serve_bo
         s.cancel()
     })
 } boards_list_what_providers_publish_and_compute_status_and_cpus
+
+test devices_read_with_what_they_have_done for device_at {
+    let alloc = testing::world().alloc
+    let path = devices::BusPath.Pci(devices::PciAddress(segment: 0, bus: 0, device: 3, function: 0))
+    let ids = devices::DeviceIds.Pci(vendor: 0x1AF4, device: 0x1042, subsystem_vendor: 0x1AF4, subsystem: 1, class: 0x01_0000, revision: 1)
+    let disk = devices::LiveDevice(path: path, ids: ids, resources: mem::List.empty(alloc), iommu_group: None, dma: devices::Dma.None, entry: None, driver: None, role: None, power: devices::Power.On, status: devices::Status.Converged, units: mem::List.empty(alloc), counters: devices::DeviceCounters.none())
+    let record = os::published(DEVICE_TYPE, value: disk, alloc)
+    let tallies = devices::Tallies.of(1, seed: 0, alloc)
+    tallies.at(path, alloc).completed(read: 4_096, written: 0)
+    let Some(read) = device_at(record, path: "/live/devices/pci/0000.00.03.0", tallies, alloc) else {
+        expect false
+        return
+    }
+    let Some(counted) = device_of(Untrusted.of(read.bytes.view()), alloc) else {
+        expect false
+        return
+    }
+    let elsewhere = device_at(record, path: "/live/plans/x", tallies, alloc)
+    expect counted.counters.requests == 1 and counted.counters.read_bytes == 4_096 and counted.power == devices::Power.On
+    expect elsewhere.is_none()
+} devices_read_with_what_they_have_done

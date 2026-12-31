@@ -117,7 +117,7 @@ pub closed struct Machine derives Copy, Eq, Render, Encode {
 } Machine
 ```
 
-`Level` is the type of [bundle file](10-code.md#bundle-file). Every fact is fixed for the boot, except `conditions.nic`.
+`Level` is the type of [bundle file](10-code.md#bundle-file). Every fact is fixed for the boot, except `conditions.nic`. Until `store` runs, `storage` is `File`, and until `devices` has listed the machine's devices, `power` is `Mains`.
 
 ## Derived defaults
 

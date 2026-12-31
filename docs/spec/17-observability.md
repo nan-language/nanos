@@ -121,7 +121,8 @@ Only base instances hold `audit`; operation masks keep it off every other port (
 | --- | --- | --- | --- |
 | `events` | `Event` | 720 h (`events_h`) | 25% |
 | `log` | `LogRecord { source, level, cause, message, value, origin }` | 168 h (`log_h`) | 25% |
-| `metrics` | `MetricSample`, `MachineSample` | by resolution ([metrics](#metrics)) | 15% |
+| `metrics/<resolution>` | `MetricSample` | by resolution ([metrics](#metrics)) | 4% each |
+| `metrics/machine/<resolution>` | `MachineSample` | by resolution | 1% each |
 | `traces` | `CauseRecord`, `Span` | 168 h (`traces_h`) | 10% |
 | `faults` | `FaultRecord { moniker, incarnation, kind, report, dead_letter, cause }` | 2,160 h (`faults_h`) | 5% |
 | `audit` | `AuditEntry`, `AuditAnchor` | 9,600 h (`audit_h`) | 20% |
@@ -182,13 +183,18 @@ An untraced cause costs one bit test per handler call. A trace is read from `/jo
 
 ## Metrics
 
-`journal` samples metrics each second for every account charged anything in that second ([accounting](08-scheduling.md#accounting)); an idle account yields none. A `MetricSample` holds these fields:
+The core samples each second in which the machine works, and `journal` keeps the samples: a `MetricSample` of every account charged anything in that second ([accounting](08-scheduling.md#accounting)), none of an idle one, and a `MachineSample`.
+
+- The sampling is [deferrable](08-scheduling.md#timers) work: it wakes no machine that rests, and samples the second in which the machine came to [rest](08-scheduling.md#idle-machine) once it works again. The next second then begins with the work.
+- Keeping samples is work too. The samples of a second in which nothing worked but `journal`, `store`, `fat` and the drivers wait for those of another second, or until 60 seconds wait; another account works when it takes a message or runs for more than 10 ms.
+
+A `MetricSample` holds these fields:
 
 | Field | Unit | Meaning |
 | --- | --- | --- |
 | `source` | — | the instance's moniker, or the session |
 | `time`, `interval_s` | `WallTime`, s | the interval's start and length: 1, 60 or 3,600 |
-| `bundle` | `HashValue` | the code hash the instance ran at the interval's end |
+| `bundle` | `HashValue` | the code hash the instance ran at the interval's end, zero for a session |
 | `cpu_ns` | ns | CPU time charged |
 | `wakeups` | count | times made runnable |
 | `messages` | count | handler calls |
@@ -200,18 +206,18 @@ An untraced cause costs one bit test per handler call. A trace is read from `/jo
 | `traps`, `restarts` | count | abandonments and restarts |
 | `latency` | count per bucket | handler run times in 32 buckets: bucket 0 below 1 µs, bucket k from 2^(k−1) to 2^k µs |
 
-A `MachineSample` is written for each second in which at least one CPU ran, with these fields:
+A `MachineSample` holds these fields:
 
 | Field | Unit | Meaning |
 | --- | --- | --- |
 | `time`, `interval_s` | `WallTime`, s | as in `MetricSample` |
-| `cpus` | — | one `CpuSample` per CPU, in `/live/cpus` order, holding `busy_ns` and `idle_ns` (ns) and `interrupts` and `wakeups` (count) |
+| `cpus` | — | one `CpuSample` per CPU, in `/live/cpus` order and at most 768, holding `busy_ns` and `idle_ns` (ns), `interrupts`, those of devices the CPU took, and `wakeups` (count) |
 | `memory` | bytes | the `MemorySummary` of `/live/memory` ([memory summary](05-memory.md#memory-summary)) |
-| `commits`, `flushes` | count | the store's commits and flushes |
-| `written_bytes` | bytes | the bytes the store wrote |
-| `interfaces` | — | one `InterfaceSample` per interface, holding `name`, `sent_bytes` and `received_bytes` (bytes), and `sent_packets`, `received_packets`, `sent_drops` and `received_drops` (count) |
+| `commits`, `flushes` | count | the store's commits and the flushes of its volume |
+| `written_bytes` | bytes | the bytes the store wrote to its volume |
+| `interfaces` | — | one `InterfaceSample` per interface the boot has had, at most 32, holding `name`, `sent_bytes` and `received_bytes` (bytes), and `sent_packets`, `received_packets`, `sent_drops` and `received_drops` (count) |
 
-Samples of 1 s are kept 1 h, then merged into 60 s samples kept 24 h, then into 3,600 s samples kept 2,160 h (`JournalConfig.metrics_h`). A merge adds counters and histograms, keeps the last `memory_bytes` and `MachineSample.memory` and the greatest `memory_peak_bytes` and `intake_max`, and keeps the samples of different bundles apart. A percentile reads as the upper bound of the bucket holding it, as [probation](10-code.md#probation) reads p99.
+The resolutions are `seconds`, samples of 1 s kept 1 h, `minutes`, 60 s samples merged from those and kept 24 h, and `hours`, 3,600 s samples kept 2,160 h (`JournalConfig.metrics_h`). A merge adds counters and histograms, keeps the last `memory_bytes` and `MachineSample.memory` and the greatest `memory_peak_bytes` and `intake_max`, and keeps the samples of different bundles apart. A percentile reads as the upper bound of the bucket holding it, as [probation](10-code.md#probation) reads p99.
 
 ## Flight recorders
 

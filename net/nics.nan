@@ -90,7 +90,7 @@ fn Networking.nics_changed(mut self, take nics: devices::Nics, mut env: Env, mut
 
 /// What a keyed task of the device at `at` works with.
 fn Networking.driven(self, at: usize, env: Env) -> Driven {
-    return Driven(control: env.control, driver: ident::Moniker(text: self.attachments[at].driver.text), clock: env.clock, alloc: env.alloc)
+    return Driven(control: env.control, driver: ident::Moniker(text: self.attachments[at].driver.text), meter: env.meter, clock: env.clock, alloc: env.alloc)
 } Networking.driven
 
 /// Starts the keyed task following the link of the device at `at`.
@@ -132,10 +132,11 @@ fn stop_tasks(gone: Attachment, mut env: Env, mut cx: sys::Cx[Network]) {
     mut env.senders.retain(fn(each: Sending) => each.path != gone.path)
 } stop_tasks
 
-/// The driver a keyed task works with, and what reaches it.
+/// The driver a keyed task works with, what reaches it, and the meter its interface counts on.
 struct Driven {
     control: os::Control
     driver: ident::Moniker
+    meter: os::Meter
     clock: sys::Clock
     alloc: mem::Alloc
 } Driven
@@ -224,7 +225,7 @@ fn Driven.receive_frames(self, path: devices::BusPath, queue: u16, out: sys::Out
     }
 } Driven.receive_frames
 
-/// Sends each transmission `incoming` gives, charged to its lane's account under its cause, `net`'s own under this task's.
+/// Sends each transmission `incoming` gives, charged to its lane's account under its cause, `net`'s own under this task's, and counts its frames sent once the driver took them, else dropped.
 fn Driven.send_frames(self, take incoming: task::Receiver[stack::Transmission]) fails task::Cancelled uses wait {
     var transmissions = incoming
     let own = os::Header.current()
@@ -238,7 +239,13 @@ fn Driven.send_frames(self, take incoming: task::Receiver[stack::Transmission]) 
             if lane.account != 0 {
                 header = os::Header.of_work(cause: lane.cause, slot: own.sender).charged_to(lane.account)
             }
-            if not try await send_batch(nic, header, queue: lane.queue, take frames, alloc: self.alloc) {
+            let batch = batch_of(interface_name(self.driver), frames)
+            let handed = try await send_batch(nic, header, queue: lane.queue, take frames, alloc: self.alloc)
+            discard self.meter.carry(match handed {
+                Handed.Taken => batch.sent()
+                Handed.Refused or Handed.Unanswered => batch.dropped()
+            })
+            if handed == Handed.Unanswered {
                 break
             }
         }
@@ -246,14 +253,51 @@ fn Driven.send_frames(self, take incoming: task::Receiver[stack::Transmission]) 
     }
 } Driven.send_frames
 
-/// Sends `frames` through queue `queue` of `nic` as work of header `header`; whether the driver took them or refused them, rather than failing to answer.
+/// What came of the frames handed to a driver: it took them, refused them, or did not answer.
+enum Handed derives Copy, Eq {
+    Taken
+    Refused
+    Unanswered
+} Handed
+
+/// The frames of a transmission through an interface, and their bytes.
+struct Batch derives Copy {
+    name: text::Fixed[59]
+    frames: u64
+    bytes: u64
+} Batch
+
+fn batch_of(name: text::Fixed[59], frames: mem::List[mem::Bytes]) -> Batch {
+    var bytes: u64 = 0
+    for frame in frames {
+        bytes += u64.widen(frame.len())
+    }
+    return Batch(name: name, frames: u64.widen(frames.len()), bytes: bytes)
+} batch_of
+
+/// The batch as its interface counts it once sent.
+fn Batch.sent(self) -> os::InterfaceSample {
+    var sample = os::InterfaceSample.none(self.name)
+    sample.sent_packets = self.frames
+    sample.sent_bytes = self.bytes
+    return sample
+} Batch.sent
+
+/// The batch as its interface counts it once dropped unsent.
+fn Batch.dropped(self) -> os::InterfaceSample {
+    var sample = os::InterfaceSample.none(self.name)
+    sample.sent_drops = self.frames
+    return sample
+} Batch.dropped
+
+/// Sends `frames` through queue `queue` of `nic` as work of header `header`; what came of them.
 fn send_batch(
     nic: os::Port[devices::Nic],
     header: os::Header,
     queue: u16,
     take frames: mem::List[mem::Bytes],
     alloc: mem::Alloc,
-    ) -> bool fails task::Cancelled uses wait {
+    ) -> Handed fails task::Cancelled uses wait {
     var given = Some(take frames)
     let sent = attempt await sys::run_headed(header.carried(), body: fn[mut given]() fails os::PortError[devices::DeviceError] uses wait {
         let Some(batch) = mut given.extract() else {
@@ -264,10 +308,11 @@ fn send_batch(
         try await nic.call(take call, reply, alloc)
     })
     return match first sent {
-        Ok(_) => true
+        Ok(_) => Handed.Taken
         Err(os::PortError.Cancelled(cancelled)) => fail cancelled
-        Err(os::PortError.Failed(failure)) => failure != devices::DeviceError.Reset
-        Err(_) => false
+        Err(os::PortError.Failed(devices::DeviceError.Reset)) => Handed.Unanswered
+        Err(os::PortError.Failed(_)) => Handed.Refused
+        Err(_) => Handed.Unanswered
     }
 } send_batch
 
@@ -355,7 +400,7 @@ fn Networking.linked(
     mut self.after_event(mut env, mut cx)
 } Networking.linked
 
-/// Takes the frames the device `path` received.
+/// Takes the frames the device `path` received and counts them to its interface.
 fn Networking.received(
     mut self,
     take path: devices::BusPath,
@@ -375,11 +420,17 @@ fn Networking.received(
         env.ingress.gain(ident::OriginLabel(text: label))
         self.attachments[at].labelled = true
     }
-    mut self.network.frames(id, received: take frames, now: env.now_ms(), random: env.random, alloc: env.alloc)
+    var sample = os::InterfaceSample.none(interface_name(self.attachments[at].driver))
+    sample.received_packets = u64.widen(frames.len())
+    for frame in frames {
+        sample.received_bytes += u64.widen(frame.byte_len())
+    }
+    sample.received_drops = u64.widen(mut self.network.frames(id, received: take frames, now: env.now_ms(), random: env.random, alloc: env.alloc))
+    discard env.meter.carry(sample)
     mut self.after_event(mut env, mut cx)
 } Networking.received
 
-/// Hands `batch` to the sending task of its queue; one finding no room there is dropped, as a full queue drops frames.
+/// Hands `batch` to the sending task of its queue; one finding no room there is dropped, as a full queue drops frames, and counted so.
 fn Networking.hand(mut self, take batch: stack::Transmission, mut env: Env) {
     let Some(at) = self.attachments.position(fn(each: Attachment) => each.interface_id == Some(batch.nic)) else {
         return
@@ -389,5 +440,11 @@ fn Networking.hand(mut self, take batch: stack::Transmission, mut env: Env) {
     let Some(sender) = env.senders.position(fn(each: Sending) => each.path == path and each.queue == queue) else {
         return
     }
-    discard env.senders[sender].transmissions.offer(take batch)
+    match env.senders[sender].transmissions.offer(take batch) {
+        Some(left) => {
+            discard env.meter.carry(batch_of(interface_name(self.attachments[at].driver), frames: left.frames).dropped())
+        }
+        None => {
+        }
+    }
 } Networking.hand

@@ -263,7 +263,7 @@ On a machine with `watchdog`, the core drives the hardware watchdog that the fir
 | armed or stopped | [power off or reboot](08-scheduling.md#power-off-and-reboot) | off | stopped |
 | off | a power off or reboot fails ([power off and reboot](08-scheduling.md#power-off-and-reboot) step 4) | armed | refreshed and counting |
 
-The refresh is a `background` [timer](08-scheduling.md#timers) of the core. An idle machine has none, so the watchdog adds no wake-up.
+The refresh is [deferrable](08-scheduling.md#timers) work of the core, so the watchdog adds no wake-up.
 
 ## Events
 

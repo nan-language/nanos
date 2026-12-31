@@ -1,30 +1,32 @@
-//! The core's metrics: the transfers drivers charge, folded into their accounts, and each second a sample of each instance charged anything in that second, held for `journal`.
+//! The core's metrics: each second in which the machine works, a sample of each instance and session charged anything in it and one of the machine, held for `journal`.
 
 const SECOND_NS: u64 = 1_000_000_000
 
-/// Folds the bytes of each transfer `transfers` brings into its account through `gauges`, and samples each second the instances `gauges` reads, with the wakeups the scheduler's state `cpus` counts, into `backlog`; never ends unless cancelled.
-fn keep_metrics(
-    gauges: runner::Gauges,
-    take transfers: task::Receiver[os::Transfer],
-    backlog: journal::Backlog,
-    cpus: mem::Shared[sched::State],
-    config: runner::Config,
-    ) fails task::Cancelled uses wait {
-    var given = Some(take transfers)
-    try await task::scope(config.exec, body: fn[mut given](s: task::Scope) fails task::Cancelled uses wait {
-        let Some(receiving) = mut given.extract() else {
-            return
-        }
-        let folding = gauges.share()
-        discard s.spawn(fn[take folding, take receiving]() fails task::Cancelled uses wait limits stack 8_192 {
-            try await folding.keep_transfers(take receiving)
-        })
-        try await sample_metrics(gauges, backlog, cpus, clock: config.clock, wall: config.wall, alloc: config.alloc)
-    })
-} keep_metrics
+/// The most CPUs a machine's sample tells of, as many as an entry of its stream has room for.
+const MOST_SAMPLED_CPUS: u32 = 768
 
-/// What the core last read of an instance: its incarnation, its CPU time, wakeups, bytes moved, energy and handler calls with their buckets in that incarnation, and the abandonments of its incarnations.
+/// The CPU time above which an instance without messages works in a second, 1% of a CPU.
+const WORKING_NS: u64 = 10_000_000
+
+/// The most seconds of nothing but the keeping of samples whose samples wait for another.
+const MOST_WAITING: usize = 60
+
+/// How long the core remembers what it read of an instance that runs no more, longer than its restart waits.
+const REMEMBERED_NS: u64 = 120_000_000_000
+
+/// Where the core reads what the machine does: the gauges of its accounts, the scheduler's state, the device interrupts each CPU took, the memory keeper's counters, what the store did and what its network interfaces carried.
+struct Meters {
+    gauges: runner::Gauges
+    cpus: mem::Shared[sched::State]
+    interruptions: devices::Interruptions
+    memory: Counters
+    doings: store::service::Doings
+    interfaces: os::Interfaces
+} Meters
+
+/// What the core last read of an instance: when, its incarnation, its CPU time, wakeups, bytes moved, energy and handler calls with their buckets in that incarnation, and the abandonments of its incarnations.
 struct Seen derives Copy {
+    read_ns: u64
     incarnation: u64
     cpu_ns: u64
     wakeups: u64
@@ -35,37 +37,149 @@ struct Seen derives Copy {
     traps: u64
 } Seen
 
-/// Samples each second the instances `gauges` reads, with the wakeups `cpus` counts, and holds the samples in `backlog`.
+/// What the machine did since its boot: each CPU, the store, and each network interface.
+struct Done {
+    cpus: mem::List[journal::CpuSample]
+    store: store::service::Activity
+    interfaces: mem::List[os::InterfaceSample]
+} Done
+
+/// Samples through `meters` each second in which the machine works, and hands the samples to `backlog`, those of seconds of nothing but the keeping of samples with the next others; from work of an executor whose timers never wake a machine at rest, so that the last second before a rest is sampled as the rest ends.
 fn sample_metrics(
-    gauges: runner::Gauges,
+    take meters: Meters,
     backlog: journal::Backlog,
-    cpus: mem::Shared[sched::State],
     clock: sys::Clock,
     wall: os::WallClock,
     alloc: mem::Alloc,
     ) fails task::Cancelled uses wait {
+    let stirred = meters.cpus.contents().stirred_by()
     var seen = mem::Map[text::String, Seen].empty(alloc)
+    var waiting = mem::List[journal::Sampled].empty(alloc)
+    var before = meters.done(alloc)
+    var since = rings::elapsed(clock)
     loop {
-        try await clock.sleep_ns(SECOND_NS)
-        let time = wall.at_ns(rings::elapsed(clock).saturating_sub(SECOND_NS))
-        var samples = mem::List[journal::MetricSample].empty(alloc)
-        for name in try await gauges.instances(alloc) {
-            let Some(gauge) = try await gauges.read(name.as_str(), alloc) else {
+        try await await_time(since.saturating_add(SECOND_NS), stirred: stirred.contents(), clock)
+        let now = rings::elapsed(clock)
+        let time = wall.at_ns(since)
+        var charges = runner::Charges.none()
+        var accounts = mem::List[journal::MetricSample].empty(alloc)
+        for name in try await meters.gauges.instances(alloc) {
+            let Some(gauge) = try await meters.gauges.sample(name.as_str(), alloc) else {
                 continue
             }
-            let before = seen.get(name)
-            let wakeups = cpus.contents().wakeups(gauge.executor)
-            discard mut seen.insert(text::String.of(name.as_str(), alloc), value: Seen(incarnation: gauge.incarnation, cpu_ns: gauge.cpu_ns, wakeups: wakeups, traffic: gauge.traffic, energy_mj: gauge.energy_mj, messages: gauge.messages, latency: gauge.latency, traps: gauge.traps))
-            let Some(measured) = sampled(gauge, wakeups, before, source: name.as_str(), time) else {
-                continue
+            charges = charges.with(gauge)
+            let wakeups = meters.cpus.contents().wakeups(gauge.executor)
+            let read = Seen(read_ns: now, incarnation: gauge.incarnation, cpu_ns: gauge.cpu_ns, wakeups: wakeups, traffic: gauge.traffic, energy_mj: gauge.energy_mj, messages: gauge.messages, latency: gauge.latency, traps: gauge.traps)
+            match sampled(gauge, wakeups, before: seen.get(name), source: name.as_str(), time) {
+                Some(measured) => mut accounts.push(take measured)
+                None => {
+                }
             }
-            mut samples.push(take measured)
+            discard mut seen.insert(text::String.of(name.as_str(), alloc), value: read)
         }
-        if samples.len() > 0 {
-            try await backlog.hold_metrics(take samples)
+        seen = remembered(take seen, since_ns: now.saturating_sub(REMEMBERED_NS), alloc)
+        let Some(memory) = try await meters.memory.read() else {
+            return
+        }
+        let done = meters.done(alloc)
+        let machine = done.sampled(before, memory: memory.summary(pooled: charges.pooled, reserved: charges.reserved), time, alloc)
+        before = done
+        since = match now.saturating_sub(since) < 2 * SECOND_NS {
+            true => since.saturating_add(SECOND_NS)
+            false => now
+        }
+        let quiet = only_keeping(accounts)
+        mut waiting.push(journal::Sampled(accounts: take accounts, machine: take machine))
+        if quiet and waiting.len() < MOST_WAITING {
+            continue
+        }
+        while waiting.len() > 0 {
+            try await backlog.hold_sampled(mut waiting.remove(0))
         }
     }
 } sample_metrics
+
+/// Waits until `clock` reads `until_ns`, reading it again each time `stirred` tells that the machine's rest ended.
+fn await_time(until_ns: u64, stirred: hw::Signal[Unit], clock: sys::Clock) fails task::Cancelled uses wait {
+    loop {
+        let left = until_ns.saturating_sub(rings::elapsed(clock))
+        if left == 0 {
+            return
+        }
+        discard try await task::within_ns(clock, ns: left, body: fn() fails task::Cancelled uses wait {
+            try await stirred.wait()
+        })
+    }
+} await_time
+
+/// Whether nothing worked in the second of `accounts` but the instances that keep samples, `journal`, `store`, `fat` and the drivers: another works when it takes a message or runs for more than `WORKING_NS`.
+fn only_keeping(accounts: mem::List[journal::MetricSample]) -> bool {
+    for account in accounts {
+        let name = account.source.text.as_str()
+        let keeps = name == "journal" or name == "store" or name == "fat" or name.starts_with("devices.")
+        if not keeps and (account.messages > 0 or account.cpu_ns > WORKING_NS) {
+            return false
+        }
+    }
+    return true
+} only_keeping
+
+/// `seen` without what was last read before `since_ns`, once it holds any.
+fn remembered(take seen: mem::Map[text::String, Seen], since_ns: u64, alloc: mem::Alloc) -> mem::Map[text::String, Seen] {
+    var old = false
+    for held in seen {
+        old = old or held.value().read_ns < since_ns
+    }
+    if not old {
+        return seen
+    }
+    var kept = mem::Map[text::String, Seen].empty(alloc)
+    for held in take seen {
+        let mem::KeyValue(key: name, value: read) = held
+        if read.read_ns >= since_ns {
+            discard mut kept.insert(take name, value: read)
+        }
+    }
+    return kept
+} remembered
+
+/// What the machine did since its boot, as of now.
+fn Meters.done(self, alloc: mem::Alloc) -> Done {
+    let state = self.cpus.contents()
+    var cpus = mem::List[journal::CpuSample].empty(alloc)
+    for cpu in 0..<state.count().min(MOST_SAMPLED_CPUS) {
+        let Some(read) = state.reading(cpu) else {
+            continue
+        }
+        mut cpus.push(journal::CpuSample(busy_ns: read.times.busy(), idle_ns: read.times.idle, interrupts: self.interruptions.read(cpu), wakeups: read.wakeups))
+    }
+    return Done(cpus: take cpus, store: self.doings.read(), interfaces: self.interfaces.read(alloc))
+} Meters.done
+
+/// The machine's sample of the second from `time`, at whose end its memory was `memory`: what was done since `before`, a CPU idle at most for the part of the second it did not work.
+fn Done.sampled(
+    self,
+    before: Done,
+    take memory: os::MemorySummary,
+    time: ident::WallTime,
+    alloc: mem::Alloc,
+    ) -> journal::MachineSample {
+    var cpus = mem::List[journal::CpuSample].empty(alloc)
+    for at in 0..<self.cpus.len() {
+        let held = before.cpus.get(at).value_or(journal::CpuSample(busy_ns: 0, idle_ns: 0, interrupts: 0, wakeups: 0))
+        let read = self.cpus[at]
+        let busy_ns = read.busy_ns.saturating_sub(held.busy_ns)
+        let idle_ns = read.idle_ns.saturating_sub(held.idle_ns).min(SECOND_NS.saturating_sub(busy_ns))
+        mut cpus.push(journal::CpuSample(busy_ns: busy_ns, idle_ns: idle_ns, interrupts: read.interrupts.saturating_sub(held.interrupts), wakeups: read.wakeups.saturating_sub(held.wakeups)))
+    }
+    var interfaces = mem::List[os::InterfaceSample].empty(alloc)
+    for at in 0..<self.interfaces.len() {
+        let read = self.interfaces[at]
+        mut interfaces.push(read.since(before.interfaces.get(at).value_or(os::InterfaceSample.none(read.name))))
+    }
+    let store = self.store.since(before.store)
+    return journal::MachineSample(time: time, interval_s: 1, cpus: take cpus, memory: take memory, commits: store.commits, flushes: store.flushes, written_bytes: store.written_bytes, interfaces: take interfaces)
+} Done.sampled
 
 /// The sample of the instance `source` over the second from `time`, as `gauge` and its account's `wakeups` read it against what the core read before, `before`; `None` when it was charged nothing.
 fn sampled(
@@ -75,7 +189,7 @@ fn sampled(
     source: Str,
     time: ident::WallTime,
     ) -> Option[journal::MetricSample] {
-    var base = Seen(incarnation: gauge.incarnation, cpu_ns: 0, wakeups: 0, traffic: os::Traffic.none(), energy_mj: 0, messages: 0, latency: Array[u64, 32].filled(0), traps: gauge.traps)
+    var base = Seen(read_ns: 0, incarnation: gauge.incarnation, cpu_ns: 0, wakeups: 0, traffic: os::Traffic.none(), energy_mj: 0, messages: 0, latency: Array[u64, 32].filled(0), traps: gauge.traps)
     var restarts: u64 = 0
     match before {
         Some(held) => {
@@ -99,24 +213,24 @@ fn sampled(
     for bucket in 0..<32usize {
         latency[bucket] = gauge.latency[bucket].saturating_sub(base.latency[bucket])
     }
-    return Some(journal::MetricSample(source: ident::Moniker(text: text::Fixed[59].of(source)), time: time, interval_s: 1, bundle: gauge.bundle, cpu_ns: cpu_ns, wakeups: wakeups.saturating_sub(base.wakeups), messages: messages, intake_max: gauge.intake, memory_bytes: gauge.memory.charged, memory_peak_bytes: gauge.memory.peak, io_read_bytes: traffic.read, io_write_bytes: traffic.written, egress_bytes: traffic.sent, ingress_bytes: traffic.received, energy_mj: gauge.energy_mj.saturating_sub(base.energy_mj), traps: gauge.traps.saturating_sub(base.traps), restarts: restarts, latency: latency))
+    return Some(journal::MetricSample(source: ident::Moniker(text: text::Fixed[59].of(source)), time: time, interval_s: 1, bundle: gauge.bundle, cpu_ns: cpu_ns, wakeups: wakeups.saturating_sub(base.wakeups), messages: messages, intake_max: gauge.intake_max, memory_bytes: gauge.memory.charged, memory_peak_bytes: gauge.memory.peak, io_read_bytes: traffic.read, io_write_bytes: traffic.written, egress_bytes: traffic.sent, ingress_bytes: traffic.received, energy_mj: gauge.energy_mj.saturating_sub(base.energy_mj), traps: gauge.traps.saturating_sub(base.traps), restarts: restarts, latency: latency))
 } sampled
 
 test instances_charged_nothing_yield_no_sample for sampled {
     var latency = Array[u64, 32].filled(0)
     latency[2] = 5
-    let gauge = os::Gauge(intake: 3, memory: os::Usage(charged: 4_096, limit: 65_536, peak: 8_192), reserved: false, executor: 1, cpu_ns: 2_000_000, traffic: os::Traffic(read: 9_000, written: 2_000, received: 700, sent: 60), energy_mj: 4, throttled: false, class: os::CpuClass.Normal, bundle: ident::HashValue(bytes: Array[u8, 33].filled(1)), incarnation: 2, messages: 7, latency: latency, traps: 1)
-    let held = Seen(incarnation: 2, cpu_ns: 500_000, wakeups: 4, traffic: os::Traffic(read: 1_000, written: 2_000, received: 100, sent: 60), energy_mj: 1, messages: 4, latency: Array[u64, 32].filled(0), traps: 1)
-    let idle = sampled(gauge, wakeups: 10, before: Some(Seen(incarnation: 2, cpu_ns: 2_000_000, wakeups: 10, traffic: gauge.traffic, energy_mj: 4, messages: 7, latency: latency, traps: 1)), source: "fat", time: ident::WallTime(utc_ns: 0, uncertainty_ns: 0))
+    let gauge = os::Gauge(intake: 1, intake_max: 3, memory: os::Usage(charged: 4_096, limit: 65_536, peak: 8_192), reserved: false, executor: 1, cpu_ns: 2_000_000, traffic: os::Traffic(read: 9_000, written: 2_000, received: 700, sent: 60), energy_mj: 4, throttled: false, class: os::CpuClass.Normal, bundle: ident::HashValue(bytes: Array[u8, 33].filled(1)), incarnation: 2, messages: 7, latency: latency, traps: 1)
+    let held = Seen(read_ns: 0, incarnation: 2, cpu_ns: 500_000, wakeups: 4, traffic: os::Traffic(read: 1_000, written: 2_000, received: 100, sent: 60), energy_mj: 1, messages: 4, latency: Array[u64, 32].filled(0), traps: 1)
+    let idle = sampled(gauge, wakeups: 10, before: Some(Seen(read_ns: 0, incarnation: 2, cpu_ns: 2_000_000, wakeups: 10, traffic: gauge.traffic, energy_mj: 4, messages: 7, latency: latency, traps: 1)), source: "fat", time: ident::WallTime(utc_ns: 0, uncertainty_ns: 0))
     let Some(busy) = sampled(gauge, wakeups: 10, before: Some(held), source: "fat", time: ident::WallTime(utc_ns: 0, uncertainty_ns: 0)) else {
         expect false
         return
     }
-    let Some(transferring) = sampled(gauge, wakeups: 10, before: Some(Seen(incarnation: 2, cpu_ns: 2_000_000, wakeups: 10, traffic: os::Traffic(read: 9_000, written: 0, received: 700, sent: 60), energy_mj: 4, messages: 7, latency: latency, traps: 1)), source: "fat", time: ident::WallTime(utc_ns: 0, uncertainty_ns: 0)) else {
+    let Some(transferring) = sampled(gauge, wakeups: 10, before: Some(Seen(read_ns: 0, incarnation: 2, cpu_ns: 2_000_000, wakeups: 10, traffic: os::Traffic(read: 9_000, written: 0, received: 700, sent: 60), energy_mj: 4, messages: 7, latency: latency, traps: 1)), source: "fat", time: ident::WallTime(utc_ns: 0, uncertainty_ns: 0)) else {
         expect false
         return
     }
-    let Some(restarted) = sampled(gauge, wakeups: 10, before: Some(Seen(incarnation: 1, cpu_ns: 9_000_000, wakeups: 30, traffic: os::Traffic.none(), energy_mj: 18, messages: 90, latency: latency, traps: 0)), source: "fat", time: ident::WallTime(utc_ns: 0, uncertainty_ns: 0)) else {
+    let Some(restarted) = sampled(gauge, wakeups: 10, before: Some(Seen(read_ns: 0, incarnation: 1, cpu_ns: 9_000_000, wakeups: 30, traffic: os::Traffic.none(), energy_mj: 18, messages: 90, latency: latency, traps: 0)), source: "fat", time: ident::WallTime(utc_ns: 0, uncertainty_ns: 0)) else {
         expect false
         return
     }

@@ -116,6 +116,7 @@ An **account** is the unit that CPU time, I/O and energy are charged to: one per
 - The CPU reprograms its timer only when the earliest expiry moves earlier or fires.
 - A timer's slack follows the class of the account that arms it: `latency` 0; `normal` 1% of its delay, at least 50 µs and at most 100 ms; `background` 10% of its delay, at most 1 s. A timer fires at its deadline or within its slack after it, together with every other timer whose window overlaps.
 - A `normal` timer armed 10 s ahead fires within 100 ms after its deadline; one armed 1 ms ahead, within 50 µs.
+- The timers of the core's **deferrable** work, the [watchdog](04-kernel.md#watchdog)'s refresh and the sampling of [metrics](17-observability.md#metrics), have unbounded slack: each fires with the next other expiry or, while a CPU works, within 10 ms after its deadline, and never wakes a machine that rests.
 - Timers serve `Cx.after` messages ([NaN 26 §Component context](https://github.com/nan-language/nan/blob/main/docs/spec/26-components.md#component-context)), task deadlines and sleeps, slice ends, reservation periods and the core's own periodic work. A timer of a hibernated instance stays armed and revives the instance when it fires.
 
 ## Idle
@@ -131,7 +132,7 @@ An **account** is the unit that CPU time, I/O and energy are charged to: one per
 ### Idle machine
 
 - The machine is **idle** when no CPU has an entity and no timer is due within 1 s.
-- On an idle machine, NaN OS's own work arms no timer and writes nothing to storage beyond the idle costs its mechanisms state ([mechanism costs](21-performance.md#mechanism-costs)). Checkpoint epochs run only while an instance is dirty ([durability](06-execution.md#durability)), metrics only for active accounts ([metrics](17-observability.md#metrics)), audit anchoring only after an unanchored entry ([audit chain](17-observability.md#audit-chain)), index flushes only after log growth ([index flushes](12-store-format.md#index-flushes)), energy calibration only on running CPUs, and the [watchdog](04-kernel.md#watchdog) is stopped.
+- On an idle machine, NaN OS's own work arms no timer and writes nothing to storage beyond the idle costs its mechanisms state ([mechanism costs](21-performance.md#mechanism-costs)). Checkpoint epochs run only while an instance is dirty ([durability](06-execution.md#durability)), metrics only for the seconds in which the machine works ([metrics](17-observability.md#metrics)), audit anchoring only after an unanchored entry ([audit chain](17-observability.md#audit-chain)), index flushes only after log growth ([index flushes](12-store-format.md#index-flushes)), energy calibration only on running CPUs, and the [watchdog](04-kernel.md#watchdog) is stopped.
 - An expiry that no session or instance waits for, such as history thinning or the removal of a kept result, runs at the next wake-up with another cause.
 - Every wake-up of an idle machine comes from a device interrupt or from a timer that an instance or a session armed. [21-performance](21-performance.md) bounds their count.
 

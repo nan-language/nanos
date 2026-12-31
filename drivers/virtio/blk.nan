@@ -80,11 +80,11 @@ pub open linear struct Lane derives Send {
     queue: hw::DmaShared[Queue]
     header: dma::Buffers[Header]
     segments: dma::Buffers[Segment]
-    irq: hw::IrqShared[Interrupt]
+    irq: hw::IrqShared[devices::Interrupt]
     signal: mem::Shared[hw::Signal[Unit]]
 } Lane
 
-/// The driver's Env: the unit's geometry, the features it accepted, its function, its common configuration, its queues, the CPU each handler runs on, its clock, its alarm, the meter its transfers are charged through and its cell.
+/// The driver's Env: the unit's geometry, the features it accepted, its function, its common configuration, its queues, the CPU each handler runs on, its clock, its alarm, the meter its transfers are charged through, the device's counts and its cell.
 pub open linear struct BlkEnv derives Send {
     info: devices::BlockInfo
     features: u32
@@ -95,6 +95,7 @@ pub open linear struct BlkEnv derives Send {
     clock: sys::Clock
     alarm: devices::Alarm
     meter: os::Meter
+    tally: devices::Tally
     alloc: mem::Alloc
 } BlkEnv
 
@@ -140,7 +141,7 @@ pub fn BlkEnv.of(
     meter: os::Meter,
     alloc: mem::Alloc,
     ) -> Option[BlkEnv] {
-    let devices::Attached(function: function, space: space, external: external) = attached
+    let devices::Attached(function: function, space: space, external: external, tally: tally) = attached
     var held = function
     let Some(found) = located(held, kind: BLOCK_TYPE) else {
         release(take held, common: None, notify: None, queue: None)
@@ -181,7 +182,7 @@ pub fn BlkEnv.of(
     let heap = mem::Heap.of(alloc)
     var lanes = mem::List[Lane].empty(alloc)
     for index in 0..<wanted {
-        let Some(lane) = lane_of(mut held, common: mut regs, found, index: u16.fit(index), space, external, heap, alloc) else {
+        let Some(lane) = lane_of(mut held, common: mut regs, found, index: u16.fit(index), space, external, tally, heap, alloc) else {
             break
         }
         mut lanes.push(take lane)
@@ -194,8 +195,8 @@ pub fn BlkEnv.of(
         return None
     }
     ready(mut regs)
-    let info = devices::BlockInfo(units: 1, block_bytes: block_bytes, blocks: sectors * SECTOR_BYTES / u64.widen(block_bytes), max_transfer_bytes: TRANSFER_BYTES, zone_blocks: 0, cache: (accepted & FLUSH) != 0, fua: false, discards: false, read_only: (accepted & READ_ONLY) != 0)
-    return Some(BlkEnv(info: info, features: accepted, function: take held, common: take regs, lanes: take lanes, here: hw::PerCpu.of(init: fn(cpu: u32) => cpu, alloc), clock: clock, alarm: take alarm, meter: meter, alloc: alloc))
+    let info = devices::BlockInfo(units: 1, block_bytes: block_bytes, blocks: sectors * SECTOR_BYTES / u64.widen(block_bytes), max_transfer_bytes: TRANSFER_BYTES, zone_blocks: 0, cache: (accepted & FLUSH) != 0, fua: false, discards: false, read_only: (accepted & READ_ONLY) != 0, storage: os::Storage.Virtual)
+    return Some(BlkEnv(info: info, features: accepted, function: take held, common: take regs, lanes: take lanes, here: hw::PerCpu.of(init: fn(cpu: u32) => cpu, alloc), clock: clock, alarm: take alarm, meter: meter, tally: take tally, alloc: alloc))
 } BlkEnv.of
 
 /// Queue `index` enabled with its buffers in `space`, those of its requests mapped only while each is on the device when it is `external`, and an interrupt on CPU `index` under the storm limit; `None`, nothing enabled, when the device has no such queue or no MSI-X entry or doorbell for it.
@@ -206,6 +207,7 @@ fn lane_of(
     index: u16,
     space: hw::IoSpace,
     external: bool,
+    tally: devices::Tally,
     heap: mem::Heap,
     alloc: mem::Alloc,
     ) -> Option[Lane] {
@@ -213,7 +215,7 @@ fn lane_of(
         return None
     }
     let signal = mem::Shared.of(hw::Signal[Unit].empty(), alloc)
-    var irq = match mut function.msix(entry: index, cpu: u32.widen(index), dev: Interrupt(signal: signal.share()), on_irq: Interrupt.on_irq) {
+    var irq = match mut function.msix(entry: index, cpu: u32.widen(index), dev: devices::Interrupt(signal: signal.share(), tally: tally.share()), on_irq: devices::Interrupt.on_irq) {
         Ok(shared) => shared
         Err(_) => return None
     }
@@ -235,7 +237,7 @@ fn lane_of(
 
 /// Resets the device, then releases the interrupts, the windows and the buffers, and hands the function back.
 pub fn BlkEnv.abandon(take self) {
-    let BlkEnv(info: _, features: _, function: function, common: common, lanes: lanes, here: _, clock: _, alarm: _, meter: _, alloc: _) = self
+    let BlkEnv(info: _, features: _, function: function, common: common, lanes: lanes, here: _, clock: _, alarm: _, meter: _, tally: _, alloc: _) = self
     var regs = common
     reset(mut regs)
     for lane in take lanes {
@@ -383,7 +385,7 @@ fn Blk.queue_request(
     }
     let waiting = Waiting(request: request, account: os::Header.current().account, operation: operation, data: take data)
     if self.lost {
-        refuse(take waiting, error: devices::DeviceError.Reset, alloc: env.alloc, mut cx)
+        env.refuse(take waiting, error: devices::DeviceError.Reset, mut cx)
         return
     }
     let lane = env.lane_here()
@@ -413,6 +415,8 @@ fn Blk.completed(mut self, take queue: u16, mut env: BlkEnv, mut cx: sys::Cx[Blk
     let status = mut env.lanes.at_mut(lane).header.at_mut(0).read_acquire(Header.status)
     if outcome(status).is_ok() {
         env.charge(account, operation)
+    } else {
+        env.tally.failed()
     }
     match operation {
         Operation.Read(block: _, count: count) => answer(request, result: read_outcome(status, mut env, lane, count), alloc: env.alloc, mut cx)
@@ -438,7 +442,8 @@ fn Blk.expired(
         return
     }
     let late = mut self.tracks[lane].waiting.remove(0)
-    refuse(take late, error: devices::DeviceError.Timeout, alloc: env.alloc, mut cx)
+    env.refuse(take late, error: devices::DeviceError.Timeout, mut cx)
+    env.tally.reset()
     self.lost = not mut env.restart()
     for index in 0..<self.tracks.len() {
         mut cx.cancel(key: TIMING + u64.widen(index))
@@ -447,7 +452,7 @@ fn Blk.expired(
         self.tracks[index].used = 0
         while self.tracks[index].waiting.len() > 0 {
             let waiting = mut self.tracks[index].waiting.remove(0)
-            refuse(take waiting, error: devices::DeviceError.Reset, alloc: env.alloc, mut cx)
+            env.refuse(take waiting, error: devices::DeviceError.Reset, mut cx)
         }
     }
 } Blk.expired
@@ -459,34 +464,38 @@ fn answer[R: Encode](request: u64, take result: Result[R, devices::DeviceError],
     discard attempt mut cx.reply(request, reply)
 } answer
 
-/// Charges the bytes `operation` moved to the account `account`.
+/// Counts `operation` as completed and charges the bytes it moved to the account `account`.
 fn BlkEnv.charge(self, account: u32, operation: Operation) {
     match operation {
         Operation.Read(block: _, count: count) => {
-            discard self.meter.charge(account, bytes: u64.widen(count) * u64.widen(self.info.block_bytes), way: os::Way.Read)
+            let bytes = u64.widen(count) * u64.widen(self.info.block_bytes)
+            self.tally.completed(read: bytes, written: 0)
+            discard self.meter.charge(account, bytes, way: os::Way.Read)
         }
         Operation.Write(block: _, count: count) => {
-            discard self.meter.charge(account, bytes: u64.widen(count) * u64.widen(self.info.block_bytes), way: os::Way.Written)
+            let bytes = u64.widen(count) * u64.widen(self.info.block_bytes)
+            self.tally.completed(read: 0, written: bytes)
+            discard self.meter.charge(account, bytes, way: os::Way.Written)
         }
-        Operation.Flush => {
-        }
+        Operation.Flush => self.tally.completed(read: 0, written: 0)
     }
 } BlkEnv.charge
 
-/// Fails the request `waiting` holds with `error`.
-fn refuse(take waiting: Waiting, error: devices::DeviceError, alloc: mem::Alloc, mut cx: sys::Cx[BlkDevice]) {
+/// Counts the request `waiting` holds as failed and fails it with `error`.
+fn BlkEnv.refuse(self, take waiting: Waiting, error: devices::DeviceError, mut cx: sys::Cx[BlkDevice]) {
+    self.tally.failed()
     let Waiting(request: request, account: _, operation: operation, data: _) = waiting
     match operation {
         Operation.Read(block: _, count: _) => {
             let failed: Result[Untrusted[mem::Bytes], devices::DeviceError] = Err(error)
-            answer(request, result: take failed, alloc, mut cx)
+            answer(request, result: take failed, alloc: self.alloc, mut cx)
         }
         else => {
             let failed: Result[Unit, devices::DeviceError] = Err(error)
-            answer(request, result: failed, alloc, mut cx)
+            answer(request, result: failed, alloc: self.alloc, mut cx)
         }
     }
-} refuse
+} BlkEnv.refuse
 
 /// What a request's header and descriptors hold: its type, its first sector and the bytes it moves.
 struct Shape derives Copy {

@@ -39,9 +39,11 @@ The sandbox's AHCI controller is `pci/0000.00.1f.2`; a 16550 whose `_UID` is 1 i
 | `role` | `Option[Role]` | [volumes and roles](#volumes-and-roles) |
 | `power` | `on`, `suspended` or `off` | [device power](#device-power) |
 | `status` | `ReconcileStatus` | [desired and observed state](13-tree.md#desired-and-observed-state), its code from this chapter or [placement](09-authority.md#placement) |
-| `counters` | `DeviceCounters` | interrupts, requests, bytes read and written, errors, resets, DMA faults |
+| `counters` | `DeviceCounters` | what the device has done since the boot, under every driver it had |
 
 A device that no driver matches is `converged` with no driver.
+
+A `DeviceCounters` holds `interrupts`; `requests`, those that ended, failures included; `read_bytes` and `written_bytes`; `errors`, the requests that failed; `resets`, those a driver makes after a failure and those of an ordered `reset` or of a change of driver; and `dma_faults`, the accesses the IOMMU refused. A request is a command of a disk, a TPM or a clock, a buffer an entropy device fills, a frame of a network device, or an exchange with a UART's FIFOs.
 
 Desired state is the configuration record of `devices`, `/sys/config/devices`: `DevicesConfig { bindings: map of BusPath to Binding }`. A `Binding` holds `driver`, a `DriverChoice`: `Automatic` (the default), `Unbound` or `Entry(name)` naming a `drivers` entry; and `power`, a `PowerPolicy`: `Auto` (the default), `On` or `Off`.
 
@@ -138,7 +140,7 @@ A **device protocol** is a [protocol](07-communication.md#protocols) that driver
 | `flush` | `unit: u16` | — | `device.io`, `device.timeout`, `device.reset` | `none` |
 | `discard` | `unit: u16`, `block: u64`, `count: u32` | — | `device.out-of-range`, `device.unsupported`, `device.io`, `device.reset` | `irreversible{erase}` |
 
-`BlockInfo` holds `units: u16`, `block_bytes: u32` (512 or 4,096), `blocks: u64`, `max_transfer_bytes: u32` (a multiple of `block_bytes`, at least 64 KiB), `zone_blocks: u32` (0 on a unit that is not zoned), and the flags `cache`, `fua`, `discard` and `read_only`.
+`BlockInfo` holds `units: u16`, `block_bytes: u32` (512 or 4,096), `blocks: u64`, `max_transfer_bytes: u32` (a multiple of `block_bytes`, at least 64 KiB), `zone_blocks: u32` (0 on a unit that is not zoned), the flags `cache`, `fua`, `discards` and `read_only`, and `storage`, the [kind](01-machines.md#measured-facts) of the device.
 
 - A transfer above `max_transfer_bytes` fails with `device.too-large`, and `data` of partial blocks with `device.unaligned`.
 - Requests complete in any order. A `write` is durable when it completes with `fua`, or once a `flush` sent after its completion completes; without a volatile cache, every write is durable at completion.
