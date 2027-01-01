@@ -1,0 +1,572 @@
+//! Bindings: which driver `/sys/config/devices` and the `drivers` entries give each device, the requests that change a binding, and how a device comes to stand by its own.
+
+/// The key of the keyed task answering a `bind`, `unbind` or `power` request, the request's number added.
+const REBINDING: u64 = 0x1_0000_0000
+
+/// How many times the binding of a request is written over a record that changed meanwhile.
+const WRITE_TRIES: u32 = 8
+
+/// A request whose binding the commit `commit` holds, waiting for the device at `path` to stand by it.
+pub closed struct Rebinding derives Copy, Eq, Render, Encode {
+    pub request: u64
+    pub path: devices::BusPath
+    pub commit: u64
+} Rebinding
+
+/// What a request changes in a device's binding.
+enum Rebound derives Copy {
+    Driver(devices::DriverChoice)
+    Power(devices::PowerPolicy)
+} Rebound
+
+/// What a device's binding gives it: the driver of an entry, none, a mismatch, or nothing yet while its configuration is not known or the entry it asks for is of an admitted bundle the core has not loaded.
+enum Wanted derives Copy, Eq {
+    Bind(text::Fixed[20])
+    Unbound
+    Mismatch
+    Later
+} Wanted
+
+/// What the binding `set` gives a device identified by `ids` among `entries`: the entry it names; under `Automatic` the entry `held`, which the device was bound to, while it matches and binds alone, else the one `devices::choose` picks. An entry `awaited` names and `entries` lack is waited for.
+fn wanted(
+    ids: devices::DeviceIds,
+    set: devices::Binding,
+    held: Option[text::Fixed[20]],
+    entries: Slice[devices::DriverEntry],
+    awaited: Slice[devices::Sourced],
+    ) -> Wanted {
+    if set.power == devices::PowerPolicy.Off {
+        return Wanted.Unbound
+    }
+    let asked = match set.driver {
+        devices::DriverChoice.Entry(name) => Some(name)
+        devices::DriverChoice.Automatic => held
+        devices::DriverChoice.Unbound => None
+    }
+    match asked {
+        Some(name) => match devices::entry_named(name, entries) {
+            Some(entry) => {
+                if entry.rank(ids) > 0 and entry.binds_alone() {
+                    return Wanted.Bind(name)
+                }
+            }
+            None => {
+                if awaited.position(fn(sourced: devices::Sourced) => sourced.key == name).is_some() {
+                    return Wanted.Later
+                }
+            }
+        }
+        None => {
+        }
+    }
+    return match devices::choose(ids, choice: set.driver, entries) {
+        devices::Choice.Bind(name) => Wanted.Bind(name)
+        devices::Choice.Unbound => Wanted.Unbound
+        devices::Choice.Mismatch => Wanted.Mismatch
+    }
+} wanted
+
+/// The `drivers` entries loaded whose source is known.
+fn Manager.entries(self, env: Env) -> mem::List[devices::DriverEntry] {
+    return devices::loaded_entries(self.sources.view(), imaged: env.imaged.view(), alloc: env.alloc)
+} Manager.entries
+
+/// What the binding of the device at `at` gives it among `entries`, `held` the entry to go on with. Until the configuration is known, only the devices the boot needs are bound, by default.
+fn Manager.wanted_at(
+    self,
+    at: usize,
+    held: Option[text::Fixed[20]],
+    entries: Slice[devices::DriverEntry],
+    alloc: mem::Alloc,
+    ) -> Wanted {
+    let none = mem::List[devices::Sourced].empty(alloc)
+    let ids = self.machine[at].ids
+    let set = self.config.binding_of(self.machine[at].path)
+    if self.machine[at].core {
+        return wanted(ids, set, held: None, entries: mem::List[devices::DriverEntry].empty(alloc).view(), awaited: none.view())
+    }
+    if not self.known {
+        return match wanted(ids, set, held: None, entries, awaited: none.view()) {
+            Wanted.Bind(name) => match serves_boot(name) {
+                true => Wanted.Bind(name)
+                false => Wanted.Later
+            }
+            else => Wanted.Later
+        }
+    }
+    return match self.told {
+        true => wanted(ids, set, held, entries, awaited: none.view())
+        false => wanted(ids, set, held, entries, awaited: self.sources.view())
+    }
+} Manager.wanted_at
+
+/// Whether the entry `name` drives a device the base instances need before the configuration can be read: a disk, a UART, an entropy source or a TPM.
+fn serves_boot(name: text::Fixed[20]) -> bool {
+    return match devices::class_of_entry(name) {
+        Some(devices::Class.Block) or Some(devices::Class.Console) or Some(devices::Class.Entropy) or Some(devices::Class.Tpm) => true
+        else => false
+    }
+} serves_boot
+
+/// The entry of the driver of the device at `at`, else the one its recorded specification runs.
+fn Manager.entry_kept(self, at: usize) -> Option[text::Fixed[20]] {
+    if self.machine[at].entry.is_some() {
+        return self.machine[at].entry
+    }
+    let path = self.machine[at].path
+    return match self.kept.position(fn(recorded: Recorded) => recorded.path == Some(path)) {
+        Some(held) => self.kept[held].entry
+        None => None
+    }
+} Manager.entry_kept
+
+/// Brings the device at `at` to its binding: the driver it gives, a driver it no longer gives deleted and its device cut off and reset first, `held` the entry to go on with. The device of `boot-volume` or `store-volume` keeps its driver, which makes another binding fail.
+fn Manager.reconcile(
+    mut self,
+    at: usize,
+    held: Option[text::Fixed[20]],
+    mut env: Env,
+    mut cx: sys::Cx[Devices],
+    ) {
+    let path = self.machine[at].path
+    if self.leaves(path) {
+        self.machine[at].due = Some(Due(held: match self.machine[at].due {
+            Some(Due(held: None)) => None
+            else => held
+        }))
+        mut self.stand(at, standing: Standing.Converging, mut env, mut cx)
+        return
+    }
+    let entries = self.entries(env)
+    let given = self.wanted_at(at, held, entries: entries.view(), alloc: env.alloc)
+    let driven = self.machine[at].driver.is_some()
+    if given == Wanted.Later {
+        if not driven {
+            mut self.stand(at, standing: Standing.Converging, mut env, mut cx)
+        }
+        return
+    }
+    if driven and self.runs_entry(at, given, entries: entries.view(), bundle: env.bundle) {
+        if self.machine[at].running {
+            mut self.stand(at, standing: Standing.Converged, mut env, mut cx)
+        }
+        return
+    }
+    if driven and self.holds_volume(path) {
+        mut self.fail_binding(at, code: devices::Code.InUse, mut env, mut cx)
+        return
+    }
+    if driven {
+        mut self.unbind_driver(at, held, mut env, mut cx)
+        return
+    }
+    match given {
+        Wanted.Bind(name) => match self.refusal(at, name, entries: entries.view()) {
+            Some(code) => mut self.fail_binding(at, code, mut env, mut cx)
+            None => mut self.attach(at, name, entries: entries.view(), mut env, mut cx)
+        }
+        Wanted.Mismatch => mut self.fail_binding(at, code: devices::Code.DriverMismatch, mut env, mut cx)
+        Wanted.Unbound or Wanted.Later => mut self.stand(at, standing: Standing.Converged, mut env, mut cx)
+    }
+} Manager.reconcile
+
+/// Whether the driver of the device at `at` is the one `given` gives: of its entry, and of the code the entry now comes from, `bundle` being the kernel image's.
+fn Manager.runs_entry(
+    self,
+    at: usize,
+    given: Wanted,
+    entries: Slice[devices::DriverEntry],
+    bundle: ident::HashValue,
+    ) -> bool {
+    let Wanted.Bind(name) = given else {
+        return false
+    }
+    if self.machine[at].entry != Some(name) {
+        return false
+    }
+    let Some(code) = self.machine[at].code else {
+        return true
+    }
+    return match devices::entry_named(name, entries) {
+        Some(entry) => code_of(entry, bundle) == code
+        None => false
+    }
+} Manager.runs_entry
+
+/// The code of the instances of `entry`, `bundle` for the kernel image's.
+fn code_of(entry: devices::DriverEntry, bundle: ident::HashValue) -> ident::HashValue {
+    return match entry.source {
+        devices::Source.Image => bundle
+        devices::Source.Bundle(code: code, provenance: _) => code
+    }
+} code_of
+
+/// Why the entry `name` may not drive the device at `at`, which it matches: the code of an agent on a machine that confines no device's DMA, or of another provenance class than that of another driver of its IOMMU group.
+fn Manager.refusal(self, at: usize, name: text::Fixed[20], entries: Slice[devices::DriverEntry]) -> Option[devices::Code] {
+    let Some(entry) = devices::entry_named(name, entries) else {
+        return Some(devices::Code.DriverMismatch)
+    }
+    if not entry.binds_alone() and self.machine.position(fn(device: Device) => device.group.is_some()).is_none() {
+        return Some(devices::Code.Unconfined)
+    }
+    return match conflicts(self.machine.view(), at, wanted_entry: entry, entries) {
+        true => Some(devices::Code.GroupConflict)
+        false => None
+    }
+} Manager.refusal
+
+/// Whether `wanted_entry` is of another provenance class than the entry of the driver of another device of the IOMMU group of the device at `at` of `machine`.
+fn conflicts(machine: Slice[Device], at: usize, wanted_entry: devices::DriverEntry, entries: Slice[devices::DriverEntry]) -> bool {
+    let Some(group) = machine[at].group else {
+        return false
+    }
+    for other in 0..<machine.len() {
+        if other == at or machine[other].group != Some(group) or machine[other].driver.is_none() {
+            continue
+        }
+        let Some(held) = machine[other].entry else {
+            continue
+        }
+        let Some(entry) = devices::entry_named(held, entries) else {
+            continue
+        }
+        if entry.source.provenance() != wanted_entry.source.provenance() {
+            return true
+        }
+    }
+    return false
+} conflicts
+
+/// Has the device at `at` stand as `standing`, from now when it stood otherwise.
+fn Manager.stand(
+    mut self,
+    at: usize,
+    standing: Standing,
+    mut env: Env,
+    mut cx: sys::Cx[Devices],
+    ) {
+    if self.machine[at].standing != standing {
+        self.machine[at].standing = standing
+        self.machine[at].since = env.wall.now(env.clock)
+    }
+    mut self.show(at, mut env, mut cx)
+} Manager.stand
+
+/// Has the device at `at` stand as failed with `code`, emitting `device.failed` unless it did already.
+fn Manager.fail_binding(
+    mut self,
+    at: usize,
+    code: devices::Code,
+    mut env: Env,
+    mut cx: sys::Cx[Devices],
+    ) {
+    if self.machine[at].standing != Standing.Failed(code) {
+        mut self.emit(env.root, event: devices::Event.Failed(path: self.machine[at].path, code: code), mut cx)
+    }
+    mut self.stand(at, standing: Standing.Failed(code), mut env, mut cx)
+} Manager.fail_binding
+
+/// Binds the device at `device` to the `drivers` entry `driver`.
+pub fn Manager.bind(
+    mut self,
+    take device: devices::BusPath,
+    take driver: text::String,
+    mut env: Env,
+    mut cx: sys::Cx[Devices],
+    ) fails DevicesError {
+    let Some(at) = self.index_of(device) else {
+        fail DevicesError.Unknown
+    }
+    if driver.as_str().byte_len() > 20 or not self.machine[at].matchable() {
+        fail DevicesError.DriverMismatch
+    }
+    let choice = devices::DriverChoice.Entry(text::Fixed[20].of(driver.as_str()))
+    if devices::choose(self.machine[at].ids, choice, entries: self.entries(env).view()) == devices::Choice.Mismatch {
+        fail DevicesError.DriverMismatch
+    }
+    try mut self.rebind(device, change: Rebound.Driver(choice), mut env, mut cx)
+} Manager.bind
+
+/// Unbinds the device at `device`: no driver holds it.
+pub fn Manager.unbind(mut self, take device: devices::BusPath, mut env: Env, mut cx: sys::Cx[Devices]) fails DevicesError {
+    try mut self.rebind(device, change: Rebound.Driver(devices::DriverChoice.Unbound), mut env, mut cx)
+} Manager.unbind
+
+/// Sets the power policy of the device at `device`.
+pub fn Manager.power(
+    mut self,
+    take device: devices::BusPath,
+    take policy: devices::PowerPolicy,
+    mut env: Env,
+    mut cx: sys::Cx[Devices],
+    ) fails DevicesError {
+    try mut self.rebind(device, change: Rebound.Power(policy), mut env, mut cx)
+} Manager.power
+
+/// Writes `change` in the binding of the device at `path` in `/sys/config/devices` from a keyed task, which answers the request once the device stands by it.
+fn Manager.rebind(
+    mut self,
+    path: devices::BusPath,
+    change: Rebound,
+    mut env: Env,
+    mut cx: sys::Cx[Devices],
+    ) fails DevicesError {
+    if self.index_of(path).is_none() {
+        fail DevicesError.Unknown
+    }
+    let Some(request) = mut cx.postpone() else {
+        fail DevicesError.Unknown
+    }
+    let tree = env.tree
+    let alloc = env.alloc
+    mut cx.spawn(key: REBINDING + request, run: fn(out: sys::Outbox[Devices]) fails task::Cancelled uses wait limits stack 32_768 {
+        match try await write_binding(tree, path, change, alloc) {
+            Ok(commit) => {
+                discard attempt await out.committed(request, path, commit)
+            }
+            Err(code) => {
+                discard attempt await out.refused(request, failure: DevicesError.Unwritten(code))
+            }
+        }
+    })
+} Manager.rebind
+
+/// Commits `change` to the binding of the device at `path`, over the record as it stands: the commit holding it, or the code of the store's failure.
+fn write_binding(tree: store::service::View, path: devices::BusPath, change: Rebound, alloc: mem::Alloc) -> Result[u64, text::Fixed[32]] fails task::Cancelled uses wait {
+    for _ in 0..<WRITE_TRIES {
+        let Configured(config: config, version: version) = match try await configuration(tree, alloc) {
+            Ok(read) => read
+            Err(code) => return Err(code)
+        }
+        var bindings = config
+        var set = bindings.binding_of(path)
+        match change {
+            Rebound.Driver(choice) => {
+                set.driver = choice
+            }
+            Rebound.Power(policy) => {
+                set.power = policy
+            }
+        }
+        discard mut bindings.bindings.insert(path, value: set)
+        var bytes = mem::Bytes.empty(alloc)
+        mem::wire::Codec[devices::DevicesConfig].encode(bindings, out: mut bytes)
+        var expects = mem::List[store::Expect].empty(alloc)
+        mut expects.push(store::Expect(path: config_path(alloc), version: take version))
+        var writes = mem::List[store::Write].empty(alloc)
+        mut writes.push(store::Write.Put(path: config_path(alloc), value: store::Value.Record(type: store::TypeRef.of(CONFIG_TYPE, schema: mem::wire::Codec[devices::DevicesConfig].schema_hash(), alloc), bytes: take bytes, secret: false)))
+        let transaction = store::Transaction(base: None, reads: mem::List.empty(alloc), expects: take expects, writes: take writes, key: None, plan: None, intent: Some(text::String.of("change the binding of a device", alloc)))
+        match first attempt await tree.commit(take transaction, typed: true, alloc) {
+            Ok(_) => return match try await configuration(tree, alloc) {
+                Ok(held) => Ok(held.number())
+                Err(code) => Err(code)
+            }
+            Err(store::service::ViewError.Cancelled(cancelled)) => fail cancelled
+            Err(store::service::ViewError.Failed(store::service::Failure.ConflictExpect)) => {
+            }
+            Err(failure) => return Err(text::Fixed[32].of(failure.code().as_str()))
+        }
+    }
+    return Err(text::Fixed[32].of("conflict.expect"))
+} write_binding
+
+/// Has the request `request` wait for the device at `path` to stand by the configuration of the commit `commit`, which the store tells like any other.
+fn Manager.committed(
+    mut self,
+    take request: u64,
+    take path: devices::BusPath,
+    take commit: u64,
+    mut env: Env,
+    mut cx: sys::Cx[Devices],
+    ) {
+    mut self.rebinding.push(Rebinding(request: request, path: path, commit: commit))
+    mut self.answer_rebindings(mut env, mut cx)
+} Manager.committed
+
+/// Answers the request `request` with `failure`.
+fn Manager.refused(
+    mut self,
+    take request: u64,
+    take failure: DevicesError,
+    mut env: Env,
+    mut cx: sys::Cx[Devices],
+    ) {
+    answer_rebinding(mut cx, request, outcome: Err(failure), alloc: env.alloc)
+} Manager.refused
+
+/// Answers the requests whose device stands by a configuration holding their binding, converged or failed, or left, once `/live/devices` shows it.
+fn Manager.answer_rebindings(mut self, mut env: Env, mut cx: sys::Cx[Devices]) {
+    if self.showing {
+        return
+    }
+    var at: usize = 0
+    while at < self.rebinding.len() {
+        let waiting = self.rebinding[at]
+        let settles = match self.index_of(waiting.path) {
+            Some(device) => self.machine[device].standing != Standing.Converging
+            None => true
+        }
+        if waiting.commit > self.desired or not settles {
+            at += 1
+            continue
+        }
+        discard mut self.rebinding.remove(at)
+        answer_rebinding(mut cx, request: waiting.request, outcome: Ok(Unit), alloc: env.alloc)
+    }
+} Manager.answer_rebindings
+
+fn answer_rebinding(mut cx: sys::Cx[Devices], request: u64, outcome: Result[Unit, DevicesError], alloc: mem::Alloc) {
+    var reply = sys::Encoded.empty(alloc)
+    mem::wire::Codec[Result[Unit, DevicesError]].encode(outcome, out: mut reply.bytes)
+    discard attempt mut cx.reply(request, reply)
+    mut cx.cancel(key: REBINDING + request)
+} answer_rebinding
+
+pub fn Manager.rematch(mut self, take sources: mem::List[devices::Sourced], mut env: Env, mut cx: sys::Cx[Devices]) {
+    let rerun = rematched(self.machine.view(), previous: self.sources.view(), current: sources.view(), alloc: env.alloc)
+    self.sources = sources
+    self.told = true
+    if self.known {
+        for at in rerun {
+            mut self.reconcile(at, held: self.entry_kept(at), mut env, mut cx)
+        }
+    }
+    mut self.advance(mut env, mut cx)
+} Manager.rematch
+
+/// The positions of the devices of `machine` a change of the sources of the loaded `drivers` entries from `previous` to `current` reruns matching for: the unbound ones matching may give a driver, and those bound to an entry either names.
+fn rematched(machine: Slice[Device], previous: Slice[devices::Sourced], current: Slice[devices::Sourced], alloc: mem::Alloc) -> mem::List[usize] {
+    var rerun = mem::List[usize].empty(alloc)
+    for at in 0..<machine.len() {
+        if not machine[at].matchable() {
+            continue
+        }
+        let affected = match machine[at].entry {
+            Some(name) => previous.position(fn(sourced: devices::Sourced) => sourced.key == name).is_some() or current.position(fn(sourced: devices::Sourced) => sourced.key == name).is_some()
+            None => true
+        }
+        if affected {
+            mut rerun.push(at)
+        }
+    }
+    return rerun
+} rematched
+
+/// Whether matching may give the device a driver: the core does not keep it for itself, and its firmware description and resources were read.
+fn Device.matchable(self) -> bool {
+    return match self.standing {
+        Standing.Failed(devices::Code.Aml) or Standing.Failed(devices::Code.BarUnassigned) => false
+        else => not self.core
+    }
+} Device.matchable
+
+pub fn Manager.starts(mut self, take contributed: mem::List[devices::DriverEntry], mut env: Env, mut cx: sys::Cx[Devices]) -> mem::List[ident::Moniker] {
+    var entries = self.entries(env)
+    for entry in contributed {
+        mut entries.push(entry)
+    }
+    var started = mem::List[ident::Moniker].empty(env.alloc)
+    for at in 0..<self.machine.len() {
+        if not self.machine[at].matchable() {
+            continue
+        }
+        let set = self.config.binding_of(self.machine[at].path)
+        let Wanted.Bind(name) = wanted(self.machine[at].ids, set, held: self.entry_kept(at), entries: entries.view(), awaited: mem::List[devices::Sourced].empty(env.alloc).view()) else {
+            continue
+        }
+        if self.machine[at].entry != Some(name) and devices::entry_named(name, entries: contributed.view()).is_some() {
+            let moniker = self.free_moniker(name, path: self.machine[at].path, started: started.view())
+            mut started.push(take moniker)
+        }
+    }
+    return started
+} Manager.starts
+
+test a_binding_keeps_its_entry_while_it_may_go_on_and_waits_for_one_not_loaded for wanted {
+    let alloc = testing::world().alloc
+    let code = ident::HashValue.of_content(b"bundle")
+    var entries = mem::List[devices::DriverEntry].empty(alloc)
+    mut entries.push(entry_from("image", source: devices::Source.Image, priority: 1))
+    mut entries.push(entry_from("vendor", source: devices::Source.Bundle(code: code, provenance: os::Provenance.Vendor), priority: 9))
+    mut entries.push(entry_from("agent", source: devices::Source.Bundle(code: code, provenance: os::Provenance.Agent), priority: 99))
+    var awaited = mem::List[devices::Sourced].empty(alloc)
+    mut awaited.push(devices::Sourced(key: text::Fixed[20].of("coming"), source: devices::Source.Bundle(code: code, provenance: os::Provenance.Vendor)))
+    let ids = device_at(1, entry: None, alloc).ids
+    let automatic = devices::Binding.of(devices::DriverChoice.Automatic, power: devices::PowerPolicy.Auto)
+    let agent = devices::DriverChoice.Entry(text::Fixed[20].of("agent"))
+    expect wanted(ids, set: automatic, held: None, entries: entries.view(), awaited: awaited.view()) == binds("vendor")
+    expect wanted(ids, set: automatic, held: Some(text::Fixed[20].of("image")), entries: entries.view(), awaited: awaited.view()) == binds("image")
+    expect wanted(ids, set: automatic, held: Some(text::Fixed[20].of("agent")), entries: entries.view(), awaited: awaited.view()) == binds("vendor")
+    expect wanted(ids, set: automatic, held: Some(text::Fixed[20].of("coming")), entries: entries.view(), awaited: awaited.view()) == Wanted.Later
+    expect wanted(ids, set: automatic, held: Some(text::Fixed[20].of("gone")), entries: entries.view(), awaited: awaited.view()) == binds("vendor")
+    expect wanted(ids, set: devices::Binding.of(agent, power: devices::PowerPolicy.On), held: None, entries: entries.view(), awaited: awaited.view()) == binds("agent")
+    expect wanted(ids, set: devices::Binding.of(agent, power: devices::PowerPolicy.Off), held: None, entries: entries.view(), awaited: awaited.view()) == Wanted.Unbound
+} a_binding_keeps_its_entry_while_it_may_go_on_and_waits_for_one_not_loaded
+
+test rematches_rerun_matchable_unbound_devices_and_those_of_changed_entries for rematched {
+    let alloc = testing::world().alloc
+    let code = ident::HashValue.of_content(b"bundle")
+    var previous = mem::List[devices::Sourced].empty(alloc)
+    mut previous.push(devices::Sourced(key: text::Fixed[20].of("gone"), source: devices::Source.Bundle(code: code, provenance: os::Provenance.Vendor)))
+    var current = mem::List[devices::Sourced].empty(alloc)
+    mut current.push(devices::Sourced(key: text::Fixed[20].of("probe"), source: devices::Source.Bundle(code: code, provenance: os::Provenance.Vendor)))
+    var machine = mem::List[Device].empty(alloc)
+    mut machine.push(device_at(1, entry: None, alloc))
+    mut machine.push(device_at(2, entry: None, alloc))
+    mut machine.push(device_at(3, entry: None, alloc))
+    mut machine.push(device_at(4, entry: Some("virtio-blk"), alloc))
+    mut machine.push(device_at(5, entry: Some("gone"), alloc))
+    mut machine.push(device_at(6, entry: None, alloc))
+    machine[1].core = true
+    machine[2].standing = Standing.Failed(devices::Code.BarUnassigned)
+    machine[5].standing = Standing.Failed(devices::Code.StartTimeout)
+    let rerun = rematched(machine.view(), previous: previous.view(), current: current.view(), alloc)
+    expect rerun.len() == 3 and rerun[0] == 0 and rerun[1] == 4 and rerun[2] == 5
+} rematches_rerun_matchable_unbound_devices_and_those_of_changed_entries
+
+test drivers_of_one_iommu_group_share_one_provenance_class for conflicts {
+    let alloc = testing::world().alloc
+    let code = ident::HashValue.of_content(b"bundle")
+    let agent = entry_from("agent-blk", source: devices::Source.Bundle(code: code, provenance: os::Provenance.Agent), priority: 0)
+    let vendor = entry_from("vendor-blk", source: devices::Source.Bundle(code: code, provenance: os::Provenance.Vendor), priority: 0)
+    var entries = mem::List[devices::DriverEntry].empty(alloc)
+    mut entries.push(entry_from("image-blk", source: devices::Source.Image, priority: 0))
+    mut entries.push(agent)
+    mut entries.push(vendor)
+    var machine = mem::List[Device].empty(alloc)
+    mut machine.push(device_at(1, entry: Some("image-blk"), alloc))
+    mut machine.push(device_at(2, entry: None, alloc))
+    mut machine.push(device_at(3, entry: None, alloc))
+    machine[0].group = Some(8)
+    machine[1].group = Some(8)
+    machine[2].group = Some(16)
+    expect conflicts(machine.view(), at: 1, wanted_entry: agent, entries: entries.view())
+    expect not conflicts(machine.view(), at: 1, wanted_entry: vendor, entries: entries.view())
+    expect not conflicts(machine.view(), at: 2, wanted_entry: agent, entries: entries.view())
+} drivers_of_one_iommu_group_share_one_provenance_class
+
+fn binds(name: Str) -> Wanted {
+    return Wanted.Bind(text::Fixed[20].of(name))
+} binds
+
+/// An entry of `source` driving the devices `device_at` gives.
+fn entry_from(name: Str, source: devices::Source, priority: u8) -> devices::DriverEntry {
+    let matches = devices::matches(devices::DeviceMatch.PciDevice(vendor: 0x1AF4, device: 0x1041), rest: devices::DeviceMatch.None)
+    return devices::DriverEntry(name: text::Fixed[20].of(name), matches: matches, class: devices::Class.Block, component: text::Fixed[48].of(name), priority: priority, source: source)
+} entry_from
+
+/// A PCI device in the slot `slot`, driven by the first driver of the entry `entry`.
+fn device_at(slot: u8, entry: Option[Str], alloc: mem::Alloc) -> Device {
+    let path = devices::BusPath.Pci(devices::PciAddress(segment: 0, bus: 0, device: slot, function: 0))
+    let ids = devices::DeviceIds.Pci(vendor: 0x1AF4, device: 0x1041, subsystem_vendor: 0x1AF4, subsystem: 1, class: 0x02_0000, revision: 1)
+    var device = Device.of(path, ids, resources: mem::List.empty(alloc), group: None, core: false, since: ident::WallTime.unknown(), alloc)
+    match entry {
+        Some(name) => {
+            device.entry = Some(text::Fixed[20].of(name))
+            device.driver = Some(driver_moniker(text::Fixed[20].of(name), index: 0))
+        }
+        None => {
+        }
+    }
+    return device
+} device_at

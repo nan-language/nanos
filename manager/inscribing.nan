@@ -1,0 +1,449 @@
+//! The transaction bringing the specifications and the grants of the tree in line with the instances `devices` runs, and the reads of them.
+
+/// How many specifications one scan gives.
+const SPECS_SCANNED: u32 = 64
+
+/// What the paths of specifications begin with.
+const SPEC_PATHS: Str = "/sys/instances/"
+
+const GRANT_TYPE: Str = "os::Grant"
+
+/// Why the store did not give or take records: another commit changed what the transaction read, it refused or did not answer, or the task was cancelled.
+enum Untaken {
+    Conflict
+    Refused
+    Cancelled(task::Cancelled) from
+} Untaken
+
+/// A specification below `devices` the tree holds: its moniker, its value, `None` when it does not decode, and the commit that wrote it.
+struct Held {
+    moniker: ident::Moniker
+    spec: Option[os::InstanceSpec]
+    version: ident::CommitId
+} Held
+
+/// An instance the tree specifies once it is in line, with its specification when `devices` runs it, and the commit that wrote it.
+struct Inscribed {
+    recorded: Recorded
+    spec: Option[os::InstanceSpec]
+    version: u64
+} Inscribed
+
+/// The transaction being made: its writes, the versions they expect, the number of the next new grant once one is given, and the last commit to the grants, which a new one is granted by.
+struct Draft {
+    writes: mem::List[store::Write]
+    expects: mem::List[store::Expect]
+    next: Option[u64]
+    granted_by: ident::CommitId
+} Draft
+
+/// Brings the tree in line with the instances `governed`, sparing the specifications of `spared`, over what it holds as it stands: what it then specifies, `None` when the store refuses.
+fn inscribe(
+    tree: store::service::View,
+    numbers: store::service::View,
+    governed: mem::List[Governed],
+    spared: mem::List[ident::Moniker],
+    alloc: mem::Alloc,
+    ) -> Option[mem::List[Inscribed]] fails task::Cancelled uses wait {
+    for _ in 0..<WRITE_TRIES {
+        match attempt await inscribe_once(tree, numbers, governed, spared, alloc) {
+            Ok(inscribed) => return Some(take inscribed)
+            Err(Untaken.Conflict) => {
+            }
+            Err(Untaken.Refused) => return None
+            Err(Untaken.Cancelled(cancelled)) => fail cancelled
+        }
+    }
+    return None
+} inscribe
+
+/// One try at it, which a commit changing the grants or one of these specifications meanwhile makes fail with a conflict.
+fn inscribe_once(
+    tree: store::service::View,
+    numbers: store::service::View,
+    governed: mem::List[Governed],
+    spared: mem::List[ident::Moniker],
+    alloc: mem::Alloc,
+    ) -> mem::List[Inscribed] fails Untaken uses wait {
+    let granted_by = try await last_granted(tree, alloc)
+    var draft = Draft(writes: mem::List.empty(alloc), expects: mem::List.empty(alloc), next: None, granted_by: granted_by)
+    var held = try await specs_held(tree, alloc)
+    var inscribed = mem::List[Inscribed].empty(alloc)
+    for each in governed {
+        let former = match held.position(fn(spec: Held) => spec.moniker == each.moniker) {
+            Some(at) => Some(mut held.remove(at))
+            None => None
+        }
+        let taken_in = try await mut draft.take_in(tree, numbers, governed: each, take former, alloc)
+        mut inscribed.push(take taken_in)
+    }
+    for left in take held {
+        if spared.position(fn(each: ident::Moniker) => each == left.moniker).is_some() {
+            let recorded = try await recorded_of(tree, held: left, alloc)
+            mut inscribed.push(Inscribed(recorded: take recorded, spec: None, version: left.version.number))
+        } else {
+            try await mut draft.leave_out(tree, left, alloc)
+        }
+    }
+    let Draft(writes: writes, expects: expects, next: _, granted_by: _) = draft
+    if writes.len() == 0 {
+        return inscribed
+    }
+    let commit = try await committed_in(tree, take writes, take expects, granted_by, alloc)
+    for at in 0..<inscribed.len() {
+        if inscribed[at].version == 0 {
+            inscribed[at].version = commit
+        }
+    }
+    return inscribed
+} inscribe_once
+
+/// Commits `writes` while the grants stand as the commit `granted_by` left them: the commit's number.
+fn committed_in(
+    tree: store::service::View,
+    take writes: mem::List[store::Write],
+    take expects: mem::List[store::Expect],
+    granted_by: ident::CommitId,
+    alloc: mem::Alloc,
+    ) -> u64 fails Untaken uses wait {
+    var reads = mem::List[store::Read].empty(alloc)
+    mut reads.push(store::Read(path: ident::Path(text: text::String.of("/grants", alloc)), version: store::Version.Commit(granted_by), scope: store::Scope.Subtree))
+    let transaction = store::Transaction(base: None, reads: take reads, expects: take expects, writes: take writes, key: None, plan: None, intent: Some(text::String.of("record the instances of the devices", alloc)))
+    return match first attempt await tree.commit(take transaction, typed: true, alloc) {
+        Ok(done) => done.number.number
+        Err(failure) => fail untaken(take failure)
+    }
+} committed_in
+
+/// Why `failure` kept the store from giving or taking records.
+fn untaken(take failure: store::service::ViewError) -> Untaken {
+    return match first failure {
+        store::service::ViewError.Cancelled(cancelled) => Untaken.Cancelled(take cancelled)
+        store::service::ViewError.Failed(store::service::Failure.ConflictWrite) or store::service::ViewError.Failed(store::service::Failure.ConflictRead) or store::service::ViewError.Failed(store::service::Failure.ConflictExpect) => Untaken.Conflict
+        else => Untaken.Refused
+    }
+} untaken
+
+/// The last commit that changed the grants.
+fn last_granted(tree: store::service::View, alloc: mem::Alloc) -> ident::CommitId fails Untaken uses wait {
+    return match try await found_at(tree, path: text::String.of("/grants", alloc), alloc) {
+        Some(node) => node.subtree.value_or(node.version)
+        None => fail Untaken.Refused
+    }
+} last_granted
+
+/// Takes the instance `governed`, whose specification in the tree is `former`: writes the one it runs under when that differs, with the grants it lacks, and deletes the grants it no longer names.
+fn Draft.take_in(
+    mut self,
+    tree: store::service::View,
+    numbers: store::service::View,
+    governed: Governed,
+    take former: Option[Held],
+    alloc: mem::Alloc,
+    ) -> Inscribed fails Untaken uses wait {
+    var before: Option[os::InstanceSpec] = None
+    var version = store::Version.Absent
+    var number: u64 = 0
+    match former {
+        Some(Held(moniker: _, spec: spec, version: commit)) => {
+            before = spec
+            version = store::Version.Commit(commit)
+            number = commit.number
+        }
+        None => {
+        }
+    }
+    let named = grants_named(before, alloc)
+    var spec = governed.specified(before, alloc)
+    match governed.device {
+        Some(path) => {
+            let clock = try await mut self.grant_for(tree, numbers, moniker: governed.moniker, held: named.get(text::String.of(CLOCK_FIELD, alloc)), object: os::Object.Clock, alloc)
+            let device = try await mut self.grant_for(tree, numbers, moniker: governed.moniker, held: named.get(text::String.of(DEVICE_FIELD, alloc)), object: os::Object.Device(path: text::String.of(path.text().as_str(), alloc)), alloc)
+            discard mut spec.grants.insert(text::String.of(CLOCK_FIELD, alloc), value: clock)
+            discard mut spec.grants.insert(text::String.of(DEVICE_FIELD, alloc), value: device)
+        }
+        None => {
+        }
+    }
+    try await mut self.drop_grants(tree, moniker: governed.moniker, named, kept: spec.grants, alloc)
+    let recorded = Recorded(moniker: ident::Moniker(text: governed.moniker.text), path: governed.device, entry: entry_of(governed.moniker), code: governed.code)
+    let bytes = spec_bytes(spec, alloc)
+    if is_encoding(before, bytes: bytes.view(), alloc) {
+        return Inscribed(recorded: take recorded, spec: Some(take spec), version: number)
+    }
+    mut self.expects.push(store::Expect(path: spec_path(governed.moniker, alloc), version: take version))
+    mut self.writes.push(store::Write.Put(path: spec_path(governed.moniker, alloc), value: store::Value.Record(type: store::service::spec_type(alloc), bytes: take bytes, secret: false)))
+    return Inscribed(recorded: take recorded, spec: Some(take spec), version: 0)
+} Draft.take_in
+
+/// Deletes the specification `left`, which no instance runs under, and the grants it names.
+fn Draft.leave_out(mut self, tree: store::service::View, left: Held, alloc: mem::Alloc) fails Untaken uses wait {
+    let named = grants_named(left.spec, alloc)
+    try await mut self.drop_grants(tree, moniker: left.moniker, named, kept: mem::Map.empty(alloc), alloc)
+    mut self.expects.push(store::Expect(path: spec_path(left.moniker, alloc), version: store::Version.Commit(left.version)))
+    mut self.writes.push(store::Write.Delete(path: spec_path(left.moniker, alloc)))
+} Draft.leave_out
+
+/// The number of the grant of `object` the instance `moniker` holds: `held`, the one its specification names, while the tree has it, else a new one.
+fn Draft.grant_for(
+    mut self,
+    tree: store::service::View,
+    numbers: store::service::View,
+    moniker: ident::Moniker,
+    held: Option[u64],
+    take object: os::Object,
+    alloc: mem::Alloc,
+    ) -> u64 fails Untaken uses wait {
+    match held {
+        Some(number) => match try await grant_at(tree, number, alloc) {
+            Some(grant) => {
+                if is_held(grant, moniker) and is_of(grant, object) {
+                    return number
+                }
+            }
+            None => {
+            }
+        }
+        None => {
+        }
+    }
+    let number = match self.next {
+        Some(next) => next
+        None => match attempt await store::service::next_grant(numbers, alloc) {
+            Ok(next) => next
+            Err(failure) => fail untaken(take failure)
+        }
+    }
+    self.next = Some(number.saturating_add(1))
+    let grant = driver_grant(moniker, take object, granted_by: self.granted_by, alloc)
+    var bytes = mem::Bytes.empty(alloc)
+    mem::wire::Codec[os::Grant].encode(grant, out: mut bytes)
+    mut self.writes.push(store::Write.Put(path: grant_path(number, alloc), value: store::Value.Record(type: store::TypeRef.of(GRANT_TYPE, schema: mem::wire::Codec[os::Grant].schema_hash(), alloc), bytes: take bytes, secret: false)))
+    return number
+} Draft.grant_for
+
+/// Deletes those of the grants `named` by a specification of the instance `moniker` that it holds and that `kept` does not name.
+fn Draft.drop_grants(
+    mut self,
+    tree: store::service::View,
+    moniker: ident::Moniker,
+    named: mem::Map[text::String, u64],
+    kept: mem::Map[text::String, u64],
+    alloc: mem::Alloc,
+    ) fails Untaken uses wait {
+    for entry in named {
+        let number = entry.value()
+        if is_named(kept, number) {
+            continue
+        }
+        match try await grant_at(tree, number, alloc) {
+            Some(grant) => {
+                if is_held(grant, moniker) {
+                    mut self.writes.push(store::Write.Delete(path: grant_path(number, alloc)))
+                }
+            }
+            None => {
+            }
+        }
+    }
+} Draft.drop_grants
+
+/// Whether `named` names the grant `number`.
+fn is_named(named: mem::Map[text::String, u64], number: u64) -> bool {
+    for entry in named {
+        if entry.value() == number {
+            return true
+        }
+    }
+    return false
+} is_named
+
+/// Whether the instance `moniker` holds `grant`.
+fn is_held(grant: os::Grant, moniker: ident::Moniker) -> bool {
+    let holder = grant.holder.text.as_str()
+    return holder.starts_with(INSTANCE) and holder.byte_len() == INSTANCE.byte_len() + moniker.text.as_str().byte_len() and holder.ends_with(moniker.text.as_str())
+} is_held
+
+/// Whether `grant` is of `object`, a clock or a device.
+fn is_of(grant: os::Grant, object: os::Object) -> bool {
+    return match object {
+        os::Object.Clock => match grant.object {
+            os::Object.Clock => true
+            else => false
+        }
+        os::Object.Device(path: path) => match grant.object {
+            os::Object.Device(path: held) => held == path
+            else => false
+        }
+        else => false
+    }
+} is_of
+
+/// The principals of instances begin with it.
+const INSTANCE: Str = "inst."
+
+/// A grant of `object` to the instance `moniker`, made from the kernel image's root by the commit after `granted_by`.
+fn driver_grant(moniker: ident::Moniker, take object: os::Object, granted_by: ident::CommitId, alloc: mem::Alloc) -> os::Grant {
+    var holder = text::Fixed[64].of(INSTANCE)
+    mut holder.append(moniker.text.as_str())
+    return os::Grant(holder: ident::Principal(text: holder), object: take object, rights: mem::Set.empty(alloc), caveats: os::Caveats.none(), parent: Some(0), granted_by: granted_by)
+} driver_grant
+
+/// The grants `spec` names, by field.
+fn grants_named(spec: Option[os::InstanceSpec], alloc: mem::Alloc) -> mem::Map[text::String, u64] {
+    var named = mem::Map[text::String, u64].empty(alloc)
+    match spec {
+        Some(held) => {
+            for entry in held.grants {
+                discard mut named.insert(text::String.of(entry.key().as_str(), alloc), value: entry.value())
+            }
+        }
+        None => {
+        }
+    }
+    return named
+} grants_named
+
+/// Whether `bytes` is the encoding of `spec`.
+fn is_encoding(spec: Option[os::InstanceSpec], bytes: Slice[u8], alloc: mem::Alloc) -> bool {
+    return match spec {
+        Some(held) => spec_bytes(held, alloc).view() == bytes
+        None => false
+    }
+} is_encoding
+
+fn spec_bytes(spec: os::InstanceSpec, alloc: mem::Alloc) -> mem::Bytes {
+    var bytes = mem::Bytes.empty(alloc)
+    mem::wire::Codec[os::InstanceSpec].encode(spec, out: mut bytes)
+    return bytes
+} spec_bytes
+
+fn spec_path(moniker: ident::Moniker, alloc: mem::Alloc) -> ident::Path {
+    var path = text::String.of("/instances/", alloc)
+    mut path.append(moniker.text.as_str())
+    return ident::Path(text: take path)
+} spec_path
+
+fn grant_path(number: u64, alloc: mem::Alloc) -> ident::Path {
+    var path = text::String.of("/grants/", alloc)
+    mut path.append(os::grant_name(number, alloc).as_str())
+    return ident::Path(text: take path)
+} grant_path
+
+/// The node at `path`, `None` when the tree has none.
+fn found_at(tree: store::service::View, take path: text::String, alloc: mem::Alloc) -> Option[store::Node] fails Untaken uses wait {
+    return match first attempt await tree.get(ident::Path(text: take path), at: None, alloc) {
+        Ok(node) => Some(take node)
+        Err(store::service::ViewError.Failed(store::service::Failure.NotFound)) => None
+        Err(failure) => fail untaken(take failure)
+    }
+} found_at
+
+/// The grant `number`, `None` when the tree has none that decodes.
+fn grant_at(tree: store::service::View, number: u64, alloc: mem::Alloc) -> Option[os::Grant] fails Untaken uses wait {
+    return match first attempt await tree.get(grant_path(number, alloc), at: None, alloc) {
+        Ok(node) => decoded_grant(node, alloc)
+        Err(store::service::ViewError.Failed(store::service::Failure.NotFound)) => None
+        Err(failure) => fail untaken(take failure)
+    }
+} grant_at
+
+fn decoded_grant(node: store::Node, alloc: mem::Alloc) -> Option[os::Grant] {
+    return match node.value {
+        Some(value) => match attempt mem::wire::Codec[os::Grant].decode(value.view(), alloc) {
+            Ok(grant) => Some(take grant)
+            Err(_) => None
+        }
+        None => None
+    }
+} decoded_grant
+
+fn decoded_spec(node: store::Node, alloc: mem::Alloc) -> Option[os::InstanceSpec] {
+    return match node.value {
+        Some(value) => match attempt mem::wire::Codec[os::InstanceSpec].decode(value.view(), alloc) {
+            Ok(spec) => Some(take spec)
+            Err(_) => None
+        }
+        None => None
+    }
+} decoded_spec
+
+/// The specifications below `devices` the tree holds.
+fn specs_held(tree: store::service::View, alloc: mem::Alloc) -> mem::List[Held] fails Untaken uses wait {
+    var held = mem::List[Held].empty(alloc)
+    var from = Some(text::String.of("devices.", alloc))
+    loop {
+        let store::Scanned(nodes: nodes, next: next) = match first attempt await tree.scan(ident::Path(text: text::String.of("/instances", alloc)), take from, to: Some(text::String.of("devices/", alloc)), limit: SPECS_SCANNED, alloc) {
+            Ok(scanned) => scanned
+            Err(failure) => fail untaken(take failure)
+        }
+        for node in nodes {
+            let path = node.path.text.as_str()
+            let Some(name) = path.slice_bytes(SPEC_PATHS.byte_len().min(path.byte_len()), end: path.byte_len()) else {
+                continue
+            }
+            if name.byte_len() <= 59 and ident::is_moniker(text::Fixed[59].of(name)) {
+                mut held.push(Held(moniker: ident::Moniker(text: text::Fixed[59].of(name)), spec: decoded_spec(node, alloc), version: node.version))
+            }
+        }
+        from = next
+        if from.is_none() {
+            return held
+        }
+    }
+} specs_held
+
+/// The instances below `devices` the tree specifies, `None` when the store does not answer.
+fn recorded_in(tree: store::service::View, alloc: mem::Alloc) -> Option[mem::List[Recorded]] fails task::Cancelled uses wait {
+    return match first attempt await all_recorded(tree, alloc) {
+        Ok(recorded) => Some(take recorded)
+        Err(Untaken.Cancelled(cancelled)) => fail cancelled
+        Err(_) => None
+    }
+} recorded_in
+
+fn all_recorded(tree: store::service::View, alloc: mem::Alloc) -> mem::List[Recorded] fails Untaken uses wait {
+    var recorded = mem::List[Recorded].empty(alloc)
+    for held in try await specs_held(tree, alloc) {
+        let each = try await recorded_of(tree, held, alloc)
+        mut recorded.push(take each)
+    }
+    return recorded
+} all_recorded
+
+/// What the specification `held` tells of its instance, the device it drives being the one its grant `device` names.
+fn recorded_of(tree: store::service::View, held: Held, alloc: mem::Alloc) -> Recorded fails Untaken uses wait {
+    var path: Option[devices::BusPath] = None
+    match grants_named(held.spec, alloc).get(text::String.of(DEVICE_FIELD, alloc)) {
+        Some(number) => {
+            path = match try await grant_at(tree, number, alloc) {
+                Some(grant) => device_of(grant)
+                None => None
+            }
+        }
+        None => {
+        }
+    }
+    let code = match held.spec {
+        Some(spec) => spec.bundle
+        None => ident::HashValue.zero()
+    }
+    return Recorded(moniker: ident::Moniker(text: held.moniker.text), path: path, entry: entry_of(held.moniker), code: code)
+} recorded_of
+
+/// The bus path `grant` names, `None` when it is no grant of a device.
+fn device_of(grant: os::Grant) -> Option[devices::BusPath] {
+    return match grant.object {
+        os::Object.Device(path: path) => devices::BusPath.of_text(path.as_str())
+        else => None
+    }
+} device_of
+
+/// The specification of the instance `moniker` the tree holds, `None` when it has none or does not answer.
+fn recorded_spec(tree: store::service::View, moniker: ident::Moniker, alloc: mem::Alloc) -> Option[os::InstanceSpec] fails task::Cancelled uses wait {
+    return match first attempt await tree.get(spec_path(moniker, alloc), at: None, alloc) {
+        Ok(node) => decoded_spec(node, alloc)
+        Err(store::service::ViewError.Cancelled(cancelled)) => fail cancelled
+        Err(_) => None
+    }
+} recorded_spec

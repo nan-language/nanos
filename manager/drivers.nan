@@ -1,0 +1,831 @@
+//! Drivers: the instances `devices` runs for the devices it binds; how each starts, is taken back when a former start of `devices` left it running, comes back from a reset and leaves, and what the changes of its lifecycle mean.
+
+/// The keys of the keyed tasks starting a driver, restarting it after a reset, following its lifecycle and deleting a device's former instances, the device's key added, `STRAY` for instances without a device.
+const BINDING: u64 = 0x1_0000
+
+const RESETTING: u64 = 0x2_0000
+
+const FOLLOWING: u64 = 0x3_0000
+
+const RETIRING: u64 = 0x4_0000
+
+const STRAY: u64 = 0xFFFF
+
+/// How long a driver takes to start and tell its health before its device fails, in milliseconds.
+const START_MS: u64 = 5_000
+
+/// An instance being deleted, and the device it drove or covered.
+pub closed struct Leaving derives Eq, Render, Encode {
+    pub moniker: ident::Moniker
+    pub path: Option[devices::BusPath]
+} Leaving
+
+/// Has a keyed task create the driver of the entry `name` for the device at `at`, under its recorded specification once the tree can be read, and start it unless that one keeps it stopped.
+fn Manager.attach(
+    mut self,
+    at: usize,
+    name: text::Fixed[20],
+    entries: Slice[devices::DriverEntry],
+    mut env: Env,
+    mut cx: sys::Cx[Devices],
+    ) {
+    let Some(entry) = devices::entry_named(name, entries) else {
+        return
+    }
+    let path = self.machine[at].path
+    let moniker = self.free_moniker(name, path, started: mem::List[ident::Moniker].empty(env.alloc).view())
+    let code = code_of(entry, bundle: env.bundle)
+    self.machine[at].entry = Some(name)
+    self.machine[at].code = Some(code)
+    self.machine[at].driver = Some(ident::Moniker(text: moniker.text))
+    self.machine[at].task = Underway.Binding
+    mut self.altered(mut cx)
+    mut self.stand(at, standing: Standing.Converging, mut env, mut cx)
+    let recorded = match self.read {
+        true => Some(env.tree)
+        false => None
+    }
+    let governed = Governed(moniker: take moniker, component: entry.component, code: code, device: Some(path), disk: None, stops: true)
+    let control = env.control
+    let clock = env.clock
+    let root = env.root
+    let alloc = env.alloc
+    let key = mut self.key_of(path)
+    mut cx.spawn(key: BINDING + key, run: fn[take governed](out: sys::Outbox[Devices]) fails task::Cancelled uses wait limits stack 32_768 {
+        let former = match recorded {
+            Some(tree) => try await recorded_spec(tree, moniker: governed.moniker, alloc)
+            None => None
+        }
+        let spec = governed.specified(former, alloc)
+        let stopped = spec.stopped
+        var failure = try await create_driver(control, moniker: governed.moniker, take spec, path, alloc)
+        if failure.is_none() and not stopped {
+            failure = try await start_driver(control, clock, moniker: governed.moniker, alloc)
+        }
+        let runs = failure.is_none() and not stopped
+        let dma = match runs {
+            true => try await dma_of(root, path, alloc)
+            false => devices::Dma.None
+        }
+        discard attempt await out.bound(path, moniker: ident::Moniker(text: governed.moniker.text), failure, runs, dma)
+    })
+} Manager.attach
+
+/// Has a keyed task start the driver `moniker`, which a former start of `devices` left for the device at `at`, should it not run, and ask its health.
+fn Manager.adopt(
+    mut self,
+    at: usize,
+    take moniker: ident::Moniker,
+    mut env: Env,
+    mut cx: sys::Cx[Devices],
+    ) {
+    let path = self.machine[at].path
+    self.machine[at].entry = entry_of(moniker)
+    self.machine[at].driver = Some(ident::Moniker(text: moniker.text))
+    self.machine[at].task = Underway.Adopting
+    mut self.altered(mut cx)
+    mut self.stand(at, standing: Standing.Converging, mut env, mut cx)
+    let control = env.control
+    let clock = env.clock
+    let root = env.root
+    let alloc = env.alloc
+    let key = mut self.key_of(path)
+    mut cx.spawn(key: BINDING + key, run: fn[take moniker](out: sys::Outbox[Devices]) fails task::Cancelled uses wait limits stack 16_384 {
+        let failure = try await start_driver(control, clock, moniker, alloc)
+        let runs = failure.is_none()
+        let dma = match runs {
+            true => try await dma_of(root, path, alloc)
+            false => devices::Dma.None
+        }
+        discard attempt await out.bound(path, take moniker, failure, runs, dma)
+    })
+} Manager.adopt
+
+/// Records how the driver `moniker` of the device at `path` came to start: its device converged, the driver running when `runs` and its DMA reaching as `dma` says; else failed with `failure`, the driver deleted and its device cut off. A driver taken back that failed is replaced by a new one.
+fn Manager.bound(
+    mut self,
+    take path: devices::BusPath,
+    take moniker: ident::Moniker,
+    take failure: Option[devices::Code],
+    take runs: bool,
+    take dma: devices::Dma,
+    mut env: Env,
+    mut cx: sys::Cx[Devices],
+    ) {
+    let Some(at) = self.driven_by(path, moniker) else {
+        mut self.advance(mut env, mut cx)
+        return
+    }
+    let adopted = self.machine[at].task == Underway.Adopting
+    self.machine[at].task = Underway.Nothing
+    match failure {
+        None => {
+            mut self.run_as(at, runs)
+            self.machine[at].dma = dma
+            mut self.stand(at, standing: Standing.Converged, mut env, mut cx)
+            if not adopted {
+                mut self.emit(env.root, event: devices::Event.Bound(path: path, entry: self.machine[at].entry.value_or(text::Fixed[20].empty()), driver: moniker.text), mut cx)
+            }
+            mut self.follow(at, mut env, mut cx)
+            mut self.serve_class(at, mut env, mut cx)
+        }
+        Some(code) => {
+            if adopted {
+                mut self.unbind_driver(at, held: self.machine[at].entry, mut env, mut cx)
+            } else {
+                mut self.emit(env.root, event: devices::Event.CutOff(path: path, reason: devices::CutReason.Stopped), mut cx)
+                let leaving = mut self.detach(at, mut env, mut cx)
+                mut self.fail_binding(at, code, mut env, mut cx)
+                mut self.retire(path: Some(path), monikers: take leaving, reset: true, unplugged: false, mut env, mut cx)
+            }
+        }
+    }
+    mut self.advance(mut env, mut cx)
+} Manager.bound
+
+/// Takes the driver of the device at `at` off it, has it deleted and its device cut off and reset, then the device brought to its binding, `held` the entry to go on with.
+fn Manager.unbind_driver(
+    mut self,
+    at: usize,
+    held: Option[text::Fixed[20]],
+    mut env: Env,
+    mut cx: sys::Cx[Devices],
+    ) {
+    let path = self.machine[at].path
+    let driver = match self.machine[at].driver {
+        Some(running) => running.text
+        None => text::Fixed[59].empty()
+    }
+    mut self.emit(env.root, event: devices::Event.Unbound(path: path, driver: driver), mut cx)
+    mut self.emit(env.root, event: devices::Event.CutOff(path: path, reason: devices::CutReason.Stopped), mut cx)
+    let leaving = mut self.detach(at, mut env, mut cx)
+    self.machine[at].due = Some(Due(held: held))
+    mut self.stand(at, standing: Standing.Converging, mut env, mut cx)
+    mut self.retire(path: Some(path), monikers: take leaving, reset: true, unplugged: false, mut env, mut cx)
+} Manager.unbind_driver
+
+/// Takes the driver of the device at `at` and the views over it off it, and ends what is under way for them: their monikers, the driver's last.
+fn Manager.detach(mut self, at: usize, mut env: Env, mut cx: sys::Cx[Devices]) -> mem::List[ident::Moniker] {
+    let path = self.machine[at].path
+    let key = mut self.key_of(path)
+    mut cx.cancel(key: BINDING + key)
+    mut cx.cancel(key: RESETTING + key)
+    mut cx.cancel(key: FOLLOWING + key)
+    mut cx.cancel(key: VOLUMES + key)
+    mut cx.cancel(key: POWERING + key)
+    mut cx.cancel(key: SUSPENDING + key)
+    var monikers = mut self.detach_views(path, mut env, mut cx)
+    match self.machine[at].driver {
+        Some(driver) => mut monikers.push(ident::Moniker(text: driver.text))
+        None => {
+        }
+    }
+    for unit in self.machine[at].units {
+        mut self.withdrawn.push(devices::unit_path(path, unit: unit.number))
+    }
+    self.machine[at].entry = None
+    self.machine[at].code = None
+    self.machine[at].driver = None
+    self.machine[at].dma = devices::Dma.None
+    self.machine[at].role = None
+    self.machine[at].power = devices::Power.Off
+    self.machine[at].running = false
+    self.machine[at].task = Underway.Nothing
+    self.machine[at].measuring = false
+    mut self.machine[at].units.truncate(0)
+    mut self.altered(mut cx)
+    mut self.show(at, mut env, mut cx)
+    return monikers
+} Manager.detach
+
+/// Has a keyed task delete the instances `monikers` and those already leaving the device at `path`, as unplugged when `unplugged`, then cut it off, resetting it when `reset`.
+fn Manager.retire(
+    mut self,
+    path: Option[devices::BusPath],
+    take monikers: mem::List[ident::Moniker],
+    reset: bool,
+    unplugged: bool,
+    mut env: Env,
+    mut cx: sys::Cx[Devices],
+    ) {
+    for moniker in take monikers {
+        mut self.leaving.push(Leaving(moniker: take moniker, path: path))
+    }
+    let alloc = env.alloc
+    var leaving = mem::List[ident::Moniker].empty(alloc)
+    for each in self.leaving {
+        if each.path == path {
+            mut leaving.push(ident::Moniker(text: each.moniker.text))
+        }
+    }
+    let root = env.root
+    let control = env.control
+    let key = match path {
+        Some(held) => mut self.key_of(held)
+        None => STRAY
+    }
+    mut cx.spawn(key: RETIRING + key, run: fn[take leaving](out: sys::Outbox[Devices]) fails task::Cancelled uses wait limits stack 16_384 {
+        for moniker in leaving {
+            let deleted = match unplugged {
+                true => attempt await control.unplug(ident::Moniker(text: moniker.text), alloc)
+                false => attempt await control.delete(ident::Moniker(text: moniker.text), alloc)
+            }
+            match deleted {
+                Err(os::ControlError.Cancelled(cancelled)) => fail cancelled
+                else => {
+                }
+            }
+        }
+        let answered = match path {
+            Some(held) => try await cut_off(root, path: held, reset, alloc)
+            None => true
+        }
+        discard attempt await out.gone(take leaving, path, answered: answered or not reset)
+    })
+} Manager.retire
+
+/// Cuts the device at `path` off, resetting it when `reset`: whether its reset succeeded.
+fn cut_off(root: devices::Root, path: devices::BusPath, reset: bool, alloc: mem::Alloc) -> bool fails task::Cancelled uses wait {
+    return match first attempt await root.cut(path, reset, alloc) {
+        Ok(done) => done
+        Err(devices::RootError.Cancelled(cancelled)) => fail cancelled
+        Err(_) => false
+    }
+} cut_off
+
+/// Records that the instances `monikers` are gone, and brings the device at `path`, which they drove or covered, to its binding when it waits for that; a device that did not answer its reset fails.
+fn Manager.gone(
+    mut self,
+    take monikers: mem::List[ident::Moniker],
+    take path: Option[devices::BusPath],
+    take answered: bool,
+    mut env: Env,
+    mut cx: sys::Cx[Devices],
+    ) {
+    for moniker in monikers {
+        match self.leaving.position(fn(each: Leaving) => each.moniker == moniker) {
+            Some(held) => {
+                discard mut self.leaving.remove(held)
+            }
+            None => {
+            }
+        }
+    }
+    let waiting = match path {
+        Some(held) => self.index_of(held)
+        None => None
+    }
+    match waiting {
+        Some(at) => {
+            let due = self.machine[at].due
+            self.machine[at].due = None
+            if not answered {
+                mut self.fail_binding(at, code: devices::Code.ResetFailed, mut env, mut cx)
+            } else {
+                match due {
+                    Some(Due(held: held)) => mut self.reconcile(at, held, mut env, mut cx)
+                    None => {
+                    }
+                }
+            }
+        }
+        None => {
+        }
+    }
+    mut self.advance(mut env, mut cx)
+} Manager.gone
+
+/// Whether an instance of the device at `path` is being deleted.
+fn Manager.leaves(self, path: devices::BusPath) -> bool = self.leaving.position(fn(each: Leaving) => each.path == Some(path)).is_some()
+
+/// Resets the device at `device`: has a keyed task stop its driver, cut it off and reset it, then start the driver again.
+pub fn Manager.reset(mut self, take device: devices::BusPath, mut env: Env, mut cx: sys::Cx[Devices]) fails DevicesError {
+    let Some(at) = self.index_of(device) else {
+        fail DevicesError.Unknown
+    }
+    if self.machine[at].task == Underway.Resetting {
+        return
+    }
+    if self.machine[at].task != Underway.Nothing {
+        fail DevicesError.NoDriver
+    }
+    let Some(driver) = self.driver_at(at) else {
+        fail DevicesError.NoDriver
+    }
+    self.machine[at].task = Underway.Resetting
+    mut self.stand(at, standing: Standing.Converging, mut env, mut cx)
+    mut self.emit(env.root, event: devices::Event.CutOff(path: device, reason: devices::CutReason.Reset), mut cx)
+    let root = env.root
+    let control = env.control
+    let clock = env.clock
+    let alloc = env.alloc
+    let key = mut self.key_of(device)
+    mut cx.cancel(key: FOLLOWING + key)
+    mut cx.spawn(key: RESETTING + key, run: fn[take driver](out: sys::Outbox[Devices]) fails task::Cancelled uses wait limits stack 16_384 {
+        match attempt await control.stop(ident::Moniker(text: driver.text), alloc) {
+            Err(os::ControlError.Cancelled(cancelled)) => fail cancelled
+            else => {
+            }
+        }
+        let failure = match try await cut_off(root, path: device, reset: true, alloc) {
+            true => try await start_driver(control, clock, moniker: driver, alloc)
+            false => Some(devices::Code.ResetFailed)
+        }
+        discard attempt await out.restarted(path: device, failure)
+    })
+} Manager.reset
+
+/// Records how the device at `path` came back from its reset: converged once its driver runs again, else failed with `failure`.
+fn Manager.restarted(
+    mut self,
+    take path: devices::BusPath,
+    take failure: Option[devices::Code],
+    mut env: Env,
+    mut cx: sys::Cx[Devices],
+    ) {
+    let Some(at) = self.index_of(path) else {
+        mut self.advance(mut env, mut cx)
+        return
+    }
+    self.machine[at].task = Underway.Nothing
+    mut self.follow(at, mut env, mut cx)
+    match failure {
+        Some(code) => {
+            mut self.run_as(at, runs: false)
+            mut self.fail_binding(at, code, mut env, mut cx)
+        }
+        None => mut self.runs_again(at, mut env, mut cx)
+    }
+    mut self.advance(mut env, mut cx)
+} Manager.restarted
+
+/// Has a keyed task follow the lifecycle of the driver of the device at `at`, posting what it is and each change.
+fn Manager.follow(mut self, at: usize, mut env: Env, mut cx: sys::Cx[Devices]) {
+    let Some(driver) = self.driver_at(at) else {
+        return
+    }
+    let path = self.machine[at].path
+    let control = env.control
+    let alloc = env.alloc
+    let key = mut self.key_of(path)
+    mut cx.spawn(key: FOLLOWING + key, run: fn[take driver](out: sys::Outbox[Devices]) fails task::Cancelled uses wait limits stack 16_384 {
+        var seen: Option[os::Lifecycle] = None
+        loop {
+            let now = match first attempt await control.changed(ident::Moniker(text: driver.text), seen, alloc) {
+                Ok(lifecycle) => lifecycle
+                Err(os::ControlError.Cancelled(cancelled)) => fail cancelled
+                Err(_) => return
+            }
+            if (attempt await out.driver_changed(path, moniker: ident::Moniker(text: driver.text), from: seen, to: now)).is_err() {
+                return
+            }
+            seen = Some(now)
+        }
+    })
+} Manager.follow
+
+/// Records what the lifecycle of the driver `moniker` of the device at `path`, `to` after `from`, means: an abandonment cut the device off; a driver past its restart limit leaves it failed; a driver stopped or failed holds no role, and gets one again once it runs.
+fn Manager.driver_changed(
+    mut self,
+    take path: devices::BusPath,
+    take moniker: ident::Moniker,
+    take from: Option[os::Lifecycle],
+    take to: os::Lifecycle,
+    mut env: Env,
+    mut cx: sys::Cx[Devices],
+    ) {
+    let Some(at) = self.driven_by(path, moniker) else {
+        return
+    }
+    if from == Some(os::Lifecycle.Running) and (to == os::Lifecycle.Starting or to == os::Lifecycle.Failed) {
+        mut self.emit(env.root, event: devices::Event.CutOff(path: path, reason: devices::CutReason.Abandoned), mut cx)
+    }
+    match to {
+        os::Lifecycle.Failed => {
+            mut self.run_as(at, runs: false)
+            mut self.fail_binding(at, code: devices::Code.DriverFailed, mut env, mut cx)
+        }
+        os::Lifecycle.Stopped => {
+            mut self.run_as(at, runs: false)
+            mut self.show(at, mut env, mut cx)
+        }
+        os::Lifecycle.Running => mut self.runs_again(at, mut env, mut cx)
+        else => {
+        }
+    }
+    mut self.advance(mut env, mut cx)
+} Manager.driver_changed
+
+/// Records whether the driver of the device at `at` runs, which powers the device.
+fn Manager.run_as(mut self, at: usize, runs: bool) {
+    self.machine[at].running = runs
+    self.machine[at].power = match runs {
+        true => devices::Power.On
+        false => devices::Power.Off
+    }
+} Manager.run_as
+
+/// Has the device at `at` stand by its binding, its driver running, and serve its class anew when it did not run.
+fn Manager.runs_again(mut self, at: usize, mut env: Env, mut cx: sys::Cx[Devices]) {
+    let ran = self.machine[at].running
+    if not ran {
+        mut self.run_as(at, runs: true)
+    }
+    mut self.stand(at, standing: Standing.Converged, mut env, mut cx)
+    if not ran {
+        mut self.serve_class(at, mut env, mut cx)
+    }
+} Manager.runs_again
+
+/// What the device protocol of the driver of the device at `at` brings once it runs: a block device's units are read, and the core's random source is reseeded from the entropy devices and the TPM.
+fn Manager.serve_class(mut self, at: usize, mut env: Env, mut cx: sys::Cx[Devices]) {
+    let Some(name) = self.machine[at].entry else {
+        return
+    }
+    let class = devices::class_of_entry(name)
+    if not self.machine[at].running {
+        return
+    }
+    if class == Some(devices::Class.Block) {
+        mut self.read_volumes(at, mut env, mut cx)
+        return
+    }
+    if class == Some(devices::Class.Entropy) {
+        mut self.follow_suspension(at, mut env, mut cx)
+        mut self.power_entropies(mut env, mut cx)
+    }
+    if class == Some(devices::Class.Tpm) {
+        mut self.reseed_from_tpm(at, mut env, mut cx)
+    }
+} Manager.serve_class
+
+/// Takes back what a former start of `devices` left among the instances `below`: the evaluator, the drivers of the devices `found`, and the views over them holding a role; has the others deleted, and their devices cut off.
+fn Manager.take_back(
+    mut self,
+    below: mem::List[os::Nested],
+    found: mem::List[devices::Found],
+    mut env: Env,
+    mut cx: sys::Cx[Devices],
+    ) {
+    for nested in below {
+        if nested.moniker.text.as_str() == EVALUATOR {
+            continue
+        }
+        let driven = driven_path(nested)
+        if drives_found(nested, found) {
+            continue
+        }
+        match view_left(nested, below, found) {
+            Some(view) => mut self.views.push(take view)
+            None => {
+                var unclaimed = mem::List[ident::Moniker].empty(env.alloc)
+                mut unclaimed.push(ident::Moniker(text: nested.moniker.text))
+                mut self.retire(path: driven, monikers: take unclaimed, reset: false, unplugged: driven.is_some(), mut env, mut cx)
+            }
+        }
+    }
+} Manager.take_back
+
+/// The device `nested` drives, `None` for an instance without a device.
+fn driven_path(nested: os::Nested) -> Option[devices::BusPath] {
+    return match nested.device {
+        Some(path) => devices::BusPath.of_text(path.as_str())
+        None => None
+    }
+} driven_path
+
+/// Whether `nested` is the driver of one of the devices `found`.
+fn drives_found(nested: os::Nested, found: mem::List[devices::Found]) -> bool {
+    return match driven_path(nested) {
+        Some(path) => found_in(found, path) and entry_of(nested.moniker).is_some()
+        None => false
+    }
+} drives_found
+
+/// The driver among the instances `below` of the device at `path`.
+fn driver_on(path: devices::BusPath, below: mem::List[os::Nested]) -> Option[ident::Moniker] {
+    for nested in below {
+        if driven_path(nested) == Some(path) and entry_of(nested.moniker).is_some() {
+            return Some(ident::Moniker(text: nested.moniker.text))
+        }
+    }
+    return None
+} driver_on
+
+/// The view `nested` is, when it holds the role of a volume and the driver it reads and writes through drives one of the devices `found`; the view of the store image lies over the partition of the one holding `boot-volume`.
+fn view_left(nested: os::Nested, below: mem::List[os::Nested], found: mem::List[devices::Found]) -> Option[ViewRecord] {
+    let Some(role) = nested.role else {
+        return None
+    }
+    if role != os::Role.BootVolume and role != os::Role.StoreVolume {
+        return None
+    }
+    let place = match nested.moniker.text.as_str() == STORE_VIEW {
+        true => match below.position(fn(each: os::Nested) => each.role == Some(os::Role.BootVolume)) {
+            Some(at) => covered(below[at].moniker)
+            None => None
+        }
+        false => covered(nested.moniker)
+    }
+    let Some(Covered(driver: driver, unit: unit, partition: partition)) = place else {
+        return None
+    }
+    let Some(held) = below.position(fn(each: os::Nested) => each.moniker.text == driver) else {
+        return None
+    }
+    let Some(path) = driven_path(below[held]) else {
+        return None
+    }
+    if not drives_found(below[held], found) {
+        return None
+    }
+    return Some(ViewRecord(moniker: ident::Moniker(text: nested.moniker.text), device: path, unit: unit, partition: partition, role: role, opening: false, left: true))
+} view_left
+
+/// The index of the device at `path` when `moniker` drives it.
+fn Manager.driven_by(self, path: devices::BusPath, moniker: ident::Moniker) -> Option[usize] {
+    let Some(at) = self.index_of(path) else {
+        return None
+    }
+    return match self.driver_at(at) {
+        Some(driver) => match driver == moniker {
+            true => Some(at)
+            false => None
+        }
+        None => None
+    }
+} Manager.driven_by
+
+/// The moniker of the driver of the device at `at`.
+fn Manager.driver_at(self, at: usize) -> Option[ident::Moniker] {
+    return self.machine[at].moniker()
+} Manager.driver_at
+
+/// The moniker of the device's driver.
+fn Device.moniker(self) -> Option[ident::Moniker] {
+    return match self.driver {
+        Some(driver) => Some(ident::Moniker(text: driver.text))
+        None => None
+    }
+} Device.moniker
+
+/// The moniker of a new driver of the entry `name` for the device at `path`: the one the tree records for it, else `devices.<name><n>` with n the lowest index free, no instance of `started` having it.
+fn Manager.free_moniker(self, name: text::Fixed[20], path: devices::BusPath, started: Slice[ident::Moniker]) -> ident::Moniker {
+    for recorded in self.kept {
+        if recorded.path == Some(path) and recorded.entry == Some(name) and not self.taken(recorded.moniker, path, started) {
+            return ident::Moniker(text: recorded.moniker.text)
+        }
+    }
+    var index: u64 = 0
+    loop {
+        let candidate = driver_moniker(name, index)
+        if not self.taken(candidate, path, started) {
+            return candidate
+        }
+        index += 1
+    }
+} Manager.free_moniker
+
+/// Whether a driver of the device at `path` may not take `moniker`: a driver runs under it, one of `started` or an instance being deleted has it, or the tree records it for another device of the machine.
+fn Manager.taken(self, moniker: ident::Moniker, path: devices::BusPath, started: Slice[ident::Moniker]) -> bool {
+    for each in started {
+        if each == moniker {
+            return true
+        }
+    }
+    for device in self.machine {
+        match device.driver {
+            Some(driver) => {
+                if driver == moniker {
+                    return true
+                }
+            }
+            None => {
+            }
+        }
+    }
+    if self.leaving.position(fn(each: Leaving) => each.moniker == moniker).is_some() {
+        return true
+    }
+    for recorded in self.kept {
+        if recorded.moniker != moniker {
+            continue
+        }
+        match recorded.path {
+            Some(other) => {
+                if other != path and self.index_of(other).is_some() {
+                    return true
+                }
+            }
+            None => {
+            }
+        }
+    }
+    return false
+} Manager.taken
+
+/// `devices.<name><index>`, a driver of the entry `name`.
+fn driver_moniker(name: text::Fixed[20], index: u64) -> ident::Moniker {
+    var written = text::Fixed[59].of("devices.")
+    mut written.append(name.as_str())
+    devices::decimal(mut written, value: index)
+    return ident::Moniker(text: written)
+} driver_moniker
+
+/// The entry whose driver `moniker` names, `None` for a view.
+fn entry_of(moniker: ident::Moniker) -> Option[text::Fixed[20]] {
+    if covered(moniker).is_some() {
+        return None
+    }
+    let text = moniker.text.as_str()
+    let Some(Ending(from: end, number: _)) = ending(text.as_bytes()) else {
+        return None
+    }
+    if not text.starts_with("devices.") or end <= 8 or end > 28 {
+        return None
+    }
+    let Some(name) = text.slice_bytes(start: 8, end) else {
+        return None
+    }
+    let last = name.as_bytes()[end - 9]
+    return match last >= b'a' and last <= b'z' {
+        true => Some(text::Fixed[20].of(name))
+        false => None
+    }
+} entry_of
+
+/// What a view covers: a partition of a unit of the driver `driver`.
+struct Covered derives Copy, Eq {
+    driver: text::Fixed[59]
+    unit: u16
+    partition: u32
+} Covered
+
+/// `<driver>-u<n>p<m>`, the view over partition m of the driver's unit n.
+fn view_moniker(driver: ident::Moniker, unit: u16, partition: u32) -> ident::Moniker {
+    var written = text::Fixed[59].of(driver.text.as_str())
+    mut written.append("-u")
+    devices::decimal(mut written, value: u64.widen(unit))
+    mut written.append("p")
+    devices::decimal(mut written, value: u64.widen(partition))
+    return ident::Moniker(text: written)
+} view_moniker
+
+/// What the view `moniker` covers, `None` when it names no view over a partition.
+fn covered(moniker: ident::Moniker) -> Option[Covered] {
+    let text = moniker.text.as_str()
+    let Some(Ending(from: partition_at, number: partition)) = ending(text.as_bytes()) else {
+        return None
+    }
+    let Some(upper) = text.slice_bytes(start: 0, end: partition_at) else {
+        return None
+    }
+    if not upper.ends_with("p") {
+        return None
+    }
+    let Some(unit_part) = upper.slice_bytes(start: 0, end: partition_at - 1) else {
+        return None
+    }
+    let Some(Ending(from: unit_at, number: unit)) = ending(unit_part.as_bytes()) else {
+        return None
+    }
+    let Some(head) = unit_part.slice_bytes(start: 0, end: unit_at) else {
+        return None
+    }
+    if not head.ends_with("-u") {
+        return None
+    }
+    let Some(driver) = head.slice_bytes(start: 0, end: unit_at - 2) else {
+        return None
+    }
+    if unit > 65_535 or partition > 0xFFFF_FFFF {
+        return None
+    }
+    return Some(Covered(driver: text::Fixed[59].of(driver), unit: u16.saturate(unit), partition: u32.saturate(partition)))
+} covered
+
+/// The number the digits at the end of a text give, and where they start.
+struct Ending derives Copy, Eq {
+    from: usize
+    number: u64
+} Ending
+
+/// The number at the end of `text`, `None` when it ends with no digit.
+fn ending(text: Slice[u8]) -> Option[Ending] {
+    var from = text.len()
+    var number: u64 = 0
+    var weight: u64 = 1
+    while from > 0 {
+        let byte = text[from - 1]
+        if byte < b'0' or byte > b'9' {
+            break
+        }
+        from -= 1
+        number = number.saturating_add(weight.saturating_mul(u64.widen(byte - b'0')))
+        weight = weight.saturating_mul(10)
+    }
+    return match from == text.len() {
+        true => None
+        false => Some(Ending(from: from, number: number))
+    }
+} ending
+
+/// Creates the driver `moniker` under `spec` with a `Clock` grant and a `Device` grant on `path`: the code the runner refused it with.
+fn create_driver(
+    control: os::Control,
+    moniker: ident::Moniker,
+    take spec: os::InstanceSpec,
+    path: devices::BusPath,
+    alloc: mem::Alloc,
+    ) -> Option[devices::Code] fails task::Cancelled uses wait {
+    var grants = mem::Map[text::String, os::Grant].empty(alloc)
+    discard mut grants.insert(text::String.of(CLOCK_FIELD, alloc), value: driver_grant(moniker, object: os::Object.Clock, granted_by: ident::CommitId(number: 1), alloc))
+    discard mut grants.insert(text::String.of(DEVICE_FIELD, alloc), value: driver_grant(moniker, object: os::Object.Device(path: text::String.of(path.text().as_str(), alloc)), granted_by: ident::CommitId(number: 1), alloc))
+    return match first attempt await control.create(ident::Moniker(text: moniker.text), take spec, take grants, desired: None, alloc) {
+        Ok(_) => None
+        Err(os::ControlError.Cancelled(cancelled)) => fail cancelled
+        Err(failure) => Some(devices::Code.Refused(failure.code()))
+    }
+} create_driver
+
+/// Starts the driver `moniker` and asks its health: `None` once it runs and tells that it is healthy, else why its device fails.
+fn start_driver(control: os::Control, clock: sys::Clock, moniker: ident::Moniker, alloc: mem::Alloc) -> Option[devices::Code] fails task::Cancelled uses wait {
+    let told = try await task::within(clock, ms: START_MS, body: fn() -> Option[devices::Code] fails task::Cancelled uses wait limits stack 16_384 {
+        match first attempt await control.start(ident::Moniker(text: moniker.text), alloc) {
+            Ok(os::Lifecycle.Running) => {
+            }
+            Ok(_) => return Some(devices::Code.Unhealthy)
+            Err(os::ControlError.Cancelled(cancelled)) => fail cancelled
+            Err(failure) => return Some(devices::Code.Refused(failure.code()))
+        }
+        loop {
+            match first attempt await control.health(ident::Moniker(text: moniker.text), alloc) {
+                Ok(Some(true)) => return None
+                Ok(Some(false)) => return Some(devices::Code.Unhealthy)
+                Ok(None) => {
+                }
+                Err(os::ControlError.Cancelled(cancelled)) => fail cancelled
+                Err(_) => return Some(devices::Code.Unhealthy)
+            }
+        }
+    })
+    return match told {
+        Some(outcome) => outcome
+        None => Some(devices::Code.StartTimeout)
+    }
+} start_driver
+
+/// Where the DMA of the driver of the device at `path` reaches.
+fn dma_of(root: devices::Root, path: devices::BusPath, alloc: mem::Alloc) -> devices::Dma fails task::Cancelled uses wait {
+    return match first attempt await root.dma(path, alloc) {
+        Ok(reach) => reach
+        Err(devices::RootError.Cancelled(cancelled)) => fail cancelled
+        Err(_) => devices::Dma.None
+    }
+} dma_of
+
+test the_monikers_of_drivers_and_views_tell_their_entry_and_what_they_cover for covered {
+    let driver = driver_moniker(text::Fixed[20].of("virtio-blk"), index: 12)
+    let view = view_moniker(driver, unit: 3, partition: 128)
+    expect driver.text.as_str() == "devices.virtio-blk12" and view.text.as_str() == "devices.virtio-blk12-u3p128"
+    expect entry_of(driver) == Some(text::Fixed[20].of("virtio-blk"))
+    expect covered(view) == Some(Covered(driver: driver.text, unit: 3, partition: 128))
+    expect entry_of(view).is_none() and covered(driver).is_none()
+    expect entry_of(ident::Moniker(text: text::Fixed[59].of("devices.aml"))).is_none() and entry_of(ident::Moniker(text: text::Fixed[59].of("probe1"))).is_none()
+} the_monikers_of_drivers_and_views_tell_their_entry_and_what_they_cover
+
+test a_restart_takes_back_the_views_holding_a_role_over_devices_still_there for view_left {
+    let alloc = testing::world().alloc
+    var found = mem::List[devices::Found].empty(alloc)
+    mut found.push(device_found("pci/0000.00.05.0", alloc))
+    var below = mem::List[os::Nested].empty(alloc)
+    mut below.push(nested_as("devices.nvme0", device: Some("pci/0000.00.05.0"), role: None, alloc))
+    mut below.push(nested_as("devices.nvme1", device: Some("pci/0000.00.06.0"), role: None, alloc))
+    mut below.push(nested_as("devices.nvme0-u0p2", device: None, role: Some(os::Role.BootVolume), alloc))
+    mut below.push(nested_as("devices.store-img", device: None, role: Some(os::Role.StoreVolume), alloc))
+    mut below.push(nested_as("devices.nvme1-u0p1", device: None, role: Some(os::Role.StoreVolume), alloc))
+    mut below.push(nested_as("devices.nvme0-u0p3", device: None, role: None, alloc))
+    let Some(boot) = view_left(below[2], below, found) else {
+        expect false
+        return
+    }
+    let Some(image) = view_left(below[3], below, found) else {
+        expect false
+        return
+    }
+    expect boot.unit == 0 and boot.partition == 2 and boot.left and not boot.opening
+    expect image.device == boot.device and image.partition == 2
+    expect view_left(below[4], below, found).is_none() and view_left(below[5], below, found).is_none()
+} a_restart_takes_back_the_views_holding_a_role_over_devices_still_there
+
+fn device_found(path: Str, alloc: mem::Alloc) -> devices::Found {
+    let ids = devices::DeviceIds.Pci(vendor: 0x1AF4, device: 0x1041, subsystem_vendor: 0x1AF4, subsystem: 1, class: 0x01_0802, revision: 1)
+    return devices::Found(path: devices::BusPath.of_text(path).value_or(devices::BusPath.Acpi(hid: text::Fixed[8].empty(), uid: 0)), ids: ids, resources: mem::List.empty(alloc), core: false, group: None)
+} device_found
+
+fn nested_as(moniker: Str, device: Option[Str], role: Option[os::Role], alloc: mem::Alloc) -> os::Nested {
+    return os::Nested(moniker: ident::Moniker(text: text::Fixed[59].of(moniker)), device: match device {
+        Some(path) => Some(text::String.of(path, alloc))
+        None => None
+    }, role: role)
+} nested_as

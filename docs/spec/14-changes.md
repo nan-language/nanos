@@ -500,7 +500,7 @@ A step can **cut** a session when it activates, other than by `Start`, an [insta
 `undo <commit or plan>` previews the inverse plan and commits nothing; `apply` applies it like any plan.
 
 - The inverse of a commit is `revert <commit>`, with the activations that reconcile the reverted state.
-- The inverse of a plan reverts its span commits and every commit carrying its [cause](17-observability.md#causes) other than those writing `/sys/boot`, newest first, then calls, for each delivered outbox entry newest first, its compensation when the target's protocol declares one.
+- The inverse of a plan reverts its span commits and every commit carrying its [cause](17-observability.md#causes) other than those writing `/sys/boot` and those by which `devices` records its [drivers](15-devices.md#driver-instances), newest first, then calls, for each delivered outbox entry newest first, its compensation when the target's protocol declares one.
 - The history tells which commits those are, also of a plan `link` keeps no longer. An `undo` fails with `store.thinned` once the history lacks one of its span commits, and with `request.invalid-operand` when the plan changed no node.
 - While the generation a plan's `generation` step installed runs, the inverse of the plan ends with `call boot rollback()` ([generation operations](03-boot.md#generation-operations)), which only `owner` invokes ([emergency controls](19-oversight.md#emergency-controls)).
 - A delivered entry without a compensation prints as an `irreversible` record: no undo reaches it.

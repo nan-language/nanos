@@ -230,6 +230,7 @@ The frames of a loaded bundle are charged to the memory budget ([cells and limit
 The registries of the kernel image are **load-time registries**: their tables at the kernel image's final build ([NaN 25 §Tables](https://github.com/nan-language/nan/blob/main/docs/spec/25-registries.md#tables)) are their initial entries, and loading a bundle adds its contributions (requires [N6](22-nan.md#n6), [N47](22-nan.md#n47)).
 
 - A bundle contributes to a kernel registry through a contribution its root admits ([NaN 25 §Contributors](https://github.com/nan-language/nan/blob/main/docs/spec/25-registries.md#contributors)), declared in a release of the registry's package compatible with the kernel image's.
+- A contribution whose key its registry does not take is refused (`code.malformed`).
 - A contribution whose key equals a live entry's is refused (`code.registry-duplicate`), except to a kernel policy registry, where it replaces the active entry as [kernel policies](04-kernel.md#kernel-policies) states; the effect set lists each replacement.
 - The kernel policy registries `sched.pick`, `sched.place`, `mem.reclaim`, `power.idle` and `power.perf` take contributions only from bundles of provenance `vendor` or `reviewed` whose `shared` field holds (`code.registry-denied`).
 - Loading replaces a table atomically: a reader of the previous table finishes with it. A function field of a contributed entry is called through N6's convention across closures.
@@ -307,7 +308,7 @@ A new generation's kernel image folds in the bundles of updated base instances, 
 
 | Code | Meaning | Section |
 | --- | --- | --- |
-| `code.malformed` | the bundle or one of its artefacts does not decode canonically | [Admission](#admission) |
+| `code.malformed` | the bundle or one of its artefacts does not decode canonically, or an entry it contributes has a key its registry does not take | [Admission](#admission) |
 | `code.target-mismatch` | the root declares no nanos target of the machine's architecture | [Admission](#admission) |
 | `code.closure-incomplete` | a package is missing or present twice, or a requires-set names a package without an artefact | [Admission](#admission) |
 | `code.component-too-large` | the names a component declares and its earlier schemas take more than 32 KiB together | [Admission](#admission) |

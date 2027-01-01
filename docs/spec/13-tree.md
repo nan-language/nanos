@@ -23,8 +23,8 @@ Every write below `/sys` is a serializable commit recorded in history ([11-store
 
 | Path | Kind and type | Written by | Read by |
 | --- | --- | --- | --- |
-| `/sys/instances/<moniker>` | record: an instance's [specification](06-execution.md#instance-specifications) | plans; the kernel at genesis and generation boots; `devices` for drivers ([driver instances](15-devices.md#driver-instances)); `supervisor` for update reverts ([probation](10-code.md#probation)) | `supervisor` |
-| `/sys/config/<moniker>` | record of the [configuration type](09-authority.md#env-construction) of the instance's component, or at `/sys/config/auth`, `auth` naming no [instance](06-execution.md#instances), the `AuthConfig` of [delegation](09-authority.md#delegation) ([/sys/config](#sysconfig)) | plans; the kernel at genesis and generation boots; `policy` for the machine id ([owner](19-oversight.md#owner)); `supervisor` for `SupervisorConfig.frozen` ([emergency controls](19-oversight.md#emergency-controls)) | the runner, into the instance's Env ([Env construction](09-authority.md#env-construction)); `supervisor`, which activates the instance on a write ([14-changes.md](14-changes.md#apply)); `link` for `/sys/config/auth` |
+| `/sys/instances/<moniker>` | record: an instance's [specification](06-execution.md#instance-specifications) | plans; the kernel at genesis and generation boots; `devices` for drivers ([driver instances](15-devices.md#driver-instances)); `supervisor` for update reverts ([probation](10-code.md#probation)) | `supervisor`; `devices` for drivers |
+| `/sys/config/<moniker>` | record of the [configuration type](09-authority.md#env-construction) of the instance's component, or at `/sys/config/auth`, `auth` naming no [instance](06-execution.md#instances), the `AuthConfig` of [delegation](09-authority.md#delegation) ([/sys/config](#sysconfig)) | plans; the kernel at genesis and generation boots; `policy` for the machine id ([owner](19-oversight.md#owner)); `supervisor` for `SupervisorConfig.frozen` ([emergency controls](19-oversight.md#emergency-controls)) | the runner, into the instance's Env ([Env construction](09-authority.md#env-construction)); `supervisor`, which activates the instance on a write ([14-changes.md](14-changes.md#apply)); `devices` and `net` for their own; `link` for `/sys/config/auth` |
 | `/sys/code/<hash>` | dir named by a bundle's code hash, holding `admission`, `types`, `api`, `bundle` and `image` ([10-code.md](10-code.md#admission-record)) | `admission`; the kernel at genesis and generation boots | `admission`, `supervisor`, the store's [schema registry](11-store.md#declared-types-and-validity) |
 | `/sys/principals/<principal>` | record: a principal record ([09-authority.md](09-authority.md#principals)) | `keys`; `link` for `delegate` ([delegation](09-authority.md#delegation)); genesis | `link`, `keys`, `policy` |
 | `/sys/grants/<id>` | record: a [grant](09-authority.md#grants) | plans; `link` for `delegate` and expiries ([revocation](09-authority.md#revocation)); `keys` at claim; `devices` for drivers; genesis | the runner, `link`, `policy` |
@@ -210,7 +210,7 @@ A `Definition` holds:
 | --- | --- | --- |
 | `nodes` | `mem::Map[Path, Declaration]` | the dirs and streams to create with their declarations: the dirs of `/sys`, `/data` and `/state`, and the streams of `/journal` |
 | `instances` | `mem::Map[Moniker, InstanceSpec]` | the specifications of the [base instances](20-base.md#common-rules) |
-| `config` | `mem::Map[Moniker, TypedValue]` | the [configuration records](#sysconfig) with their defaults, except those of `console` and `devices`, whose defaults follow the machine, and of `policy`, which writes its own |
+| `config` | `mem::Map[Moniker, TypedValue]` | the [configuration records](#sysconfig) with their defaults, except those of `console`, whose defaults follow the machine, and of `policy`, which writes its own |
 | `principals` | `mem::Map[Principal, TypedValue]` | the vendor principals' records |
 | `grants` | `mem::Map[u64, TypedValue]` | the root grant `g0` and the base instances' grants ([09-authority.md](09-authority.md#grants)) |
 | `policy` | `TypedValue` | the preset `supervised` ([19-oversight.md](19-oversight.md#presets)) |
@@ -226,7 +226,7 @@ The bundler makes the genesis record of a kernel image from the image, its inter
 At every boot after genesis, before `supervisor` reconciles, the kernel brings the running branch from the definition `/sys/genesis` holds, the one the branch was last brought to, to the running generation's:
 
 - it writes the admission records, types and interfaces of the base bundle and of the jobs that the branch lacks;
-- each base specification takes the new principal, bundle and component ([06-execution.md](06-execution.md#instance-specifications)), and the branch the specifications it lacks;
+- each base specification takes the new principal, bundle and component ([06-execution.md](06-execution.md#instance-specifications)), every other specification naming the former base bundle the new one, and the branch the specifications it lacks;
 - the other fields of a base specification, each of its wires and grants, the declarations, the configuration records, the principals' records and the grants take what the new definition changes of the former one, where the branch still holds what the former one gave; what the branch changed, added or removed since stays;
 - the base instances and grants the new definition no longer lists are removed;
 - the policy stays the owner's.

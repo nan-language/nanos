@@ -39,8 +39,9 @@ A **base instance** is an instance whose component is linked into the [kernel im
 5. `store` mounts its volume ([mounting and recovery](12-store-format.md#mounting-and-recovery)), committing genesis on an empty store ([genesis](13-tree.md#genesis)).
 6. The runner restarts `keys` from its checkpoint; `journal`, then `policy`, start.
 7. `boot` starts: it records the boot's outcome in the boot record and `/sys/boot`, and in `trial` mode runs the health gate ([health gate](03-boot.md#health-gate)).
-8. `supervisor` reconciles `/sys/instances`, starting independent instances in parallel.
+8. The core loads the admitted bundles that contribute `drivers` entries ([registries](10-code.md#registries)), none of an agent in recovery mode, and `devices` brings each device to its binding ([the device manager](15-devices.md#the-device-manager)).
 9. `net` starts on a machine with `nic` or a vsock device; `link` opens its transports, and `console` starts.
+10. `supervisor` reconciles `/sys/instances`, starting independent instances in parallel.
 
 When `store`, `keys`, `journal` or `policy` has not been `running` within 60 s of the core's start, the kernel halts (`fault.base-not-running`), and the loader counts the boot ([health gate](03-boot.md#health-gate)). Another base instance that fails to start stays `failed` and shows in `/live/instances`.
 
@@ -62,11 +63,11 @@ The lazy base instances have `lazy` set, start at their first message ([lazy sta
 
 - `start` and `stop` write `InstanceSpec.stopped`; they and `redeliver` are also plan steps ([steps](14-changes.md#steps)).
 - `freeze` writes `SupervisorConfig { frozen: bool, probation: Probation }` at `/sys/config/supervisor`, `frozen` being `false` by default and `probation` holding the [probation](10-code.md#probation) defaults. While `frozen`, the intake of every instance other than a base instance stays paused. Only `console` holds `freeze` ([emergency controls](19-oversight.md#emergency-controls)).
-- Wiring: a `Control` grant over every moniker; ports to `store`, `journal`, `admission` and `boot`.
+- Wiring: a `Control` grant over every moniker; ports to `store`, `journal`, `admission`, `boot` and `devices`.
 
 ## `devices`
 
-The device manager: discovery, the driver instances `devices.*`, the AML evaluator `devices.aml` and the volume views ([Devices](15-devices.md)). Its operations `bind`, `unbind`, `power` and `reset` are those of [the device manager](15-devices.md#the-device-manager). The core drives the hardware [watchdog](04-kernel.md#watchdog). Wiring: the device root; a `Control` grant over `devices`; ports to `fat` and `journal`.
+The device manager: discovery, the driver instances `devices.*`, the AML evaluator `devices.aml` and the volume views ([Devices](15-devices.md)). Its operations `bind`, `unbind`, `power` and `reset` are those of [the device manager](15-devices.md#the-device-manager). Its configuration record is `DevicesConfig`. The core drives the hardware [watchdog](04-kernel.md#watchdog). Wiring: the device root; a `Control` grant over `devices`; Views of `/sys`, which holds its configuration and the specs and grants of its drivers, and of `/state/store`, which tells the number of the next [grant](09-authority.md#grants); a `WallClock` grant; ports to `fat`, `journal` and itself.
 
 ## `fat`
 
@@ -96,7 +97,7 @@ Keys and signatures ([keys and signatures](09-authority.md#keys-and-signatures))
 - `enroll` writes `/sys/principals/<principal>` and `/data/<principal>` ([enrollment](19-oversight.md#enrollment)), and only `link` holds it and `issue`, which serves `delegate` ([delegation](09-authority.md#delegation)).
 - `rotate` and `revoke` follow [rotation and revocation](09-authority.md#rotation-and-revocation); `set_pin` and `check_pin` keep the PINs of [console PINs](19-oversight.md#console-pins), and only `console` holds them.
 - Its checkpoint holds its keys and PIN tags ([keys on the machine](09-authority.md#keys-on-the-machine)).
-- Wiring: the `entropy` role; the `tpm` role, through which it seals its keys and unseals the volume key; Views of `/sys/principals`, `/data`, `/sys/grants` and `/state/keys`, the last giving it what opens [secret records](11-store.md#secret-records); a port to `journal`.
+- Wiring: the `entropy` role; the `tpm` role, through which it seals its keys and unseals the volume key; Views of `/sys/principals`, `/data`, `/sys/grants`, `/state/store`, which tells the number of the next grant, and `/state/keys`, which holds what opens [secret records](11-store.md#secret-records); a port to `journal`.
 
 ## `journal`
 

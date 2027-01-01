@@ -1,0 +1,853 @@
+//! Volumes and roles: the units of block devices with their partitions, the views `devices` opens over the volumes of roles, the store volume it places, and the roles drivers and views hold.
+
+/// The keys of the keyed tasks reading a device's units, the device's key added, and assigning a role to a driver, the role's number added; and of those opening the views of `boot-volume` and `store-volume`, which then oversee them.
+const VOLUMES: u64 = 0x5_0000
+
+const ROLES: u64 = 0x6_0000
+
+const BOOTING: u64 = 5
+
+const STORING: u64 = 6
+
+/// The I/O port of the 16550 the `console` role goes to when the SPCR names none.
+const FIRST_UART: u16 = 0x3F8
+
+/// The store image on the boot volume, and the view over it.
+const STORE_IMAGE: Str = "/nanos/store.img"
+
+const STORE_VIEW: Str = "devices.store-img"
+
+/// The fewest bytes of a store volume, the multiple a store image's size is, and the most bytes a store image takes.
+const LEAST_STORE_BYTES: u64 = 67_108_864
+
+const IMAGE_ALIGNMENT: u64 = 8_388_608
+
+const MOST_IMAGE_BYTES: u64 = 4_286_578_688
+
+/// How far `store-volume` is placed: open to a try, tried for the `settled` requests waiting while `fat` did not run, under way, or done, placed or found impossible.
+pub closed enum Placement derives Copy, Eq, Render, Encode {
+    Open
+    Tried
+    Placing
+    Done
+} Placement
+
+/// How a try at placing `store-volume` ended: placed, put off while `fat` does not run, impossible, or kept from the store image by its clusters.
+pub closed enum Stored derives Copy, Eq, Render, Encode {
+    Placed
+    Later
+    Impossible
+    NotContiguous
+} Stored
+
+/// The component of volume views.
+const VIEW_COMPONENT: Str = "devices::View"
+
+/// The credit of the ports `devices` holds to its drivers and views.
+const CREDIT: os::Credit = os::Credit(messages: 4, calls: 4)
+
+/// A unit of a block device at `/live/devices/<bus path>/u<n>`: its number, its geometry, and its partitions.
+pub closed struct UnitRecord derives Render, Encode {
+    pub number: u16
+    pub info: devices::BlockInfo
+    pub scheme: devices::Scheme
+    pub partitions: mem::List[devices::Partition]
+} UnitRecord
+
+/// A volume view: its moniker, the bus path of the device, the unit and partition it covers, and the role it holds; whether it is being opened, and whether a former start of `devices` left it running.
+pub closed struct ViewRecord derives Render, Encode {
+    pub moniker: ident::Moniker
+    pub device: devices::BusPath
+    pub unit: u16
+    pub partition: u32
+    pub role: os::Role
+    pub opening: bool
+    pub left: bool
+} ViewRecord
+
+/// Where a chosen partition lies: the device's position, its unit and the partition.
+struct Chosen derives Copy {
+    device: usize
+    unit: u16
+    partition: devices::Partition
+} Chosen
+
+fn Chosen.range(self) -> devices::Range = devices::Range(unit: self.unit, start: self.partition.start, blocks: self.partition.blocks)
+
+/// Has a keyed task read the units of the block device at `at` through its driver, and their partition tables.
+fn Manager.read_volumes(mut self, at: usize, mut env: Env, mut cx: sys::Cx[Devices]) {
+    let Some(driver) = self.driver_at(at) else {
+        return
+    }
+    self.machine[at].measuring = true
+    let control = env.control
+    let alloc = env.alloc
+    let path = self.machine[at].path
+    let key = mut self.key_of(path)
+    mut cx.spawn(key: VOLUMES + key, run: fn[take driver](out: sys::Outbox[Devices]) fails task::Cancelled uses wait limits stack 32_768 {
+        let units = try await units_of(control, driver, alloc)
+        discard attempt await out.volumes(path, take units)
+    })
+} Manager.read_volumes
+
+/// Records the units of the block device at `path`.
+fn Manager.volumes(
+    mut self,
+    take path: devices::BusPath,
+    take units: mem::List[UnitRecord],
+    mut env: Env,
+    mut cx: sys::Cx[Devices],
+    ) {
+    match self.index_of(path) {
+        Some(at) => {
+            for unit in self.machine[at].units {
+                mut self.withdrawn.push(devices::unit_path(path, unit: unit.number))
+            }
+            self.machine[at].measuring = false
+            self.machine[at].units = units
+            mut self.show(at, mut env, mut cx)
+        }
+        None => {
+        }
+    }
+    mut self.advance(mut env, mut cx)
+} Manager.volumes
+
+/// Resolves `boot-volume` once every device's units are read: the partition the handoff record names, else the first ESP, else the first FAT partition, in bus path order, unless a view left running holds it; has a keyed task open its view. False when nothing is left to do.
+fn Manager.resolve_boot(mut self, entries: Slice[devices::DriverEntry], mut env: Env, mut cx: sys::Cx[Devices]) -> bool {
+    if self.boot_resolved {
+        return false
+    }
+    self.boot_resolved = true
+    let place = match self.view_holding(os::Role.BootVolume).is_some() {
+        true => self.place_of(os::Role.BootVolume)
+        false => self.boot_partition(env.boot, entries)
+    }
+    let Some(chosen) = place else {
+        return false
+    }
+    let Some(opening) = mut self.open_view(chosen, role: os::Role.BootVolume, image: false, mut env, mut cx) else {
+        return false
+    }
+    let control = env.control
+    let alloc = env.alloc
+    let range = chosen.range()
+    mut cx.spawn(key: BOOTING, run: fn[take opening](out: sys::Outbox[Devices]) fails task::Cancelled uses wait limits stack 32_768 {
+        let Opening(moniker: moniker, spec: spec) = opening
+        let held = try await start_view(control, moniker, take spec, range, role: os::Role.BootVolume, alloc)
+        if (attempt await out.viewed(moniker: ident::Moniker(text: moniker.text), held)).is_err() or not held {
+            return
+        }
+        try await oversee(control, moniker, range, alloc)
+    })
+    return true
+} Manager.resolve_boot
+
+/// A view to start: its moniker and its specification.
+struct Opening {
+    moniker: ident::Moniker
+    spec: os::InstanceSpec
+} Opening
+
+/// Records the view holding `role` over `chosen`, the one over the store image when `image`, as being opened: what starts it; `None` when the device has no driver.
+fn Manager.open_view(
+    mut self,
+    chosen: Chosen,
+    role: os::Role,
+    image: bool,
+    mut env: Env,
+    mut cx: sys::Cx[Devices],
+    ) -> Option[Opening] {
+    let Some(driver) = self.driver_at(chosen.device) else {
+        return None
+    }
+    let moniker = match image {
+        true => ident::Moniker(text: text::Fixed[59].of(STORE_VIEW))
+        false => view_moniker(driver, unit: chosen.unit, partition: chosen.partition.number)
+    }
+    match self.view_holding(role) {
+        Some(at) => {
+            self.views[at].opening = true
+        }
+        None => mut self.views.push(ViewRecord(moniker: ident::Moniker(text: moniker.text), device: self.machine[chosen.device].path, unit: chosen.unit, partition: chosen.partition.number, role: role, opening: true, left: false))
+    }
+    mut self.altered(mut cx)
+    let governed = Governed(moniker: ident::Moniker(text: moniker.text), component: text::Fixed[48].of(VIEW_COMPONENT), code: env.bundle, device: None, disk: Some(take driver), stops: false)
+    return Some(Opening(moniker: take moniker, spec: governed.specified(former: None, alloc: env.alloc)))
+} Manager.open_view
+
+/// The position of the view holding `role`.
+fn Manager.view_holding(self, role: os::Role) -> Option[usize] = self.views.position(fn(view: ViewRecord) => view.role == role)
+
+/// Records whether the view `moniker` holds its role: one that does not is deleted, unless it was left running.
+fn Manager.viewed(
+    mut self,
+    take moniker: ident::Moniker,
+    take held: bool,
+    mut env: Env,
+    mut cx: sys::Cx[Devices],
+    ) {
+    mut self.opened(moniker, held, mut env, mut cx)
+    mut self.advance(mut env, mut cx)
+} Manager.viewed
+
+/// Records that the view `moniker` is open when `held`, else has it deleted unless a former start of `devices` left it running.
+fn Manager.opened(
+    mut self,
+    moniker: ident::Moniker,
+    held: bool,
+    mut env: Env,
+    mut cx: sys::Cx[Devices],
+    ) {
+    let Some(at) = self.views.position(fn(view: ViewRecord) => view.moniker == moniker) else {
+        return
+    }
+    self.views[at].opening = false
+    if held or self.views[at].left {
+        return
+    }
+    discard mut self.views.remove(at)
+    mut self.altered(mut cx)
+    var gone = mem::List[ident::Moniker].empty(env.alloc)
+    mut gone.push(ident::Moniker(text: moniker.text))
+    mut self.retire(path: None, monikers: take gone, reset: false, unplugged: false, mut env, mut cx)
+} Manager.opened
+
+/// Places `store-volume` once nothing else is under way: where a view left running holds it, else on the store partition of the boot volume's device, else on the lowest one in bus path order, else on the view `devices.store-img` over the boot volume's file `/nanos/store.img`, which `fat` allocates when it is absent; has a keyed task open the view.
+fn Manager.place_store(mut self, entries: Slice[devices::DriverEntry], mut env: Env, mut cx: sys::Cx[Devices]) {
+    let boot = self.place_of(os::Role.BootVolume)
+    let partition = self.store_partition(preferred: self.path_of_place(boot), entries)
+    let image = match self.view_holding(os::Role.StoreVolume) {
+        Some(at) => self.views[at].moniker.text.as_str() == STORE_VIEW
+        None => partition.is_none()
+    }
+    let place = match self.view_holding(os::Role.StoreVolume).is_some() {
+        true => self.place_of(os::Role.StoreVolume)
+        false => match partition {
+            Some(found) => Some(found)
+            None => boot
+        }
+    }
+    self.store = Placement.Done
+    let Some(chosen) = place else {
+        return
+    }
+    let block_bytes = self.block_bytes_of(chosen)
+    let Some(opening) = mut self.open_view(chosen, role: os::Role.StoreVolume, image, mut env, mut cx) else {
+        return
+    }
+    self.store = Placement.Placing
+    let control = env.control
+    let files = env.files
+    let alloc = env.alloc
+    let whole = chosen.range()
+    mut cx.spawn(key: STORING, run: fn[take opening](out: sys::Outbox[Devices]) fails task::Cancelled uses wait limits stack 32_768 {
+        let Opening(moniker: moniker, spec: spec) = opening
+        let placed = match image {
+            true => try await image_range(files, volume: whole, block_bytes, alloc)
+            false => Ok(whole)
+        }
+        let outcome = match placed {
+            Ok(range) => match try await start_view(control, moniker, take spec, range, role: os::Role.StoreVolume, alloc) {
+                true => Stored.Placed
+                false => Stored.Impossible
+            }
+            Err(unplaced) => unplaced
+        }
+        if (attempt await out.stored(moniker: ident::Moniker(text: moniker.text), outcome)).is_err() {
+            return
+        }
+        match placed {
+            Ok(range) => {
+                if outcome == Stored.Placed {
+                    try await oversee(control, moniker, range, alloc)
+                }
+            }
+            Err(_) => {
+            }
+        }
+    })
+} Manager.place_store
+
+/// Records how a try at placing `store-volume` on the view `moniker` ended: tried again for later `settled` requests while `fat` does not run.
+fn Manager.stored(
+    mut self,
+    take moniker: ident::Moniker,
+    take outcome: Stored,
+    mut env: Env,
+    mut cx: sys::Cx[Devices],
+    ) {
+    self.store = match outcome {
+        Stored.Later => Placement.Tried
+        else => Placement.Done
+    }
+    if outcome == Stored.NotContiguous {
+        match self.view_holding(os::Role.BootVolume) {
+            Some(at) => mut self.emit(env.root, event: devices::Event.Failed(path: self.views[at].device, code: devices::Code.NotContiguous), mut cx)
+            None => {
+            }
+        }
+    }
+    mut self.opened(moniker, held: outcome == Stored.Placed, mut env, mut cx)
+    mut self.advance(mut env, mut cx)
+} Manager.stored
+
+/// Takes the views over the device at `path` off their records, ending what opens and oversees them: their monikers.
+fn Manager.detach_views(mut self, path: devices::BusPath, mut env: Env, mut cx: sys::Cx[Devices]) -> mem::List[ident::Moniker] {
+    var monikers = mem::List[ident::Moniker].empty(env.alloc)
+    var at: usize = 0
+    while at < self.views.len() {
+        if self.views[at].device != path {
+            at += 1
+            continue
+        }
+        let gone = mut self.views.remove(at)
+        mut cx.cancel(key: match gone.role == os::Role.BootVolume {
+            true => BOOTING
+            false => STORING
+        })
+        if gone.role == os::Role.StoreVolume and self.store == Placement.Placing {
+            self.store = Placement.Done
+        }
+        mut monikers.push(ident::Moniker(text: gone.moniker.text))
+    }
+    return monikers
+} Manager.detach_views
+
+/// Whether a view over the device at `path` holds the role of a volume.
+fn Manager.holds_volume(self, path: devices::BusPath) -> bool = self.views.position(fn(view: ViewRecord) => view.device == path).is_some()
+
+/// Where the view holding `role` lies, `None` when none holds it or its partition is not read.
+fn Manager.place_of(self, role: os::Role) -> Option[Chosen] {
+    let Some(held) = self.view_holding(role) else {
+        return None
+    }
+    let Some(at) = self.index_of(self.views[held].device) else {
+        return None
+    }
+    for unit in self.machine[at].units {
+        if unit.number != self.views[held].unit {
+            continue
+        }
+        for partition in unit.partitions {
+            if partition.number == self.views[held].partition {
+                return Some(Chosen(device: at, unit: unit.number, partition: partition))
+            }
+        }
+    }
+    return None
+} Manager.place_of
+
+/// The bus path of the device `chosen` lies on.
+fn Manager.path_of_place(self, chosen: Option[Chosen]) -> Option[devices::BusPath] {
+    return match chosen {
+        Some(place) => Some(self.machine[place.device].path)
+        None => None
+    }
+} Manager.path_of_place
+
+/// The store partition of at least 64 MiB on a device whose driver may hold roles: the first on the device at `preferred`, else the first on the lowest device in bus path order.
+fn Manager.store_partition(self, preferred: Option[devices::BusPath], entries: Slice[devices::DriverEntry]) -> Option[Chosen] {
+    var found: Option[Chosen] = None
+    for at in 0..<self.machine.len() {
+        if not self.may_hold(at, class: devices::Class.Block, entries) {
+            continue
+        }
+        for unit in self.machine[at].units {
+            for partition in unit.partitions {
+                if not holds_store(unit, partition) {
+                    continue
+                }
+                let better = match found {
+                    None => true
+                    Some(held) => preferred_path(self.machine[at].path, than: self.machine[held.device].path, preferred)
+                }
+                if better {
+                    found = Some(Chosen(device: at, unit: unit.number, partition: partition))
+                }
+            }
+        }
+    }
+    return found
+} Manager.store_partition
+
+/// Whether `partition` of `unit` is a store partition large enough to hold a store.
+fn holds_store(unit: UnitRecord, partition: devices::Partition) -> bool = partition.is_store() and partition.blocks.saturating_mul(u64.widen(unit.info.block_bytes)) >= LEAST_STORE_BYTES
+
+pub fn Manager.placement(mut self, mut env: Env, mut cx: sys::Cx[Devices]) -> devices::StorePlacement {
+    let alloc = env.alloc
+    var placement = text::String.empty(alloc)
+    var chosen: Option[text::Fixed[64]] = None
+    match self.view_holding(os::Role.StoreVolume) {
+        Some(at) => {
+            if self.views[at].moniker.text.as_str() == STORE_VIEW {
+                placement = text::String.of("file", alloc)
+            } else {
+                let path = devices::partition_path(self.views[at].device, unit: self.views[at].unit, partition: self.views[at].partition)
+                placement = text::String.of(path.as_str(), alloc)
+                chosen = Some(path)
+            }
+        }
+        None => {
+        }
+    }
+    var others = mem::List[text::String].empty(alloc)
+    for device in self.machine {
+        for unit in device.units {
+            for partition in unit.partitions {
+                let path = devices::partition_path(device.path, unit: unit.number, partition: partition.number)
+                if holds_store(unit, partition) and chosen != Some(path) {
+                    mut others.push(text::String.of(path.as_str(), alloc))
+                }
+            }
+        }
+    }
+    return devices::StorePlacement(placement: take placement, others: take others)
+} Manager.placement
+
+/// Whether the device at `path` comes before the one at `than`: the one at `preferred` first, then by bus path.
+fn preferred_path(path: devices::BusPath, than: devices::BusPath, preferred: Option[devices::BusPath]) -> bool {
+    if path == than {
+        return false
+    }
+    let Some(asked) = preferred else {
+        return path < than
+    }
+    if path == asked or than == asked {
+        return path == asked
+    }
+    return path < than
+} preferred_path
+
+/// The block size of the unit `chosen` lies on, 512 when it is not read.
+fn Manager.block_bytes_of(self, chosen: Chosen) -> u32 {
+    for each in self.machine[chosen.device].units {
+        if each.number == chosen.unit {
+            return each.info.block_bytes
+        }
+    }
+    return 512
+} Manager.block_bytes_of
+
+/// Where the store image lies on the boot volume `volume`, of blocks of `block_bytes`: the extent of `/nanos/store.img`, which `fat` allocates when it is absent with half the volume's free space, a multiple of 8 MiB of at most 4,088 MiB; else why it lies nowhere, `Later` while `fat` does not run.
+fn image_range(files: os::Port[devices::Fat], volume: devices::Range, block_bytes: u32, alloc: mem::Alloc) -> Result[devices::Range, Stored] fails task::Cancelled uses wait {
+    var extent = match try await extent_of(files, alloc) {
+        Ok(found) => found
+        Err(unplaced) => return Err(unplaced)
+    }
+    if extent.blocks == 0 {
+        if not try await image_allocated(files, alloc) {
+            return Err(Stored.Impossible)
+        }
+        extent = match try await extent_of(files, alloc) {
+            Ok(found) => found
+            Err(unplaced) => return Err(unplaced)
+        }
+    }
+    if extent.blocks.saturating_mul(u64.widen(block_bytes)) < LEAST_STORE_BYTES {
+        return Err(Stored.Impossible)
+    }
+    return Ok(devices::Range(unit: volume.unit, start: volume.start.saturating_add(extent.start), blocks: extent.blocks))
+} image_range
+
+/// The extent of `/nanos/store.img`, of no blocks when it is absent, else why it has none.
+fn extent_of(files: os::Port[devices::Fat], alloc: mem::Alloc) -> Result[devices::Extent, Stored] fails task::Cancelled uses wait {
+    var call = sys::Encoded.empty(alloc)
+    let asked = sys::Wire[devices::Fat].extent(mut call, path: text::String.of(STORE_IMAGE, alloc))
+    return match first attempt await files.call(take call, reply: asked, alloc) {
+        Ok(found) => Ok(found)
+        Err(os::PortError.Failed(devices::FatError.NotFound)) => Ok(devices::Extent(start: 0, blocks: 0))
+        Err(os::PortError.Failed(devices::FatError.NotContiguous)) => Err(Stored.NotContiguous)
+        Err(os::PortError.Stopped) or Err(os::PortError.ServerStopped) => Err(Stored.Later)
+        Err(os::PortError.Cancelled(cancelled)) => fail cancelled
+        Err(_) => Err(Stored.Impossible)
+    }
+} extent_of
+
+/// Has `fat` allocate `/nanos/store.img`; whether it did.
+fn image_allocated(files: os::Port[devices::Fat], alloc: mem::Alloc) -> bool fails task::Cancelled uses wait {
+    var call = sys::Encoded.empty(alloc)
+    let freed = sys::Wire[devices::Fat].free(mut call)
+    let free = match first attempt await files.call(take call, reply: freed, alloc) {
+        Ok(bytes) => bytes
+        Err(os::PortError.Cancelled(cancelled)) => fail cancelled
+        Err(_) => return false
+    }
+    let size = (free / 2 / IMAGE_ALIGNMENT * IMAGE_ALIGNMENT).min(MOST_IMAGE_BYTES)
+    if size < LEAST_STORE_BYTES {
+        return false
+    }
+    call = sys::Encoded.empty(alloc)
+    let allocated = sys::Wire[devices::Fat].allocate(mut call, path: text::String.of(STORE_IMAGE, alloc), bytes: size)
+    return match first attempt await files.call(take call, reply: allocated, alloc) {
+        Ok(_) => true
+        Err(os::PortError.Cancelled(cancelled)) => fail cancelled
+        Err(_) => false
+    }
+} image_allocated
+
+/// The partition `boot-volume` resolves to among the units of the devices whose driver may hold roles, in bus path order.
+fn Manager.boot_partition(self, boot: devices::BootVolume, entries: Slice[devices::DriverEntry]) -> Option[Chosen] {
+    var named: Option[Chosen] = None
+    var esp: Option[Chosen] = None
+    var fat: Option[Chosen] = None
+    for at in 0..<self.machine.len() {
+        if not self.may_hold(at, class: devices::Class.Block, entries) {
+            continue
+        }
+        for unit in self.machine[at].units {
+            for partition in unit.partitions {
+                let chosen = Chosen(device: at, unit: unit.number, partition: partition)
+                if named.is_none() and names(boot, scheme: unit.scheme, partition) {
+                    named = Some(chosen)
+                }
+                if partition.is_esp() and self.earlier(chosen, than: esp) {
+                    esp = Some(chosen)
+                }
+                if partition.is_fat() and self.earlier(chosen, than: fat) {
+                    fat = Some(chosen)
+                }
+            }
+        }
+    }
+    return match named {
+        Some(chosen) => Some(chosen)
+        None => match esp {
+            Some(chosen) => Some(chosen)
+            None => fat
+        }
+    }
+} Manager.boot_partition
+
+/// Whether `chosen` lies at an earlier bus path than `than`, or `than` is none.
+fn Manager.earlier(self, chosen: Chosen, than: Option[Chosen]) -> bool {
+    return match than {
+        Some(other) => self.machine[chosen.device].path < self.machine[other.device].path
+        None => true
+    }
+} Manager.earlier
+
+/// Whether the handoff record's boot volume is `partition` of a unit partitioned by `scheme`: by its GPT unique GUID, or by its MBR disk signature and number.
+fn names(boot: devices::BootVolume, scheme: devices::Scheme, partition: devices::Partition) -> bool {
+    return match scheme {
+        devices::Scheme.Gpt => boot.scheme == 2 and partition.unique == Some(boot.signature)
+        devices::Scheme.Mbr(signature: signature) => boot.scheme == 1 and boot.signature.view().u32_le(0) == signature and boot.partition == partition.number
+        else => false
+    }
+} names
+
+/// Whether the roles can be given: every device is listed, no driver left running is still being taken back, and the source of the entry of each driver is known.
+fn Manager.gives_roles(self, entries: Slice[devices::DriverEntry]) -> bool {
+    if not self.discovered {
+        return false
+    }
+    for device in self.machine {
+        if device.task == Underway.Adopting {
+            return false
+        }
+        match device.entry {
+            Some(name) => {
+                if devices::entry_named(name, entries).is_none() {
+                    return false
+                }
+            }
+            None => {
+            }
+        }
+    }
+    return true
+} Manager.gives_roles
+
+/// Gives the class roles their holders among the devices whose driver runs, in bus path order, none to a driver of an agent's bundle: `console` the UART whose ports the SPCR names, else the 16550 at port `0x3F8`, else the first UART; `rtc` the first RTC; `tpm` the first TPM; `entropy` every entropy device and `nic` every NIC, the first holding each for wirings. Has a keyed task assign each role whose holder changed, and answers the `nics` requests waiting when the drivers of the `nic` role changed.
+fn Manager.resolve_roles(mut self, entries: Slice[devices::DriverEntry], mut env: Env, mut cx: sys::Cx[Devices]) {
+    mut self.hold(role: os::Role.Console, class: devices::Class.Console, every: false, entries, mut env, mut cx)
+    mut self.hold(role: os::Role.Rtc, class: devices::Class.Rtc, every: false, entries, mut env, mut cx)
+    mut self.hold(role: os::Role.Tpm, class: devices::Class.Tpm, every: false, entries, mut env, mut cx)
+    mut self.hold(role: os::Role.Entropy, class: devices::Class.Entropy, every: true, entries, mut env, mut cx)
+    mut self.hold(role: os::Role.Nic, class: devices::Class.Nic, every: true, entries, mut env, mut cx)
+    mut self.tell_nics(mut env, mut cx)
+} Manager.resolve_roles
+
+/// Gives `role` to the first device of `class` whose driver may hold it, or to each of them when `every`, and assigns it to the first one's driver when that changed.
+fn Manager.hold(
+    mut self,
+    role: os::Role,
+    class: devices::Class,
+    every: bool,
+    entries: Slice[devices::DriverEntry],
+    mut env: Env,
+    mut cx: sys::Cx[Devices],
+    ) {
+    var leader: Option[usize] = None
+    for at in 0..<self.machine.len() {
+        if self.may_hold(at, class, entries) and precedes(self.machine.view(), at, than: leader, console: self.console) {
+            leader = Some(at)
+        }
+    }
+    for at in 0..<self.machine.len() {
+        let held = self.may_hold(at, class, entries) and (every or leader == Some(at))
+        if held != (self.machine[at].role == Some(role)) {
+            self.machine[at].role = match held {
+                true => Some(role)
+                false => None
+            }
+            mut self.show(at, mut env, mut cx)
+        }
+    }
+    let holder = match leader {
+        Some(at) => self.driver_at(at)
+        None => None
+    }
+    if holder == self.holders.get(role) {
+        return
+    }
+    let Some(moniker) = holder else {
+        discard mut self.holders.remove(role)
+        return
+    }
+    discard mut self.holders.insert(role, value: ident::Moniker(text: moniker.text))
+    let control = env.control
+    let alloc = env.alloc
+    mut cx.spawn(key: ROLES + role_number(role), run: fn[take moniker](out: sys::Outbox[Devices]) fails task::Cancelled uses wait limits stack 16_384 {
+        match attempt await control.assign(role, take moniker, alloc) {
+            Err(os::ControlError.Cancelled(cancelled)) => fail cancelled
+            else => {
+            }
+        }
+    })
+} Manager.hold
+
+/// The number of a role in the keys of `ROLES`.
+fn role_number(role: os::Role) -> u64 {
+    return match role {
+        os::Role.BootVolume => 0
+        os::Role.StoreVolume => 1
+        os::Role.Console => 2
+        os::Role.Entropy => 3
+        os::Role.Nic => 4
+        os::Role.Rtc => 5
+        os::Role.Tpm => 6
+    }
+} role_number
+
+/// Whether the device at `at` has a driver of `class` that runs.
+fn Manager.runs_class(self, at: usize, class: devices::Class) -> bool {
+    return match self.machine[at].entry {
+        Some(name) => self.machine[at].running and devices::class_of_entry(name) == Some(class)
+        None => false
+    }
+} Manager.runs_class
+
+/// Whether the device at `at` may hold a role of `class`: its driver runs, of an entry of that class that binds alone.
+fn Manager.may_hold(self, at: usize, class: devices::Class, entries: Slice[devices::DriverEntry]) -> bool {
+    let Some(name) = self.machine[at].entry else {
+        return false
+    }
+    return match devices::entry_named(name, entries) {
+        Some(entry) => self.machine[at].running and entry.class == class and entry.binds_alone()
+        None => false
+    }
+} Manager.may_hold
+
+/// Whether the device at `at` of `machine` comes before the one at `than`: a UART on the `console` port first, then the 16550 at port `0x3F8`, then by bus path; any device comes before none.
+fn precedes(machine: Slice[Device], at: usize, than: Option[usize], console: Option[u16]) -> bool {
+    let Some(other) = than else {
+        return true
+    }
+    let named = on_port(machine[at].resources, port: console)
+    if named != on_port(machine[other].resources, port: console) {
+        return named
+    }
+    let usual = on_port(machine[at].resources, port: Some(FIRST_UART))
+    if usual != on_port(machine[other].resources, port: Some(FIRST_UART)) {
+        return usual
+    }
+    return machine[at].path < machine[other].path
+} precedes
+
+/// Whether `resources` hold a port window from `port`.
+fn on_port(resources: mem::List[devices::Resource], port: Option[u16]) -> bool {
+    let Some(asked) = port else {
+        return false
+    }
+    for resource in resources {
+        match resource {
+            devices::Resource.Ports(base: base, count: _) => {
+                if base == asked {
+                    return true
+                }
+            }
+            else => {
+            }
+        }
+    }
+    return false
+} on_port
+
+/// The units of the driver `driver` with their partition tables, none when it does not answer.
+fn units_of(control: os::Control, driver: ident::Moniker, alloc: mem::Alloc) -> mem::List[UnitRecord] fails task::Cancelled uses wait {
+    var units = mem::List[UnitRecord].empty(alloc)
+    let handle = match first attempt await control.port(ident::Moniker(text: driver.text), credit: CREDIT, alloc) {
+        Ok(found) => found
+        Err(os::ControlError.Cancelled(cancelled)) => fail cancelled
+        Err(_) => return units
+    }
+    let Some(disk) = os::Port[devices::Block].of(handle) else {
+        return units
+    }
+    let Some(first_info) = try await info_of(disk, unit: 0, alloc) else {
+        return units
+    }
+    for number in 0..<first_info.units {
+        let Some(info) = try await info_of(disk, unit: number, alloc) else {
+            continue
+        }
+        let devices::Table(scheme: scheme, partitions: partitions) = try await table_of(disk, unit: number, info, alloc)
+        mut units.push(UnitRecord(number: number, info: info, scheme: scheme, partitions: take partitions))
+    }
+    return units
+} units_of
+
+fn info_of(disk: os::Port[devices::Block], unit: u16, alloc: mem::Alloc) -> Option[devices::BlockInfo] fails task::Cancelled uses wait {
+    var call = sys::Encoded.empty(alloc)
+    let reply = sys::Wire[devices::Block].info(mut call, unit)
+    return match first attempt await disk.call(take call, reply, alloc) {
+        Ok(info) => Some(info)
+        Err(os::PortError.Cancelled(cancelled)) => fail cancelled
+        Err(_) => None
+    }
+} info_of
+
+fn blocks_of(
+    disk: os::Port[devices::Block],
+    unit: u16,
+    block: u64,
+    count: u32,
+    alloc: mem::Alloc,
+    ) -> Option[Untrusted[mem::Bytes]] fails task::Cancelled uses wait {
+    var call = sys::Encoded.empty(alloc)
+    let reply = sys::Wire[devices::Block].read(mut call, unit, block, count)
+    return match first attempt await disk.call(take call, reply, alloc) {
+        Ok(bytes) => Some(take bytes)
+        Err(os::PortError.Cancelled(cancelled)) => fail cancelled
+        Err(_) => None
+    }
+} blocks_of
+
+/// The unit's partition table: the GPT whose header lies at block 1, else the one of the backup header at the last block when block 0 lists no partition of its own, else what block 0 gives.
+fn table_of(disk: os::Port[devices::Block], unit: u16, info: devices::BlockInfo, alloc: mem::Alloc) -> devices::Table fails task::Cancelled uses wait {
+    let none = devices::Table(scheme: devices::Scheme.None, partitions: mem::List.empty(alloc))
+    if info.blocks < 2 {
+        return none
+    }
+    let Some(head) = try await blocks_of(disk, unit, block: 0, count: 2, alloc) else {
+        return none
+    }
+    let Some(core::Parts(head: sector, tail: primary)) = head.view().split_at(usize.widen(info.block_bytes)) else {
+        return none
+    }
+    match try await gpt_table(disk, unit, info, header: primary, alloc) {
+        Some(table) => return table
+        None => {
+        }
+    }
+    let lone = devices::mbr_table(sector, blocks: info.blocks, alloc)
+    if lone.partitions.len() > 0 {
+        return lone
+    }
+    let Some(last) = try await blocks_of(disk, unit, block: info.blocks - 1, count: 1, alloc) else {
+        return lone
+    }
+    return match try await gpt_table(disk, unit, info, header: last.view(), alloc) {
+        Some(table) => table
+        None => lone
+    }
+} table_of
+
+/// The GPT whose header is `header`, `None` when its header or its entries do not hold.
+fn gpt_table(
+    disk: os::Port[devices::Block],
+    unit: u16,
+    info: devices::BlockInfo,
+    header: Untrusted[Slice[u8]],
+    alloc: mem::Alloc,
+    ) -> Option[devices::Table] fails task::Cancelled uses wait {
+    let Some(entries) = devices::gpt_entries(header) else {
+        return None
+    }
+    let bytes = u64.widen(entries.count) * u64.widen(entries.entry_bytes)
+    let count = u32.saturate((bytes + u64.widen(info.block_bytes) - 1) / u64.widen(info.block_bytes))
+    if entries.from_block.saturating_add(u64.widen(count)) > info.blocks {
+        return None
+    }
+    let Some(listed) = try await blocks_of(disk, unit, block: entries.from_block, count, alloc) else {
+        return None
+    }
+    return devices::gpt_partitions(listed.view(), entries, blocks: info.blocks, alloc)
+} gpt_table
+
+/// Creates the view `moniker` under `spec` unless it runs already and starts it, then sets its range `range` and makes it the holder of `role`: whether it holds it.
+fn start_view(
+    control: os::Control,
+    moniker: ident::Moniker,
+    take spec: os::InstanceSpec,
+    range: devices::Range,
+    role: os::Role,
+    alloc: mem::Alloc,
+    ) -> bool fails task::Cancelled uses wait {
+    match first attempt await control.create(ident::Moniker(text: moniker.text), take spec, grants: mem::Map.empty(alloc), desired: None, alloc) {
+        Ok(_) or Err(os::ControlError.Exists) => {
+        }
+        Err(os::ControlError.Cancelled(cancelled)) => fail cancelled
+        Err(_) => return false
+    }
+    match first attempt await control.start(ident::Moniker(text: moniker.text), alloc) {
+        Ok(os::Lifecycle.Running) => {
+        }
+        Err(os::ControlError.Cancelled(cancelled)) => fail cancelled
+        else => return false
+    }
+    if not try await cover(control, moniker, range, alloc) {
+        return false
+    }
+    return match first attempt await control.assign(role, moniker: ident::Moniker(text: moniker.text), alloc) {
+        Ok(_) => true
+        Err(os::ControlError.Cancelled(cancelled)) => fail cancelled
+        Err(_) => false
+    }
+} start_view
+
+/// Has the view `moniker` cover `range`; whether it took it.
+fn cover(control: os::Control, moniker: ident::Moniker, range: devices::Range, alloc: mem::Alloc) -> bool fails task::Cancelled uses wait {
+    let handle = match first attempt await control.port(ident::Moniker(text: moniker.text), credit: CREDIT, alloc) {
+        Ok(found) => found
+        Err(os::ControlError.Cancelled(cancelled)) => fail cancelled
+        Err(_) => return false
+    }
+    let Some(view) = os::Port[devices::VolumeView].of(handle) else {
+        return false
+    }
+    var call = sys::Encoded.empty(alloc)
+    sys::Wire[devices::VolumeView].cover(mut call, unit: range.unit, start: range.start, blocks: range.blocks)
+    return match first attempt await view.post(take call, alloc) {
+        Ok(_) => true
+        Err(os::PortError.Cancelled(cancelled)) => fail cancelled
+        Err(_) => false
+    }
+} cover
+
+/// Follows the lifecycle of the view `moniker`, which runs, and has it cover `range` again each time it starts anew, until it is deleted.
+fn oversee(control: os::Control, moniker: ident::Moniker, range: devices::Range, alloc: mem::Alloc) fails task::Cancelled uses wait {
+    var seen = os::Lifecycle.Running
+    loop {
+        let now = match first attempt await control.changed(ident::Moniker(text: moniker.text), seen: Some(seen), alloc) {
+            Ok(lifecycle) => lifecycle
+            Err(os::ControlError.Cancelled(cancelled)) => fail cancelled
+            Err(_) => return
+        }
+        if now == os::Lifecycle.Running {
+            discard try await cover(control, moniker, range, alloc)
+        }
+        seen = now
+    }
+} oversee

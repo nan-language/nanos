@@ -54,7 +54,9 @@ Desired state is the configuration record of `devices`, `/sys/config/devices`: `
 | `power` | `device: BusPath`, `policy: PowerPolicy` | — | `device.unknown` | `recorded` |
 | `reset` | `device: BusPath` | — | `device.unknown`, `device.no-driver` | `restorable` |
 
-`bind`, `unbind` and `power` write the device's binding (`unbind` sets `Unbound`), and `devices` reconciles the device to it.
+`bind`, `unbind` and `power` write the device's binding (`unbind` sets `Unbound`), and `devices` reconciles the device to it. They fail with the store's code when it refuses the binding.
+
+Until `store` runs, `devices` binds only the devices the boot needs, disks, UARTs, entropy sources and TPMs, all as `Automatic`; their bindings, and what their drivers' [recorded specs](#driver-instances) state, take effect once it runs. While a device holds the `boot-volume` or `store-volume` role, a binding that would take its driver away leaves the driver in place and the device `failed(device.in-use)`.
 
 ## Drivers
 
@@ -64,7 +66,7 @@ The `drivers` registry is a load-time registry ([registries](10-code.md#registri
 
 | Field | Type | Meaning |
 | --- | --- | --- |
-| `name` | text, the key | 1 to 20 bytes of `a`–`z`, digits and `-`, starting and ending with a letter |
+| `name` | text, the key | 1 to 20 bytes of `a`–`z`, digits and `-`, starting and ending with a letter, and not ending as the moniker of a [volume view](#volumes-and-roles) does, with `-u<n>p` |
 | `matches` | list of `DeviceMatch` | the identifiers it drives |
 | `protocol` | `HashValue` | the hash of the device protocol its instances serve |
 | `component` | text | the canonical path of the component state type its instances run |
@@ -78,7 +80,7 @@ A `DeviceMatch` is one of, from most to least specific: `PciSubsystem { vendor, 
 2. Otherwise the most specific matching entry of the kernel image or of a bundle of provenance `vendor` or `reviewed` ([provenance](09-authority.md#provenance)) wins; ties go to the higher `priority`, then to an entry of the kernel image, then to the lower `name`. An entry of a bundle of provenance `agent` drives a device only through a binding `Entry(name)`.
 3. With no such entry the device stays unbound.
 
-Loading or unloading a bundle that contributes `drivers` entries reruns these steps for every unbound device and every binding naming a contributed entry; a device bound under step 2 keeps its driver. The [preview](14-changes.md#preview) of an `install` step lists each binding it causes as an activation (requires [N48](22-nan.md#n48)).
+Loading or unloading a bundle that contributes `drivers` entries reruns these steps for every unbound device and every binding naming a contributed entry; a device bound under step 2 keeps its driver. When another version of the bundle takes the place of the one a driver runs, the driver runs the new one. The [preview](14-changes.md#preview) of an `install` step lists each binding it causes as an activation (requires [N48](22-nan.md#n48)).
 
 ### Driver instances
 
@@ -99,16 +101,18 @@ The windows, interrupt bindings (`hw::IrqShared`) and DMA rings (`hw::DmaShared`
 `devices` binds a driver by these steps:
 
 1. It allocates the device's vectors and, on a machine with `iommu`, attaches it to the IOMMU domain of its group, and enables memory and I/O decoding; with no vector left the device gets `failed(device.no-vectors)`.
-2. It writes the driver's spec at `/sys/instances/<moniker>` and its `Device` grant, held by `inst.<moniker>`, in one commit. Before the store is mounted, it starts the driver from these records and commits them once the store is mounted.
+2. It has the runner create the driver from its spec and its grants, held by `inst.<moniker>`, and commits both, the spec at `/sys/instances/<moniker>`, in one commit, as soon as the store runs.
 3. The runner [starts](06-execution.md#starting) the driver, and `devices` enables bus mastering once the Env holds the DMA allocator. A [placement](09-authority.md#placement) refusal gives the device `failed` with the placement code.
 4. It has the runner call the driver's `health()` ([system interfaces](06-execution.md#system-interfaces)). No return within 5 s gives `failed(device.start-timeout)`, a trap or `Unhealthy` gives `failed(device.unhealthy)`, and either cuts the device off.
 5. It emits `device.bound` and resolves the device's role.
 
-Unbinding removes the spec and the grant in one commit. At boot, `devices` binds again the drivers whose specs name a device it finds, and removes the other driver specs.
+Unbinding removes the spec and the grants in one commit. At boot, once `store` runs, `devices` binds again the drivers whose specs name a device it finds, under their monikers, and removes the other driver specs; a driver started before keeps the moniker it got then. When `devices` restarts, it takes back the drivers and [volume views](#volumes-and-roles) that still run, replaces a driver that does not answer, and removes those whose device is gone.
+
+`devices` determines the spec of a driver, of a volume view and of `devices.aml` but for `budget`, `share`, `restart`, `handlers` and `stopped`: a plan may change those fields, and no other, and neither creates nor removes such an instance (`instance.reserved-moniker`).
 
 ## Volumes and roles
 
-A `Block` driver serves every **unit** of its controller (a disk or a namespace), each a record at `/live/devices/<bus path>/u<n>` holding its `BlockInfo`. `devices` reads each unit's partition table through the driver with a validator: a GPT (the primary header at block 1 and its entries, checked by their CRC32s, else the backup at the last block), else an MBR's four primary entries, else, when block 0 is a FAT boot sector, one partition covering the unit. Each partition is a record at `/live/devices/<bus path>/u<n>/p<m>`, m counting from 1 in table order, with `type` (GPT type GUID or MBR type byte), `unique` (the GPT unique GUID, when present), `first` and `blocks` (in blocks), and `name` (`Untrusted` text).
+A `Block` driver serves every **unit** of its controller (a disk or a namespace), each a record at `/live/devices/<bus path>/u<n>` holding its `BlockInfo`. `devices` reads each unit's partition table through the driver with a validator: the GPT whose header lies at block 1, else an MBR's four primary entries, a protective one aside, else, when block 0 is a FAT boot sector, one partition covering the unit, else the GPT whose backup header lies at the last block; a GPT's header and entries are checked by their CRC32s. Each partition is a record at `/live/devices/<bus path>/u<n>/p<m>`, m being the place of its entry in the table, counted from 1, with `type` (GPT type GUID or MBR type byte), `unique` (the GPT unique GUID, when present), `first` and `blocks` (in blocks), and `name` (`Untrusted` text).
 
 A **volume view** is an instance serving `Block` with one unit, 0, over a range of a unit: `devices.<driver>-u<n>` covers unit n and `devices.<driver>-u<n>p<m>` its partition m. It checks every request against its range (`device.out-of-range`) and forwards it to the driver. `devices` starts a view when a role or a wiring needs it; a driver's own `Block` port reaches only `devices` and views.
 
@@ -122,7 +126,7 @@ A **role** names a device a base instance needs. A [wiring](09-authority.md#env-
 | `entropy`, `nic` | every `Entropy` device, every `Nic` device |
 | `rtc`, `tpm` | the first such device in bus path order |
 
-A device whose driver's bundle has provenance `agent` ([provenance](09-authority.md#provenance)) holds no role, and neither do its units and partitions; each holder the table names is chosen among the other devices, units and partitions.
+A device whose driver's bundle has provenance `agent` ([provenance](09-authority.md#provenance)) holds no role, and neither do its units and partitions; each holder the table names is chosen among the other devices, units and partitions. A device holds the role of its class while its driver runs; when the driver stops or fails, the role goes to the next device the table names. `boot-volume` and `store-volume` are resolved once in a boot.
 
 For `devices.store-img`, once `fat` runs ([start order](20-base.md#start-order)), `devices` has `fat` create the file as [placement](12-store-format.md#placement) sizes it from the free space when it is absent (`free`, then `allocate`), then takes its block range (`extent`); a file whose clusters are not contiguous leaves `store-volume` unresolved (`device.not-contiguous`).
 
@@ -333,6 +337,6 @@ Unbinding and the policy `Off` stop the driver at quiescence ([lifecycle](06-exe
 | `device.policy` | `unseal` while the PCR values differ from the sealed ones | [Tpm](#tpm) |
 | `device.not-found` | no file or directory at the boot volume path | [fat](#the-fat-component) |
 | `device.no-space` | the boot volume has no free cluster | [fat](#the-fat-component) |
-| `device.in-use` | the file backs `devices.store-img` | [fat](#the-fat-component) |
+| `device.in-use` | the file backs `devices.store-img`, or the device holds the `boot-volume` or `store-volume` role | [fat](#the-fat-component), [Manager](#the-device-manager) |
 | `device.exists` | a file already exists at the path | [fat](#the-fat-component) |
 | `device.bad-volume` | the boot volume's FAT structures failed validation | [fat](#the-fat-component) |
