@@ -66,7 +66,7 @@ Each handler call costs one timestamp read, folded into the [account](08-schedul
 
 ### Held effects
 
-Every effect a handler requests through its `sys::Cx` (`send`, `after`, `spawn`, `cancel`, and NaN OS's `send_to`, `reply`, `publish` and `sync`) and every store write it requests is held until the handler returns, then released in the order requested. A keyed task the handler spawns starts at release (requires [N8](22-nan.md#n8)). A trap discards the held effects of the handler call it interrupts. `send_to` and `reply` check their credit, port and id when requested, so their failures reach the handler at once ([sends](07-communication.md#sends)).
+Every effect a handler requests through its `sys::Cx` (`send`, `after`, `spawn`, `cancel`, and NaN OS's `send_to`, which `Port.send` calls, `reply`, `publish` and `sync`) and every store write it requests is held until the handler returns, then released in the order requested. A keyed task the handler spawns starts at release (requires [N8](22-nan.md#n8)). A trap discards the held effects of the handler call it interrupts. `Port.send` and `reply` check their credit, port and id when requested, so their failures reach the handler at once ([sends](07-communication.md#sends)).
 
 `Cx.publish(summary)` replaces the instance's published summary, a value of the summary type its protocol declares (requires [N3](22-nan.md#n3), [N4](22-nan.md#n4)). A summary takes at most 4 KiB; publishing a longer one fails and leaves the last one. `/live/instances/<moniker>` serves the latest one without calling a handler ([/live](13-tree.md#live)).
 

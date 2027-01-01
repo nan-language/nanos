@@ -50,13 +50,13 @@ An instance also takes the calls of each protocol of the base bundle for which t
 
 | Operation | Called from | Arguments | Result | Failures |
 | --- | --- | --- | --- | --- |
-| `Cx.send_to` | a handler | a `Port[P]`, a one-way message of `P` | — | `port.full`, `port.revoked`, `port.stopped` |
+| `Port.send` | a handler | its `Cx`, a one-way message | — | `port.full`, `port.revoked`, `port.stopped` |
 | `Port.post` | a task | a one-way message | — | `port.revoked`, `port.stopped`, cancellation |
 | `Port.call` | a task | a request | `R` | `E`, `port.revoked`, `port.stopped`, `port.server-stopped`, `port.malformed`, cancellation |
 | `Cx.reply` | a handler | a `ReplyId[R, E]`, a `Result[R, E]` | — | `port.stale` |
 
-- In NaN code each failure is the variant of the operation's error enum whose name is the code's in PascalCase (`ServerStopped` for `port.server-stopped`); `send_to` fails with `nanos::SendError {Full, Revoked, Stopped}` (requires [N3](22-nan.md#n3)).
-- `send_to` never waits. It fails at once when the port's message credit is exhausted, when the port is revoked or its mask lacks the operation, and when the target is `stopped`, `failed`, removed, or `stopping` other than for a restart. The message is held until the handler returns ([held effects](06-execution.md#held-effects)); a revocation after the check does not withdraw it.
+- In NaN code each failure is the variant of the operation's error enum whose name is the code's in PascalCase (`ServerStopped` for `port.server-stopped`); `send` fails with `os::SendError {Full, Revoked, Stopped}`, and passes the message to the runner through `Cx.send_to` (requires [N3](22-nan.md#n3)).
+- `send` never waits. It fails at once when the port's message credit is exhausted, when the port is revoked or its mask lacks the operation, and when the target is `stopped`, `failed`, removed, or `stopping` other than for a restart. The message is held until the handler returns ([held effects](06-execution.md#held-effects)); a revocation after the check does not withdraw it.
 - `post` waits for credit, then returns once the message is in the target's intake. It is a cancellation point ([NaN 17 §Acknowledged cancellation](https://github.com/nan-language/nan/blob/main/docs/spec/17-suspension-io.md#acknowledged-cancellation)), acknowledged at once, and so is `call` (requires [N3](22-nan.md#n3)).
 - A message to a `starting`, `running`, `hibernated` or `updating` instance, or to one restarting, waits in its intake; one to a `hibernated` instance revives it ([lifecycle](06-execution.md#lifecycle)).
 - When the runner removes a message from the intake for a handler call, it decodes the message when encoded, adds a pending reply for a request and a received-capability entry for each capability argument, and returns a one-way message's credit.
@@ -84,9 +84,9 @@ The reply is held until the handler returns, then passes to the calling task as 
 
 A **credit** bounds what one sending instance has in flight through one minted port: at most `messages` one-way messages waiting in the target's intake, and at most `calls` requests outstanding. It is `Wire.credit` for a wire, and 64 messages and 64 calls for a port a grant mints. The port to `net` an `Egress` or `Listen` grant mints has 2,112 calls: a read and a write waiting on each of the 1,024 [flows](16-network.md#egress-gate) an account may hold, and 64 more.
 
-- A one-way message counts from its release until a handler call of the target takes it; a request, from its release until its call ends.
+- A handler's one-way message counts from its `send` and a task's from its release, until a handler call of the target takes it or a trap discards it unreleased; a request counts from its release until its call ends.
 - A waiting message's memory is charged as [cells and limits](05-memory.md#cells-and-limits) and [transfers](05-memory.md#transfers) state.
-- When the message credit is exhausted, `send_to` fails with `port.full` and `post` waits; when the call credit is exhausted, `call` waits. Those waiting take the credit given back in the order they came, and fail with `port.revoked` once the port is revoked.
+- When the message credit is exhausted, `send` fails with `port.full` and `post` waits; when the call credit is exhausted, `call` waits. Those waiting take the credit given back in the order they came, and fail with `port.revoked` once the port is revoked.
 - Each incarnation of the sender starts with the full credit of its ports: what an earlier one had in flight counts against it no more.
 - Messages an instance sends itself, through `Cx.send`, `Cx.after` and its outboxes, take no credit; their entries are charged the same way, and exhaustion traps ([NaN 26 §Component context](https://github.com/nan-language/nan/blob/main/docs/spec/26-components.md#component-context)).
 

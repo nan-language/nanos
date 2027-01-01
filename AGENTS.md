@@ -27,7 +27,7 @@ Only what an agent needs to place a change correctly. The why is in ADRs.
 | `supervisor/` | The `supervisor` package: the base instance that starts the others in their order |
 | `devices/` | The `devices` package: the device protocols and `fat`'s, the records of devices and of their bindings, the `drivers` registry and the capability through which the core previews and holds bundles' contributions, the AML evaluator, partition tables, volume views and what each device has done |
 | `manager/` | The `manager` package: the `devices` instance, finding the machine's devices, binding their drivers, giving their roles and recording the drivers in the tree, and the sources of the `drivers` entries admitted bundles contribute |
-| `drivers/` | The `drivers` package: one module per driver family, each contributing its `drivers` entries, and `dma`, the buffers drivers hand their devices |
+| `drivers/` | The `drivers` package: one module per driver family, each contributing its `drivers` entries, `dma`, the buffers drivers hand their devices, and `vectors`, how they take their interrupts |
 | `fat/` | The `fat` package: the boot volume's file system |
 | `store/` | The `store` package: the store's engine, its log, index trees, item table, blob cache and keyring, the in-memory volume its tests run on, and in `service/` the `store` instance, its protocol, Views and mappings |
 | `net/` | The `net` package: the network stack with its wire formats, address configuration, DNS, TCP and flows, the `Egress` and `Listen` gates, `/sys/config/net`, `/live/net` and the `net` instance |
