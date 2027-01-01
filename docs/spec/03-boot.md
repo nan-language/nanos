@@ -16,6 +16,7 @@ The **boot volume** is the FAT EFI system partition holding the loader, the gene
 | `/nanos/store.img` | the store, on a machine without a store partition ([12-store-format](12-store-format.md#placement)) | `devices`, through `fat` ([15-devices](15-devices.md#volumes-and-roles)) |
 | `/kernel.elf`, `/kernel.nlif` | the kernel image of a development boot and its interface file | `nan run` |
 | `/keyring.nbun` | the `keyring` bundle, which runs [`keys`](20-base.md#keys) | `nan run` |
+| `/genesis` | the [genesis record](13-tree.md#genesis) of a development boot's kernel image | `nan run` |
 | `/nan.nbun`, `/nan.ntree` | the toolchain bundle a development boot's [`nan` job](20-base.md#jobs) runs, built against `/kernel.nlif`, and its tree hash | `nan run` |
 
 An installer writes the loader, one generation, and a boot record holding that generation in slot A as `good` and as recovery generation. At run time only the [base instance](20-base.md#boot) `boot` changes the boot volume, `/nanos/store.img` excepted; it mirrors the boot record in `/sys/boot` ([13-tree](13-tree.md#sys)).
@@ -128,7 +129,7 @@ Each failure prints the line `loader: <code> generation <n>` on the firmware con
     4. read `kernel.elf`, `genesis` and `keyring.nbun` (`boot.file-unreadable`) into a 64 MiB file heap the loader takes at the top of the highest range of free memory below 4 GiB that holds it (`boot.too-large`) and compare their blob ids with the manifest's (`boot.hash-mismatch`);
     5. validate the kernel image: an ELF64 executable for the architecture, with disjoint loadable segments inside the file and, on x86_64, a `XEN_ELFNOTE_PHYS32_ENTRY` note ([NaN 27 §Images](https://github.com/nan-language/nan/blob/main/docs/spec/27-program-model.md#images)) (`boot.image-malformed`), whose physical ranges lie in usable memory of the current memory map (`boot.placement`, requires [N31](22-nan.md#n31)).
 
-    The `dev` candidate takes only sub-steps 4, for `/kernel.elf` alone, and 5. A failing candidate enters the handoff record's failures, up to four, and its slot becomes `bad` unless its code is `boot.manifest-unreadable`, `boot.file-unreadable` or `boot.loader-too-old`. With no candidate left, the loader prints `boot.none-bootable` and stops.
+    The `dev` candidate takes only sub-steps 4, for `/kernel.elf` and, when the boot volume holds it, `/genesis`, whose blob ids nothing states, and 5. A failing candidate enters the handoff record's failures, up to four, and its slot becomes `bad` unless its code is `boot.manifest-unreadable`, `boot.file-unreadable` or `boot.loader-too-old`. With no candidate left, the loader prints `boot.none-bootable` and stops.
 5. **Raise the floor.** In `normal` mode, the loader clears any floor request; a request above the floor, at most the booting generation and equal to the generation of a `good` slot becomes the [floor](#floor-and-owner-key-storage), and any other leaves the floor unchanged.
 6. **Write the record**: the boot counter plus 1, `next once` cleared, the tries of the booting `trial` slot minus 1, the `bad` states of steps 3 and 4, and the handled requests cleared. A failed write prints `boot.record-unwritable`; the loader then abandons a `trial` candidate for the next candidate not in `trial` mode, from step 4, and boots any other with the handoff flag `record written` clear.
 7. **Measure** the candidate on a machine with `tpm` ([Measurement](#measurement)).
@@ -215,7 +216,7 @@ The **handoff block** is a range of pages below 4 GiB, in usable memory outside 
 ## Development loader
 
 - A development loader is built with the `loader` package's `DEVELOPMENT` constant set to true. Its `/kernel.elf` candidate boots unverified, in `dev` mode, as generation 0. A production loader never boots a kernel image without a verifying manifest.
-- A development boot has no manifest. Its kernel commits the genesis record its image holds ([13-tree](13-tree.md#genesis)).
+- A development boot has no manifest. Its kernel commits the genesis record of `/genesis` when that names the running image, else the one its image holds ([13-tree](13-tree.md#genesis)).
 - A development loader passes the kernel `/keyring.nbun`, and `/nan.nbun` with `/nan.ntree`, the toolchain of the [`nan` job](20-base.md#jobs), each the boot volume holds as the module named by its file name.
 - Flag 0 of the handoff record and `/live/security` mark a development loader. A vendor must not sign a development loader for secure boot.
 

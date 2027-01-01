@@ -1,0 +1,323 @@
+//! Inverses: the steps that take a plan back, from what the history holds of its apply: the reverts of its span commits and of the commits its cause led others to make, newest first, then the rollback of the generation it installed while that one runs.
+
+/// The plan an `undo` names: its hash as the operand writes it, and the trail of its apply when the link keeps it.
+struct Undone {
+    name: text::String
+    trail: Option[Trail]
+} Undone
+
+/// What tells the commits of a plan's apply from others: the plan's hash, the cause they carry, and the first of its span commits, `None` when only the history tells of it.
+struct Trail derives Copy {
+    plan: ident::HashValue
+    cause: ident::Cause
+    since: Option[ident::CommitId]
+} Trail
+
+/// What the history holds of an apply, each newest first: the commits a revert takes back, those writing the boot record, and the request keys its commits were made under, `spanned` that of its latest span commit to take back.
+struct Followed {
+    reverted: mem::List[ident::CommitId]
+    mirrored: mem::List[ident::CommitId]
+    keys: mem::List[text::String]
+    spanned: Option[text::String]
+} Followed
+
+/// What a commit wrote, as an undo tells it: the boot record, nodes a revert restores, or neither.
+enum Wrote derives Copy, Eq {
+    Boot
+    Nodes
+    Neither
+} Wrote
+
+/// Makes the steps of `asked`, the inverse plan of an undo, those of the plan `undone` when it names one, with the `restore-checkpoint` steps of the instances they move back to an earlier bundle, giving the records the plan prints beside its own: a `dropped` record per commit such a step drops, and an `irreversible` one per delivered outbox entry of the plan.
+fn inverted(
+    mut asked: Planning,
+    undone: Option[Undone],
+    tree: store::service::View,
+    admitting: os::Port[admission::Admitting],
+    alloc: mem::Alloc,
+    ) -> Result[mem::List[Record], Failure] fails task::Cancelled uses wait {
+    var delivered = mem::List[Record].empty(alloc)
+    match undone {
+        Some(named) => {
+            let line = match first attempt await reached_branch(tree, branch: asked.options.branch.as_str(), alloc) {
+                Ok(view) => view
+                Err(store::service::ViewError.Cancelled(cancelled)) => fail cancelled
+                Err(failed) => return Err(Failure.of(failed.code().as_str(), subject: asked.options.branch.as_str(), alloc))
+            }
+            let trail = match named.trail {
+                Some(known) => known
+                None => match try await trail_in(line, name: named.name.as_str(), alloc) {
+                    Some(found) => found
+                    None => return Err(Failure.of("request.unknown-name", subject: named.name.as_str(), alloc).expecting("a commit, or a plan the history holds the commits of", found: named.name.as_str(), alloc))
+                }
+            }
+            match try await inverse_steps(trail, name: named.name.as_str(), line, branch: asked.options.branch.as_str(), tree, alloc) {
+                Ok(steps) => {
+                    asked.steps = steps
+                }
+                Err(failure) => return Err(take failure)
+            }
+            delivered = try await irreversible_records(tree, plan: trail.plan, alloc)
+        }
+        None => {
+        }
+    }
+    var records = match try await rolled_back(mut asked, tree, admitting, alloc) {
+        Ok(dropping) => dropping
+        Err(failure) => return Err(take failure)
+    }
+    for record in take delivered {
+        mut records.push(take record)
+    }
+    return Ok(take records)
+} inverted
+
+/// The steps of the inverse of the plan `name` applied as `trail` tells on the branch `branch`, whose View is `line`: `store.thinned` once the history no longer holds each of its span commits, and `request.invalid-operand` when it changed nothing.
+fn inverse_steps(
+    trail: Trail,
+    name: Str,
+    line: store::service::View,
+    branch: Str,
+    tree: store::service::View,
+    alloc: mem::Alloc,
+    ) -> Result[mem::List[Written], Failure] fails task::Cancelled uses wait {
+    let followed = try await followed_from(trail, line, branch, alloc)
+    if not holds_spans(followed, alloc) {
+        return Err(Failure.of("store.thinned", subject: name, alloc).expecting("a plan the history holds each span commit of", found: name, alloc))
+    }
+    var texts = mem::List[text::String].empty(alloc)
+    for commit in followed.reverted {
+        mut texts.push(revert_text(commit, alloc))
+    }
+    if try await installed_runs(followed.mirrored, tree, alloc) {
+        mut texts.push(text::String.of("call boot rollback()", alloc))
+    }
+    if texts.len() == 0 {
+        return Err(operand_failure(name, expected: "a commit, or a plan that changed a node", alloc))
+    }
+    if texts.len() > MOST_STEPS {
+        return Err(Failure.of("request.too-large", subject: name, alloc).expecting("at most 256 steps", found: "more", alloc))
+    }
+    var steps = mem::List[Written].empty(alloc)
+    for text in texts {
+        match step_of(text.as_str(), alloc) {
+            Ok(written) => mut steps.push(take written)
+            Err(failure) => return Err(take failure)
+        }
+    }
+    return Ok(take steps)
+} inverse_steps
+
+/// The step reverting `commit`.
+fn revert_text(commit: ident::CommitId, alloc: mem::Alloc) -> text::String {
+    var text = text::String.of("revert ", alloc)
+    mut text.write(Dyn[Render].view(commit), budget: 32)
+    return text
+} revert_text
+
+/// The trail of the plan `name` names, as the latest commit of `line` carrying its hash tells it.
+fn trail_in(line: store::service::View, name: Str, alloc: mem::Alloc) -> Option[Trail] fails task::Cancelled uses wait {
+    let Some(named) = ident::HashText.parse(name) else {
+        return None
+    }
+    var before: Option[ident::CommitId] = None
+    loop {
+        let page = try await commits_before(line, before, alloc)
+        if page.len() == 0 {
+            return None
+        }
+        for meta in page {
+            match meta.plan {
+                Some(plan) => {
+                    if named.names(plan) {
+                        return Some(Trail(plan: plan, cause: meta.cause, since: None))
+                    }
+                }
+                None => {
+                }
+            }
+            before = Some(meta.number)
+        }
+    }
+} trail_in
+
+/// The commits of `line` before the commit `before`, its latest without one, newest first, at most `HISTORY_COMMITS`.
+fn commits_before(line: store::service::View, before: Option[ident::CommitId], alloc: mem::Alloc) -> mem::List[store::CommitMeta] fails task::Cancelled uses wait {
+    return match first attempt await line.history(ident::Path(text: text::String.of("/", alloc)), before, limit: HISTORY_COMMITS, alloc) {
+        Ok(found) => found
+        Err(store::service::ViewError.Cancelled(cancelled)) => fail cancelled
+        Err(_) => mem::List.empty(alloc)
+    }
+} commits_before
+
+/// What the history of `line`, the View of the branch `branch`, holds of the apply of the trail `trail`.
+fn followed_from(trail: Trail, line: store::service::View, branch: Str, alloc: mem::Alloc) -> Followed fails task::Cancelled uses wait {
+    var followed = Followed(reverted: mem::List.empty(alloc), mirrored: mem::List.empty(alloc), keys: mem::List.empty(alloc), spanned: None)
+    let since = trail.since.value_or(ident::CommitId(number: 0))
+    var before: Option[ident::CommitId] = None
+    loop {
+        let page = try await commits_before(line, before, alloc)
+        if page.len() == 0 {
+            return followed
+        }
+        for meta in page {
+            if meta.number < since {
+                return followed
+            }
+            before = Some(meta.number)
+            if meta.plan == Some(trail.plan) or meta.cause == trail.cause {
+                let wrote = try await wrote_by(meta, line, branch, alloc)
+                mut followed.add(meta, wrote, by_plan: meta.plan == Some(trail.plan), alloc)
+            }
+        }
+    }
+} followed_from
+
+/// Notes the commit `meta`, made by the plan itself when `by_plan`, and `wrote`, what it wrote.
+fn Followed.add(
+    mut self,
+    meta: store::CommitMeta,
+    wrote: Wrote,
+    by_plan: bool,
+    alloc: mem::Alloc,
+    ) {
+    match wrote {
+        Wrote.Boot => mut self.mirrored.push(meta.number)
+        Wrote.Nodes => mut self.reverted.push(meta.number)
+        Wrote.Neither => {
+        }
+    }
+    if not by_plan {
+        return
+    }
+    match meta.key {
+        Some(key) => {
+            if wrote == Wrote.Nodes and self.spanned.is_none() {
+                self.spanned = Some(text::String.of(key.as_str(), alloc))
+            }
+            mut self.keys.push(text::String.of(key.as_str(), alloc))
+        }
+        None => {
+        }
+    }
+} Followed.add
+
+/// What the commit `meta` of the branch `branch`, whose View is `line`, wrote: the records the link keeps of plans and those of approvals are none of the nodes a revert restores.
+fn wrote_by(meta: store::CommitMeta, line: store::service::View, branch: Str, alloc: mem::Alloc) -> Wrote fails task::Cancelled uses wait {
+    let Some(parent) = meta.parents.get(0) else {
+        return Wrote.Nodes
+    }
+    let from = store::Point.Commit(branch: text::String.of(branch, alloc), commit: parent)
+    let to = store::Point.Commit(branch: text::String.of(branch, alloc), commit: meta.number)
+    let edits = match first attempt await line.diff(from: take from, take to, path: ident::Path(text: text::String.of("/", alloc)), alloc) {
+        Ok(found) => found
+        Err(store::service::ViewError.Cancelled(cancelled)) => fail cancelled
+        Err(_) => return Wrote.Nodes
+    }
+    return wrote_at(edits)
+} wrote_by
+
+/// What a commit of the edits `edits` wrote.
+fn wrote_at(edits: mem::List[store::Edit]) -> Wrote {
+    var wrote = Wrote.Neither
+    for edit in edits {
+        let path = edit.path.text.as_str()
+        if path_below(path, prefix: "/sys/boot") {
+            return Wrote.Boot
+        }
+        if not kept_of_plans(path) and not path_below(path, prefix: "/sys/approvals") {
+            wrote = Wrote.Nodes
+        }
+    }
+    return wrote
+} wrote_at
+
+/// Whether `followed` holds the commit of each span of its apply up to the latest one to take back, whose request key ends in `.` and the span's number.
+fn holds_spans(followed: Followed, alloc: mem::Alloc) -> bool {
+    let Some(latest) = followed.spanned else {
+        return true
+    }
+    let key = latest.as_str()
+    let Some(dot) = last_dot(key) else {
+        return true
+    }
+    let spans = number_of(part_of(key, start: dot + 1, end: key.byte_len(), alloc).as_str()).value_or(1)
+    for span in 1..<spans {
+        var earlier = part_of(key, start: 0, end: dot + 1, alloc)
+        mut earlier.write(Dyn[Render].view(span), budget: 24)
+        if followed.keys.position(fn(each: text::String) => each == earlier).is_none() {
+            return false
+        }
+    }
+    return true
+} holds_spans
+
+/// Where the last `.` of `text` lies.
+fn last_dot(text: Str) -> Option[usize] {
+    var found: Option[usize] = None
+    let bytes = text.as_bytes()
+    for at in 0..<bytes.len() {
+        if bytes[at] == b'.' {
+            found = Some(at)
+        }
+    }
+    return found
+} last_dot
+
+/// Whether the running generation is one that a commit of `mirrored` recorded in the boot record first.
+fn installed_runs(mirrored: mem::List[ident::CommitId], tree: store::service::View, alloc: mem::Alloc) -> bool fails task::Cancelled uses wait {
+    if mirrored.len() == 0 {
+        return false
+    }
+    let Some(state) = try await Records[bootfmt::BootState].at(tree, path: "/sys/boot", alloc) else {
+        return false
+    }
+    let Some(live) = try await Records[os::LiveBoot].at(tree, path: "/live/boot", alloc) else {
+        return false
+    }
+    for generation in state.generations {
+        if generation.number == live.generation and mirrored.position(fn(each: ident::CommitId) => each == generation.base).is_some() {
+            return true
+        }
+    }
+    return false
+} installed_runs
+
+/// An edit of each path of `paths`, separated by spaces.
+fn edits_at(paths: Str, alloc: mem::Alloc) -> mem::List[store::Edit] {
+    var edits = mem::List[store::Edit].empty(alloc)
+    for path in take split_outside(paths, separator: b' ', alloc) {
+        mut edits.push(store::Edit(path: ident::Path(text: take path), change: store::Change.Changed, from: None, to: None, fields: mem::List.empty(alloc), origins: mem::List.empty(alloc)))
+    }
+    return edits
+} edits_at
+
+test an_undo_reverts_the_commits_that_wrote_nodes_and_not_the_records_of_plans for wrote_at {
+    let alloc = testing::world().alloc
+    let bookkeeping = wrote_at(edits_at("/sys/plans/p /sys/approvals/a3 /sys/outbox/o", alloc))
+    let mixed = wrote_at(edits_at("/sys/plans/p /data/box/one", alloc))
+    let booted = wrote_at(edits_at("/data/box/one /sys/boot", alloc))
+    expect bookkeeping == Wrote.Neither and mixed == Wrote.Nodes and booted == Wrote.Boot
+} an_undo_reverts_the_commits_that_wrote_nodes_and_not_the_records_of_plans
+
+/// What the history holds of an apply whose span commits have the numbers `spans`, separated by spaces, newest first.
+fn apply_of(spans: Str, alloc: mem::Alloc) -> Followed {
+    var followed = Followed(reverted: mem::List.empty(alloc), mirrored: mem::List.empty(alloc), keys: mem::List.empty(alloc), spanned: None)
+    for span in take split_outside(spans, separator: b' ', alloc) {
+        var key = text::String.of("s1.4.", alloc)
+        mut key.append(span.as_str())
+        mut followed.keys.push(text::String.of(key.as_str(), alloc))
+        if followed.spanned.is_none() {
+            followed.spanned = Some(take key)
+        }
+    }
+    return followed
+} apply_of
+
+test a_plan_with_a_thinned_span_commit_has_no_inverse for holds_spans {
+    let alloc = testing::world().alloc
+    let whole = holds_spans(apply_of("3 2 1", alloc), alloc)
+    let thinned = holds_spans(apply_of("3 1", alloc), alloc)
+    let unwritten = holds_spans(apply_of("", alloc), alloc)
+    expect whole and not thinned and unwritten
+} a_plan_with_a_thinned_span_commit_has_no_inverse

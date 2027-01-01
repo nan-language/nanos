@@ -470,7 +470,7 @@ A **signature** over an object is the Ed25519 signature (RFC 8032, pure Ed25519,
 ## Text forms of binary values
 
 - A response writes a hash in NaN's short form (18 characters), or in its full form (55 characters) when the request asks for full forms ([18-link](18-link.md#responses)). Every text format holds full forms; records, files and signed bytes hold the 33 bytes.
-- A request may write a hash in either form. A short form denotes the hash whose short form it is, among the hashes of the kind its operand expects that the session's capabilities reach. A short form matching none or several of them fails as an unknown or an ambiguous name ([18-link](18-link.md#errors-and-fixes)), the error listing the full forms that match.
+- A request may write a hash in either form. A short form denotes the hash whose short form it is, among the hashes of the kind its operand expects that the session's capabilities reach: in the value of a [step](14-changes.md#steps), those the node it writes holds, that node's own and the code hashes of the admitted bundles. A short form matching none or several of them fails as an unknown or an ambiguous name ([18-link](18-link.md#errors-and-fixes)), the error listing the full forms that match.
 - No signature, approval, record or file holds a short form.
 - A signature (64 bytes) and a public key (32 bytes) are written as NaN's checksummed base32 of their bytes, 105 and 54 characters long.
 
@@ -573,7 +573,7 @@ MODEL_NAME = ( "a" .. "z" | "0" .. "9" ) ( "a" .. "z" | "0" .. "9" | "." | "_" |
 | cause | `c<b>.<n>` | `Cause` | a machine | the core ([17-observability](17-observability.md#causes)) |
 | request | 1 to 32 letters, digits, `_` and `-` | `RequestId` | a connection's pending requests | the client ([18-link](18-link.md#requests)) |
 | approval | `a<n>` | `ApprovalId` | a store | `policy` ([19-oversight](19-oversight.md#approvals)) |
-| plan | the short form of its plan hash | `HashValue` | the plans a session previewed | [14-changes](14-changes.md#preview) |
+| plan | its plan hash | `HashValue` | the plans `link` keeps and, for `undo`, those whose commits the history retains | [14-changes](14-changes.md#preview) |
 | cursor | `e<n>` | `Cursor` | a stream | the stream's writer ([11-store](11-store.md#streams)) |
 | fault | `f<n>` | `u64` | a machine | `journal`: the sequence number of the fault's record in `/journal/faults` ([17-observability](17-observability.md#the-journal-and-its-streams)) |
 | session | `s<n>` or `s<b>.<n>` | `SessionId` | a machine | `link` ([18-link](18-link.md#connections-and-sessions)) |
@@ -653,8 +653,8 @@ The **canonical rendering** of a value is the text the link writes for it in rec
 
 - A type's name is the last segment of its canonical path; generic arguments never appear.
 - A record of the tree renders by the type its node declares ([11-store](11-store.md#declared-types-and-validity)).
-- An operand written in the canonical rendering of its type decodes to the value it renders (requires [N20](22-nan.md#n20)). The link renders and decodes values of types it does not hold through the type descriptions and decoders the declaring bundle exports (requires [N20](22-nan.md#n20)).
-- In JSON output ([18-link](18-link.md#responses)), a value of a type of [Types](#types) is a JSON string holding its rendering.
+- An operand written in the canonical rendering of its type decodes to the value it renders (requires [N20](22-nan.md#n20)). The link renders and decodes values of the types admitted bundles declare by the schema trees and names of nodes the store's [schema registry](11-store.md#declared-types-and-validity) keeps (requires [N20](22-nan.md#n20)); inside them, as in the arguments of a call, a value of a type of [Types](#types) is in the form of its encoding, `Moniker(text: "app.mail")`.
+- In JSON ([18-link](18-link.md#responses)), a value of a type of [Types](#types) is a string holding its rendering; an operand may give its encoding instead.
 
 ```text
 Manifest(generation: 7, kernel: ahocrmymkorvfrrdcb, genesis: ag52ibmj4vmfqiamgr, min_loader: 3, store_format: 1, signer: vendor.nanos)

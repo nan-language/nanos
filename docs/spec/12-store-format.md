@@ -192,6 +192,8 @@ Entries fill the node from its end downwards. A leaf entry is a key length (2 by
 | 18 due | time (8) ‖ tree (1) ‖ node key | empty; the node expires at that time, or is a stream whose oldest entries pass its `max_age_s` then. With tree 0, dir id 0 and a request key's catalog key as the name, the time that key is forgotten |
 | 19 request order | `0x01` ‖ session boot (8) ‖ session number (8) ‖ commit (8), or for a commit no session makes `0x00` ‖ principal ‖ `0x00` ‖ commit (8) | the catalog key of the request key |
 | 20 loose map | map number (8) | the 32-byte digest of the map's blob, or empty for a map without one; the map is that of a draft, or of a blob no node names |
+| 21 node names | schema hash (33) ‖ type path ‖ `0x00` ‖ part (2) | up to 3,072 bytes of the wire encoding of the names of the nodes of the type's schema tree, a `mem::List[NodeName]`, whose last part alone is shorter; kept for good |
+| 22 turn | tree (1) ‖ node key ‖ `0x00` ‖ commit (8) | empty; the commit made the dir or took the node away, so that the paths through it name other nodes before |
 
 A commit entry keeps `record`, the commit record, while the commit is retained without a tree of its own, and `tree`, the versioned tree's top node, for a flush commit. The `Branch`, `CommitMeta` and `Pin` records are those of [11-store.md](11-store.md).
 

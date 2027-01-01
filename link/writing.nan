@@ -1,0 +1,314 @@
+//! The writes of `write` steps: the record, blob or field one replaces, or the node one makes, and the value it writes by its type.
+
+/// What a `write` replaces: a node, or the field `field` of it unless that is empty.
+struct Replaced {
+    node: store::Node
+    field: text::String
+} Replaced
+
+/// What a `write` to `target` replaces: the node there, or the field of the record at the longest prefix of `target` ending before a `.` of its last segment; `None` when neither exists.
+fn replaced_by(target: Str, view: store::service::View, alloc: mem::Alloc) -> Result[Option[Replaced], Failure] fails task::Cancelled uses wait {
+    let segment_start = match last_slash(target) {
+        Some(at) => at + 1
+        None => 0
+    }
+    var at = target.byte_len()
+    loop {
+        match try await node_at(view, path: part_of(target, start: 0, end: at, alloc).as_str(), alloc) {
+            Ok(Some(node)) => {
+                if at == target.byte_len() or node.kind == store::NodeKind.Record {
+                    return Ok(Some(Replaced(node: take node, field: part_of(target, start: at + 1, end: target.byte_len(), alloc))))
+                }
+            }
+            Ok(None) => {
+            }
+            Err(failure) => return Err(take failure)
+        }
+        while at > segment_start {
+            at -= 1
+            if target.as_bytes()[at] == b'.' {
+                break
+            }
+        }
+        if at <= segment_start {
+            return Ok(None)
+        }
+    }
+} replaced_by
+
+/// `write <target> <value>`: the record or blob at `target`; else a field of the record at the longest prefix of `target` ending before a `.` of its last segment, when that record has it; else a new node at `target`. The plan of `principal` writes `value`, a construction literal or JSON when `json`.
+fn made_write(
+    target: Str,
+    value: Str,
+    view: store::service::View,
+    principal: ident::Principal,
+    json: bool,
+    alloc: mem::Alloc,
+    ) -> Result[Made, Failure] fails task::Cancelled uses wait {
+    let Replaced(node: node, field: field) = match try await replaced_by(target, view, alloc) {
+        Ok(Some(replaced)) => replaced
+        Ok(None) => return try await new_write(target, value, view, principal, json, alloc)
+        Err(failure) => return Err(take failure)
+    }
+    var types = Types.none(alloc)
+    try await mut types.meet(view, type: node.declared, alloc)
+    let text = value_over(node, field: field.as_str(), value, principal, json, alloc)
+    if field.byte_len() == 0 {
+        return whole_write(node, value: text.as_str(), types, json, alloc)
+    }
+    return match field_write(node, field: field.as_str(), value: text.as_str(), types, json, alloc) {
+        Ok(Some(made)) => Ok(take made)
+        Ok(None) => match try await new_write(target, value, view, principal, json, alloc) {
+            Ok(made) => Ok(take made)
+            Err(_) => Err(no_field(node, field: field.as_str(), alloc))
+        }
+        Err(failure) => Err(take failure)
+    }
+} made_write
+
+/// `value`, which `principal` writes over `node`, or over its field `field` unless that is empty, with the defaults of the fields it leaves out.
+fn value_over(
+    node: store::Node,
+    field: Str,
+    value: Str,
+    principal: ident::Principal,
+    json: bool,
+    alloc: mem::Alloc,
+    ) -> text::String {
+    return match node.declared {
+        Some(declared) => defaulted(declared.name.as_str(), field, text: value, principal, json, alloc)
+        None => text::String.of(value, alloc)
+    }
+} value_over
+
+/// The write replacing the record, whose type `types` met, or the blob `node` with `value`.
+fn whole_write(
+    node: store::Node,
+    value: Str,
+    types: Types,
+    json: bool,
+    alloc: mem::Alloc,
+    ) -> Result[Made, Failure] {
+    let path = node.path.text.as_str()
+    if node.kind == store::NodeKind.Blob {
+        let Some(hash) = blob_of(value) else {
+            return Err(Failure.of("schema.mismatch", subject: path, alloc).expecting("the id of a blob the store holds", found: value, alloc))
+        }
+        return Ok(made_put(node.path, value: store::Value.Blob(hash), version: node.version, alloc))
+    }
+    if node.kind != store::NodeKind.Record {
+        return Err(Failure.of("store.kind", subject: path, alloc).expecting("a record or a blob", found: "a dir or a stream", alloc))
+    }
+    let Some(declared) = node.declared else {
+        return Err(Failure.of("schema.unknown", subject: path, alloc))
+    }
+    return match record_value(declared, decoded: types.decoded(declared, text: value, json, alloc), secret: node.secret, subject: path, alloc) {
+        Ok(written) => Ok(made_put(node.path, value: take written, version: node.version, alloc))
+        Err(failure) => Err(take failure)
+    }
+} whole_write
+
+/// The failure of a write to `field`, which the record `node` does not have.
+fn no_field(node: store::Node, field: Str, alloc: mem::Alloc) -> Failure {
+    var expected = text::String.of("a field of ", alloc)
+    match node.declared {
+        Some(declared) => mut expected.append(declared.name.as_str())
+        None => mut expected.append(node.path.text.as_str())
+    }
+    return operand_failure(field, expected: expected.as_str(), alloc)
+} no_field
+
+/// The write replacing the field `field` of the record `node`, whose type `types` met, with `value`; `None` when the record has no such field.
+fn field_write(
+    node: store::Node,
+    field: Str,
+    value: Str,
+    types: Types,
+    json: bool,
+    alloc: mem::Alloc,
+    ) -> Result[Option[Made], Failure] {
+    let path = node.path.text.as_str()
+    let Some(declared) = node.declared else {
+        return Err(Failure.of("schema.unknown", subject: path, alloc))
+    }
+    let Some(raw) = node.value else {
+        return Err(Failure.of("schema.unknown", subject: path, alloc))
+    }
+    let Some(outcome) = types.rewritten(declared, raw: raw.view(), field, text: value, json, alloc) else {
+        return Ok(None)
+    }
+    return match record_value(declared, decoded: take outcome, secret: node.secret, subject: path, alloc) {
+        Ok(written) => Ok(Some(made_put(node.path, value: take written, version: node.version, alloc).copying(node.origins)))
+        Err(failure) => Err(take failure)
+    }
+} field_write
+
+/// The write creating the node at `target`: a blob when `value` names one, else a record of the type its dir declares for its children, or of the type its construction literal names.
+fn new_write(
+    target: Str,
+    value: Str,
+    view: store::service::View,
+    principal: ident::Principal,
+    json: bool,
+    alloc: mem::Alloc,
+    ) -> Result[Made, Failure] fails task::Cancelled uses wait {
+    let Some(path) = path_of(target, alloc) else {
+        return Err(operand_failure(target, expected: "a path", alloc))
+    }
+    let absent = ident::CommitId(number: 0)
+    match blob_of(value) {
+        Some(hash) => return Ok(made_put(path, value: store::Value.Blob(hash), version: absent, alloc))
+        None => {
+        }
+    }
+    let parent = match last_slash(target) {
+        Some(at) => part_of(target, start: 0, end: at, alloc)
+        None => text::String.empty(alloc)
+    }
+    var element = match try await element_type(view, path: parent.as_str(), alloc) {
+        Ok(declared) => declared
+        Err(failure) => return Err(take failure)
+    }
+    if element.is_none() and not json {
+        element = match try await type_named(view, name: part_of(value, start: 0, end: name_at_head(value).end, alloc).as_str(), alloc) {
+            Ok(found) => found
+            Err(failure) => return Err(take failure)
+        }
+    }
+    let Some(type) = element else {
+        return Err(Failure.of("schema.unknown", subject: target, alloc).expecting("a value whose type its dir declares or its construction literal names", found: value, alloc))
+    }
+    var types = Types.none(alloc)
+    try await mut types.learn(view, type, alloc)
+    return match record_value(type, decoded: types.decoded(type, text: defaulted(type.name.as_str(), field: "", text: value, principal, json, alloc).as_str(), json, alloc), secret: false, subject: target, alloc) {
+        Ok(record) => Ok(made_put(path, value: take record, version: absent, alloc))
+        Err(failure) => Err(take failure)
+    }
+} new_write
+
+/// The type the dir at `path` declares for its record children, `None` when it declares none or does not exist.
+fn element_type(view: store::service::View, path: Str, alloc: mem::Alloc) -> Result[Option[store::TypeRef], Failure] fails task::Cancelled uses wait {
+    if path.byte_len() == 0 {
+        return Ok(None)
+    }
+    let dir = match try await node_at(view, path, alloc) {
+        Ok(Some(found)) => found
+        Ok(None) => return Ok(None)
+        Err(failure) => return Err(take failure)
+    }
+    return match dir.declaration {
+        Some(store::Declaration.Dir(declared)) => match declared.element {
+            Some(element) => match element.type {
+                Some(type) => Ok(Some(store::TypeRef(name: text::String.of(type.name.as_str(), alloc), schema: type.schema)))
+                None => Ok(None)
+            }
+            None => Ok(None)
+        }
+        else => Ok(None)
+    }
+} element_type
+
+/// The record value of the type `type` that `decoded` gives, sealed when `secret`: `schema.invalid` naming the decoder's error for text that is no value of it.
+fn record_value(
+    type: store::TypeRef,
+    take decoded: Decoded,
+    secret: bool,
+    subject: Str,
+    alloc: mem::Alloc,
+    ) -> Result[store::Value, Failure] {
+    let name = type.name.as_str()
+    return match decoded {
+        Decoded.Bytes(bytes: bytes, schema: schema) => Ok(store::Value.Record(type: store::TypeRef.of(name, schema, alloc), bytes: take bytes, secret: secret))
+        Decoded.Invalid(error) => Err(invalid(subject, type: name, error, alloc))
+        Decoded.Unknown => Err(Failure.of("schema.unknown", subject, alloc).expecting("a type the link holds or an admitted bundle declares", found: name, alloc))
+    }
+} record_value
+
+/// The blob a value names by its full hash.
+fn blob_of(value: Str) -> Option[ident::HashValue] {
+    return match ident::HashText.parse(value) {
+        Some(ident::HashText.Full(hash)) => Some(hash)
+        else => None
+    }
+} blob_of
+
+test field_writes_replace_one_field_of_a_record_under_its_origin_labels for field_write {
+    let alloc = testing::world().alloc
+    var bytes = mem::Bytes.empty(alloc)
+    mem::wire::Codec[LinkConfig].encode(LinkConfig.default_of(), out: mut bytes)
+    var node = record_node("/sys/config/link", type: "link::LinkConfig", value: take bytes, version: 1, alloc)
+    mut node.origins.push(ident::OriginLabel(text: text::Fixed[260].of("net.192.0.2.7")))
+    let types = Types.none(alloc)
+    let Ok(Some(made)) = field_write(node, field: "plans.health_s", value: "5", types, json: false, alloc) else {
+        expect false
+        return
+    }
+    let Made(writes: writes, reads: reads, origins: origins, starts: _, grants: _, takes: _) = made
+    expect writes.len() == 1 and reads.len() == 1 and reads[0].commit == ident::CommitId(number: 1) and origins.len() == 1
+    var config: Option[LinkConfig] = None
+    for write in take writes {
+        let store::Write.Put(path: _, value: store::Value.Record(type: _, bytes: written, secret: _)) = write else {
+            continue
+        }
+        config = match attempt mem::wire::Codec[LinkConfig].decode(Untrusted.of(written.view()), alloc) {
+            Ok(decoded) => Some(decoded)
+            Err(_) => None
+        }
+    }
+    let Some(written_config) = config else {
+        expect false
+        return
+    }
+    expect written_config.plans.health_s == 5 and written_config.pending_ms == 100
+    let lacking = match field_write(node, field: "plans.unknown", value: "5", types, json: false, alloc) {
+        Ok(None) => true
+        else => false
+    }
+    let rejected = field_write(node, field: "pending_ms", value: "\"soon\"", types, json: false, alloc)
+    expect lacking and rejected.is_err()
+} field_writes_replace_one_field_of_a_record_under_its_origin_labels
+
+/// The specification the write of `value` over the field `field` of the record `node` puts, `None` when it is refused.
+fn respecified_by(
+    node: store::Node,
+    field: Str,
+    value: Str,
+    json: bool,
+    alloc: mem::Alloc,
+    ) -> Option[os::InstanceSpec] {
+    let Ok(Some(made)) = field_write(node, field, value, types: Types.none(alloc), json, alloc) else {
+        return None
+    }
+    for write in made.writes {
+        match write {
+            store::Write.Put(path: _, value: store::Value.Record(type: _, bytes: bytes, secret: _)) => {
+                return match attempt mem::wire::Codec[os::InstanceSpec].decode(Untrusted.of(bytes.view()), alloc) {
+                    Ok(spec) => Some(take spec)
+                    Err(_) => None
+                }
+            }
+            else => {
+            }
+        }
+    }
+    return None
+} respecified_by
+
+test a_field_is_written_beside_the_hashes_its_record_holds for field_write {
+    let alloc = testing::world().alloc
+    let bundle = ident::HashValue.of_content(b"bundle")
+    let spec = os::InstanceSpec.of(principal: ident::Principal(text: text::Fixed[64].of("system")), bundle, component: "clock::Timekeeper", alloc)
+    var bytes = mem::Bytes.empty(alloc)
+    mem::wire::Codec[os::InstanceSpec].encode(spec, out: mut bytes)
+    let node = record_node("/sys/instances/clock", type: "os::InstanceSpec", value: take bytes, version: 1, alloc)
+    let Some(literal) = respecified_by(node, field: "lazy", value: "true", json: false, alloc) else {
+        expect false
+        return
+    }
+    expect literal.lazy and literal.bundle == bundle
+    let Some(object) = respecified_by(node, field: "stopped", value: "true", json: true, alloc) else {
+        expect false
+        return
+    }
+    expect object.stopped and object.bundle == bundle
+} a_field_is_written_beside_the_hashes_its_record_holds

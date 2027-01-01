@@ -241,11 +241,11 @@ ok 2 hello agent.ops: records 2
 
 ### Reading verbs
 
-- `describe` prints an item as `nan show --api` does, `api <name>, kind, hash` with its declaration, contracts and digest as continuation lines; a node's type and writers; an [instance](06-execution.md#instances)'s spec, protocol and status. `describe <code>` prints `code <code>, section`, the meaning and an example from the code catalogue the generation ships.
-- `get` prints a record as `node <path>, type, commit, hash` with its value on a continuation line; a dir as `dir <path>, entries` and an `entry <name>, kind, type, commit` per child; a blob as `blob <path>, size_bytes, blake3, origin` and a `piece <offset>, size_bytes` per 4 KiB, enveloped, as text when UTF-8 and else as base64; a stream as `stream <path>, count, first, last`; a `/live` node as `node` without [commit](11-store.md#transactions) ([/live](13-tree.md#live)). `--at` reads at a commit or [branch](11-store.md#branches).
+- `describe` prints an item as `nan show --api` does, `api <name>, kind, hash` with its documentation, declaration, contracts and digest as continuation lines, then each function declared on it; a node's type and writers; an [instance](06-execution.md#instances)'s spec, protocol and status. An item is named by its canonical path or its last segment, and the [interfaces](10-code.md#admission-record) of the admitted bundles describe it, those of the base bundle before the others'; what an installed bundle declares prints in an envelope when a label of its blob [marks](19-oversight.md#untrusted-content) it. `describe <code>` prints `code <code>, section`, the meaning and an example from the code catalogue the generation ships.
+- `get` prints a record as `node <path>, type, commit, hash` with its value on a continuation line, or a [secret](11-store.md#secret-records) one's `secret`, `size` and `schema` instead; a dir as `dir <path>, entries` and an `entry <name>, kind, type, commit` per child; a blob as `blob <path>, size_bytes, blake3, origin` and a `piece <offset>, size_bytes` per 4 KiB, enveloped, as text when UTF-8 and else as base64; a stream as `stream <path>, count, first, last`; a `/live` node as `node` without [commit](11-store.md#transactions) ([/live](13-tree.md#live)). `--at` reads at a commit or [branch](11-store.md#branches).
 - `find` runs a query ([queries](#queries-and-selectors)) and prints each node it finds as `get` prints it, each event as an `event` record ([pushed records](#pushed-records)), and each other record of a stream as `row <cursor>, time` with its value on a continuation line, a fault's subject being its id `f<n>`.
 - `diff` compares `<a>` and `<b>`, each a commit or a branch, under `<path>` when given: `added` and `removed` records with `+` or `-` lines and `changed` records with the differing fields, in path order.
-- `history` of a path prints a `commit #<n>, time, principal, session, plan, cause` record per commit writing under it, newest first, with its intent in an envelope; of a [moniker](02-identifiers.md#monikers), an `input <seq>, cause, sender, operation, size, hash` record per input header of its flight recorder ([flight recorders](17-observability.md#flight-recorders)); of a commit, its record and `changed` records. `--replay <seq>`, with `--bundle` and `--with-head`, replays that input ([replay](17-observability.md#replay)) and prints its report as `replay <seq>, bundle, result`, `changed` and `output` records.
+- `history` of a path prints a `commit #<n>, time, principal, session, plan, cause` record per commit writing under it, newest first, with its intent in an envelope; of a [moniker](02-identifiers.md#monikers), an `input <seq>, cause, sender, operation, size, hash` record per input header of its flight recorder ([flight recorders](17-observability.md#flight-recorders)); of a commit, its record and `changed` records. `--replay <seq>`, with `--bundle` and `--with-head`, replays that input ([replay](17-observability.md#replay)) and prints its report: a `replay <seq>, bundle, result` record, its result `returned` or `trapped` with the trap's report; a `changed field` record per field of the state that changed, with its value before and after; an `output operation, size, hash` record per message the instance sent itself, then an `output reply, size, hash` record per reply, numbered from 1.
 - `why` prints the chain from its subject back to a request as `because <role>, subject, time` records, roles `written`, `trapped`, `sent`, `read`, `planned`, `approved`, `scheduled`, `started`, `connected`, `requested`, `booted` and `unrecorded` ([causes](17-observability.md#causes)).
 - `watch` answers `watch <cursor>` and pushes the selector's matches ([pushed blocks](#pushed-records)) until `cancel <watch id>` or the end of its session.
 
@@ -332,12 +332,15 @@ field = NAME ( "." NAME )* ;
 An `error` record reports one root cause:
 
 - the header `error <code> <subject>`, the subject being the path, [moniker](02-identifiers.md#monikers) or operand at fault, or `-`;
-- `expected: ` and `found: ` lines;
-- `because <role> <subject>` lines, roles as `why` gives them;
+- `expected: ` and `found: ` lines, when they tell more than the code and the subject;
+- a `report: ` line, what the component at fault gives as the reason, in an [envelope](19-oversight.md#untrusted-content) when a label marks it;
+- `because <role> <subject>` lines, roles as `why` gives them, a commit followed by the plan it is of, `plan <hash>`, or by its principal, `principal <principal>`;
 - `fix <n> <request>` lines, each a request without its id that the link has dry-run: parsed, authorized and, for a [plan](14-changes.md#plans-and-steps), previewed without this failure;
 - `fix <n> approval <role>` followed by `+ ` lines holding the record a [principal](09-authority.md#principals) of that role signs, for a fix only a human can make.
 
-An unknown name offers at most 3 fixes, the request with each nearest candidate by edit distance. `describe <code>` explains any code.
+An unknown name offers at most 3 fixes, the request with each nearest candidate by edit distance, those of a plan's step being the instances, or the operations of its instance, at most a third of the name's length away. A plan that [ended](14-changes.md#plan-lifecycle) with `plan.stale`, `plan.diverged` or `policy.approval-expired` offers the plan of its steps left uncommitted. The request at fault answers once the link has dry-run its fixes. `describe <code>` explains any code.
+
+The subject and what was found print cut to 1,024 bytes.
 
 ```text
 > 11 apply age7pwuq3zqxfkwosw

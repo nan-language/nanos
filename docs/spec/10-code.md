@@ -109,15 +109,17 @@ It states that `builder` checked the closure of code hash `code` with `toolchain
 11. **Contributions.** Each contribution to a registry of the kernel image is admitted as [registries](#registries) states (requires [N48](22-nan.md#n48), [N49](22-nan.md#n49)).
 12. **Provenance and placement.** Admission computes the provenance class and the `shared` field ([provenance](09-authority.md#provenance), [placement](09-authority.md#placement)); a step starting an instance whose placement the machine cannot give is refused with its `place` code.
 13. **Lowering.** Admission takes a trusted image of the machine's level whose `support` is the running kernel's; else, with the `nan` job, the image the bundle build of step 4 lowered against the running kernel (requires [N6](22-nan.md#n6), [N52](22-nan.md#n52)); else such a trusted image of the highest lower level; else it fails with `code.no-image`, whose `expected:` line gives `Machine.level` and `LiveBoot.support`.
-14. **Record.** The apply writes the [admission record](#admission-record), the bundle's types, the bundle blob and the image in the plan's commit, and emits `code.admitted`.
+14. **Record.** The apply writes the [admission record](#admission-record), the bundle's types and interfaces, the bundle blob and the image in the plan's commit, and emits `code.admitted`.
 
 Admitting a code hash already admitted runs steps 7 to 12 only. Admission is charged to the session's [account](08-scheduling.md#accounting), and results of verify mode and lowering are reused across previews of one bundle.
 
 ## Admission record
 
-`/sys/code/<hash>` is a dir holding `admission`, the admission record, `types`, the bundle's types, `bundle`, the bundle blob, and `image`, the image the machine loads. Only admission writes it; the base bundle's record and types come from the genesis record ([genesis](13-tree.md#genesis)).
+`/sys/code/<hash>` is a dir holding `admission`, the admission record, `types`, the bundle's types, `api`, the interfaces of its packages, `bundle`, the bundle blob, and `image`, the image the machine loads. Only admission writes it; the base bundle's record, types and interfaces come from the genesis record ([genesis](13-tree.md#genesis)).
 
-`types` is the record `store::BundleTypes { types: mem::List[BundleType] }`, `BundleType { name: text::String, tree: mem::Bytes }`: the canonical path and the wire encoding of the schema tree of each type the code roots of the closure's packages outside std record ([NaN 29 §Encode class](https://github.com/nan-language/nan/blob/main/docs/spec/29-identity-versioning.md#encode-class)), component states included. The store learns the bundle's types from it ([11-store.md](11-store.md#declared-types-and-validity)), and admission and the [generation switch](#generation-switch) compare state schemas by it.
+`types` is the record `store::BundleTypes { types: mem::List[BundleType] }`, `BundleType { name: text::String, tree: mem::Bytes, nodes: mem::List[NodeName] }`, `NodeName { node: u64, path: text::String }`: the canonical path, the wire encoding of the schema tree, and the canonical path of the struct or enum each of the tree's nodes was made for, by the node's place in the tree, of each type the code roots of the closure's packages outside std record ([NaN 29 §Encode class](https://github.com/nan-language/nan/blob/main/docs/spec/29-identity-versioning.md#encode-class)), component states included. Admission finds the paths of a type's nodes by walking its declaration in the interfaces of the closure along its tree. The store learns the bundle's types from it ([11-store.md](11-store.md#declared-types-and-validity)), and admission and the [generation switch](#generation-switch) compare state schemas by it.
+
+`api` is a dir holding, by the name of each package of the closure that is neither std's nor the kernel's own, its **interface**: the record `code::Api { items: mem::List[Snapshot] }`, one `Snapshot` per item of the API snapshots of its code root ([NaN 31 §API snapshots](https://github.com/nan-language/nan/blob/main/docs/spec/31-trust.md#api-snapshots)). A `Snapshot` is `{ path: text::String, hash: Option[HashValue], doc: Option[text::String], text: mem::List[text::String], members: mem::Map[text::String, text::String], promises: Option[text::String], digest: Option[text::String] }`: the item's canonical path, its interface hash, its documentation, the lines of its declaration, the documentation of its members by their names, the marker interfaces it has and its digest line. The base bundle's `api` holds the interface of every package of the kernel image and of the `keyring` bundle. [`describe`](18-link.md#reading-verbs) prints them.
 
 ```nan
 pub closed struct Admission derives Encode {
@@ -146,6 +148,7 @@ pub closed struct Component derives Encode {
     pub state: text::String // canonical path of the state type
     pub schema: HashValue // state schema
     pub protocol: HashValue // protocol hash of its messages
+    pub protocol_path: text::String // canonical path of that protocol
     pub operations: mem::List[Operation]
     pub env: mem::List[Field]
     pub config: Option[text::String] // canonical path of its configuration type

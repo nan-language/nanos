@@ -242,6 +242,7 @@ An **armed** recorder also keeps a **recording**: the state's encoding at arming
 - A recording holds at most 4 MiB (`JournalConfig.recording_bytes`), drawn from a [pool](05-memory.md#pools) and not from the instance's cell; probation's bound is its own. The armed period ends when the pool has no room for the next input. Past the bound, the runner takes a new base at the next quiescence and drops the inputs before it; each checkpoint also becomes the base.
 - When an armed period ends, and at a trap while armed, the runner commits the recording's `mem::wire` encoding to `/state/<moniker>/recording` as a [blob](11-store.md#nodes), replacing the previous one ([durability and checkpoints](06-execution.md#durability)).
 - An instance holding a resource is never forked, so `record` of it fails with `journal.not-forkable`.
+- `console`, `keys` and `store`, whose messages may hold PINs and secrets, are never recorded: `record` of them fails with `journal.not-forkable`, and the `hash` of their inputs reads 0.
 
 ## Replay
 

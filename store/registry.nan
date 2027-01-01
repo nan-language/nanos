@@ -17,11 +17,18 @@ pub closed struct BundleTypes derives Render, Encode {
     pub types: mem::List[BundleType]
 } BundleTypes
 
-/// A type: its canonical path, and the wire encoding of its schema tree, whose hash is its schema hash.
+/// A type: its canonical path, the wire encoding of its schema tree, whose hash is its schema hash, and the names of the tree's nodes, none for a type of a kernel image.
 pub closed struct BundleType derives Render, Encode {
     pub name: text::String
     pub tree: mem::Bytes
+    pub nodes: mem::List[NodeName]
 } BundleType
+
+/// A node of a schema tree, by its place there, and the canonical path of the struct or enum it was made for.
+pub closed struct NodeName derives Render, Encode {
+    pub node: u64
+    pub path: text::String
+} NodeName
 
 /// How a written type relates to the declared one: the same, an evolution the declared type takes, or one it accepts as it stands.
 pkg enum Fit derives Copy, Eq {
@@ -30,9 +37,9 @@ pkg enum Fit derives Copy, Eq {
     Accepted
 } Fit
 
-/// The type of canonical path `name` and schema tree `schema`.
+/// The type of a kernel image of canonical path `name` and schema tree `schema`.
 pub fn BundleType.of(name: Str, schema: mem::wire::Schema, alloc: mem::Alloc) -> BundleType {
-    return BundleType(name: text::String.of(name, alloc), tree: wire_of(schema, alloc))
+    return BundleType(name: text::String.of(name, alloc), tree: wire_of(schema, alloc), nodes: mem::List.empty(alloc))
 } BundleType.of
 
 /// The schema hash of the type.
@@ -77,7 +84,7 @@ pub fn Store.know(mut self, decoder: mem::wire::Erased) {
     discard mut self.decoders.insert(schema, value: decoder)
 } Store.know
 
-/// Keeps in the catalog the schema trees of `types`, the wire bytes of a `BundleTypes`, that it lacks.
+/// Keeps in the catalog the schema trees of `types`, the wire bytes of a `BundleTypes`, that it lacks, and the names of their nodes.
 pkg fn Store.learn[D: disk::Device](
     mut self,
     device: D,
@@ -90,37 +97,59 @@ pkg fn Store.learn[D: disk::Device](
         Err(failure) => fail StoreError.SchemaInvalid(take failure)
     }
     for each in declared.types {
-        let schema = ident::HashValue.of_content(each.tree.view())
-        if (try await mut self.catalog_get(device, key: schema_key(schema, part: 0, alloc).view(), alloc)).is_some() {
-            continue
-        }
-        var part: u16 = 0
-        var rest = each.tree.view()
-        loop {
-            let Some(cut) = rest.split_at(PART_BYTES) else {
-                try await mut self.stage_catalog(device, key: schema_key(schema, part, alloc).view(), value: rest, mut staged, alloc)
-                break
-            }
-            try await mut self.stage_catalog(device, key: schema_key(schema, part, alloc).view(), value: cut.head, mut staged, alloc)
-            rest = cut.tail
-            part += 1
+        let schema = each.schema()
+        try await mut self.keep_parts(device, key: schema_key(schema, alloc).view(), bytes: each.tree.view(), mut staged, alloc)
+        if each.nodes.len() > 0 {
+            try await mut self.keep_parts(device, key: names_key(schema, name: each.name.as_str(), alloc).view(), bytes: wire_of(each.nodes, alloc).view(), mut staged, alloc)
         }
     }
 } Store.learn
 
-/// The schema tree of schema hash `schema`, `None` when no admitted bundle nor kernel image declared a type of it.
-pkg fn Store.schema_tree[D: disk::Device](mut self, device: D, schema: ident::HashValue, alloc: mem::Alloc) -> Option[mem::wire::Schema] fails StoreError uses wait {
+/// Keeps in the catalog `bytes`, in entries whose keys are `key` and the number of each, unless it holds such entries.
+fn Store.keep_parts[D: disk::Device](
+    mut self,
+    device: D,
+    key: Slice[u8],
+    take bytes: Slice[u8],
+    mut staged: Staged,
+    alloc: mem::Alloc,
+    ) fails StoreError uses wait {
+    if (try await mut self.catalog_get(device, key: part_key(key, part: 0, alloc).view(), alloc)).is_some() {
+        return
+    }
+    var part: u16 = 0
+    var rest = bytes
+    loop {
+        let Some(cut) = rest.split_at(PART_BYTES) else {
+            try await mut self.stage_catalog(device, key: part_key(key, part, alloc).view(), value: rest, mut staged, alloc)
+            break
+        }
+        try await mut self.stage_catalog(device, key: part_key(key, part, alloc).view(), value: cut.head, mut staged, alloc)
+        rest = cut.tail
+        part += 1
+    }
+} Store.keep_parts
+
+/// The bytes the catalog keeps in the entries whose keys are `key` and the number of each, `None` when it holds no such entry.
+fn Store.kept_parts[D: disk::Device](mut self, device: D, key: Slice[u8], alloc: mem::Alloc) -> Option[mem::Bytes] fails StoreError uses wait {
     var bytes = mem::Bytes.empty(alloc)
     var part: u16 = 0
     loop {
-        let Some(held) = try await mut self.catalog_get(device, key: schema_key(schema, part, alloc).view(), alloc) else {
+        let Some(held) = try await mut self.catalog_get(device, key: part_key(key, part, alloc).view(), alloc) else {
             return None
         }
         mut bytes.append(held.view())
         if held.len() < PART_BYTES {
-            break
+            return Some(take bytes)
         }
         part += 1
+    }
+} Store.kept_parts
+
+/// The schema tree of schema hash `schema`, `None` when no admitted bundle nor kernel image declared a type of it.
+pkg fn Store.schema_tree[D: disk::Device](mut self, device: D, schema: ident::HashValue, alloc: mem::Alloc) -> Option[mem::wire::Schema] fails StoreError uses wait {
+    let Some(bytes) = try await mut self.kept_parts(device, key: schema_key(schema, alloc).view(), alloc) else {
+        return None
     }
     return match attempt mem::wire::Codec[mem::wire::Schema].decode(Untrusted.of(bytes.view()), alloc) {
         Ok(tree) => Some(take tree)
@@ -128,13 +157,94 @@ pkg fn Store.schema_tree[D: disk::Device](mut self, device: D, schema: ident::Ha
     }
 } Store.schema_tree
 
-/// The catalog key of the entry `part` of the schema tree of hash `schema`.
-fn schema_key(schema: ident::HashValue, part: u16, alloc: mem::Alloc) -> mem::Bytes {
-    var key = catalog_key(KIND_SCHEMA, key: schema.bytes.view(), alloc)
-    mut key.push(u8.truncate(part >> 8))
-    mut key.push(u8.truncate(part))
-    return key
+/// The type of schema hash `schema` and canonical path `name` that an admitted bundle or a kernel image declared, or without `name` the one type of that hash a bundle declared; when several have the hash, or none was named, its name is empty and it has no names of nodes. `None` when no type declared has the hash.
+pub fn Store.registered[D: disk::Device](
+    mut self,
+    device: D,
+    schema: ident::HashValue,
+    take name: Option[text::String],
+    alloc: mem::Alloc,
+    ) -> Option[BundleType] fails StoreError uses wait {
+    let Some(tree) = try await mut self.kept_parts(device, key: schema_key(schema, alloc).view(), alloc) else {
+        return None
+    }
+    let path = match name {
+        Some(given) => given
+        None => try await mut self.only_name(device, schema, alloc)
+    }
+    let nodes = match try await mut self.kept_parts(device, key: names_key(schema, name: path.as_str(), alloc).view(), alloc) {
+        Some(bytes) => match attempt mem::wire::Codec[mem::List[NodeName]].decode(Untrusted.of(bytes.view()), alloc) {
+            Ok(names) => names
+            Err(_) => fail StoreError.Corrupt
+        }
+        None => mem::List.empty(alloc)
+    }
+    return Some(BundleType(name: take path, tree: take tree, nodes: take nodes))
+} Store.registered
+
+/// The canonical path of the only type of schema hash `schema` whose nodes the catalog keeps the names of, empty without one or with several.
+fn Store.only_name[D: disk::Device](mut self, device: D, schema: ident::HashValue, alloc: mem::Alloc) -> text::String fails StoreError uses wait {
+    var from = copied_bytes(schema.bytes.view(), alloc)
+    let first_of = try await mut self.name_from(device, schema, from: from.view(), alloc)
+    mut from.append(first_of.as_str().as_bytes())
+    mut from.push(1)
+    let another = try await mut self.name_from(device, schema, from: from.view(), alloc)
+    if another.byte_len() > 0 {
+        return text::String.empty(alloc)
+    }
+    return first_of
+} Store.only_name
+
+/// The canonical path of the first type of schema hash `schema` whose nodes the catalog keeps the names of, from the key `from` on, empty without one.
+fn Store.name_from[D: disk::Device](
+    mut self,
+    device: D,
+    schema: ident::HashValue,
+    from: Slice[u8],
+    alloc: mem::Alloc,
+    ) -> text::String fails StoreError uses wait {
+    let leaves = try await mut self.catalog_scan(device, kind: KIND_NODE_NAMES, from, limit: 1, alloc)
+    var path = text::String.empty(alloc)
+    for leaf in leaves {
+        let Some(parts) = leaf.key.view().split_at(1 + schema.bytes.len()) else {
+            fail StoreError.Corrupt
+        }
+        if parts.head != catalog_key(KIND_NODE_NAMES, key: schema.bytes.view(), alloc).view() {
+            return path
+        }
+        let Some(name) = parts.tail.prefix(parts.tail.len().saturating_sub(3)) else {
+            fail StoreError.Corrupt
+        }
+        match attempt text::String.try_from_utf8(name, alloc) {
+            Ok(read) => {
+                path = read
+            }
+            Err(_) => fail StoreError.Corrupt
+        }
+    }
+    return path
+} Store.name_from
+
+/// The key, without the number of an entry, under which the catalog keeps the schema tree of hash `schema`.
+fn schema_key(schema: ident::HashValue, alloc: mem::Alloc) -> mem::Bytes {
+    return catalog_key(KIND_SCHEMA, key: schema.bytes.view(), alloc)
 } schema_key
+
+/// The key, without the number of an entry, under which the catalog keeps the names of the nodes of the type of schema hash `schema` and canonical path `name`.
+fn names_key(schema: ident::HashValue, name: Str, alloc: mem::Alloc) -> mem::Bytes {
+    var key = catalog_key(KIND_NODE_NAMES, key: schema.bytes.view(), alloc)
+    mut key.append(name.as_bytes())
+    mut key.push(0)
+    return key
+} names_key
+
+/// The key of the entry `part` of what the catalog keeps under `key`.
+fn part_key(key: Slice[u8], part: u16, alloc: mem::Alloc) -> mem::Bytes {
+    var numbered_key = copied_bytes(key, alloc)
+    mut numbered_key.push(u8.truncate(part >> 8))
+    mut numbered_key.push(u8.truncate(part))
+    return numbered_key
+} part_key
 
 /// Whether the type of schema hash `schema` is one of the kernel image, whose decoder checks its predicates and invariants.
 pkg fn Store.decodes(self, schema: ident::HashValue) -> bool = self.decoders.contains(schema)
@@ -202,7 +312,7 @@ pkg fn Store.canonical[D: disk::Device](
 
 /// Whether the store keeps the schema tree of schema hash `schema` and it is a record type's.
 pkg fn Store.is_record[D: disk::Device](mut self, device: D, schema: ident::HashValue, alloc: mem::Alloc) -> bool fails StoreError uses wait {
-    let Some(start) = try await mut self.catalog_get(device, key: schema_key(schema, part: 0, alloc).view(), alloc) else {
+    let Some(start) = try await mut self.catalog_get(device, key: part_key(schema_key(schema, alloc).view(), part: 0, alloc).view(), alloc) else {
         return false
     }
     return opens_record(start.view())

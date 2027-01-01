@@ -11,7 +11,6 @@ pub fn Store.history[D: disk::Device](
     path: ident::Path,
     before: Option[ident::CommitId],
     limit: u32,
-    now: ident::WallTime,
     alloc: mem::Alloc,
     ) -> mem::List[CommitMeta] fails StoreError uses wait {
     let head = try self.head_named(branch)
@@ -28,7 +27,7 @@ pub fn Store.history[D: disk::Device](
         return found
     }
     let through = try await mut self.taken_over(device, head, alloc)
-    try await mut self.recent_changes(device, head, segments: segments.view(), spans: Span(from: through + 1, end: end, limit: usize.widen(limit)), now, mut found, alloc)
+    try await mut self.recent_changes(device, head, segments: segments.view(), spans: Span(from: through + 1, end: end, limit: usize.widen(limit)), mut found, alloc)
     try await mut self.past_changes(device, head, segments: segments.view(), below: end.min(through + 1), limit: usize.widen(limit), mut found, alloc)
     return found
 } Store.history
@@ -52,41 +51,64 @@ fn Store.taken_over[D: disk::Device](mut self, device: D, head: usize, alloc: me
     }
 } Store.taken_over
 
-/// Adds to `found` the commits `spans` covers of the branch's line that changed the node `segments` name or a node below it, newest first, as the path changes of its dir say, none once that dir is gone.
+/// How a commit of a branch's line shows the node a path names: the ids of the dirs its segments lie in, from the top dir's, as far as they are there, the commit that last changed the last of its nodes that is there, 0 for none, and whether the path's own is.
+struct Standing {
+    dirs: mem::List[u64]
+    changed: u64
+    there: bool
+} Standing
+
+/// Adds to `found` the commits `spans` covers of the branch's line that changed the node `segments` name or a node below it, newest first: those the path changes of the dir holding it tell, in each of the dirs that did, and each commit that took it away with a dir above it.
 fn Store.recent_changes[D: disk::Device](
     mut self,
     device: D,
     head: usize,
     segments: Slice[mem::Bytes],
     spans: Span,
-    now: ident::WallTime,
     mut found: mem::List[CommitMeta],
     alloc: mem::Alloc,
     ) fails StoreError uses wait {
-    let resolution = try await mut self.resolve(device, head, segments, now, alloc)
-    if resolution.found.len() + 1 < segments.len() {
-        return
-    }
-    var prefix = mem::Bytes.empty(alloc)
-    mut prefix.push(KIND_PATH_CHANGE)
-    mut prefix.push(TREE_VERSIONED)
-    mut prefix.append(entry_key(resolution.dir_of(segments.len() - 1), name: segments[segments.len() - 1].view(), alloc).view())
-    mut prefix.push(0)
     var end = spans.end
+    var standing = try await mut self.standing_before(device, head, end, segments, alloc)
     while end > spans.from and found.len() < spans.limit {
-        var below = copied_bytes(prefix.view(), alloc)
-        var number = Array[u8, 8].filled(0)
-        mut number.view_mut().write_u64_be(0, value: end)
-        mut below.append(number.view())
-        let leaves = try await mut self.tree_scan_back(device, root: self.catalog, prefix: prefix.view(), below: below.view(), limit: (spans.limit - found.len()).min(LOOKED_UP), alloc)
-        if leaves.len() == 0 {
+        if standing.dirs.len() == segments.len() {
+            try await mut self.changes_in(device, head, dir: standing.dirs[segments.len() - 1], name: segments[segments.len() - 1].view(), spans: Span(from: spans.from, end: end, limit: spans.limit), mut found, alloc)
+        }
+        end = try await mut self.latest_turn(device, head, dirs: standing.dirs.view(), segments, end, alloc)
+        if end < spans.from or end == 0 {
             return
         }
-        for leaf in leaves {
-            if leaf.key.len() != prefix.len() + 8 {
-                return
+        standing = try await mut self.standing_before(device, head, end, segments, alloc)
+        let listed = found.len() > 0 and found[found.len() - 1].number.number == end
+        if standing.there and not listed and found.len() < spans.limit {
+            match try await mut self.commit_entry(device, number: end, alloc) {
+                Some(entry) => mut found.push(take entry.meta)
+                None => {
+                }
             }
-            end = leaf.key.view().u64_be(prefix.len())
+        }
+    }
+} Store.recent_changes
+
+/// Adds to `found` the commits `spans` covers of the branch's line whose path changes name the child `name` of the dir `dir`, newest first.
+fn Store.changes_in[D: disk::Device](
+    mut self,
+    device: D,
+    head: usize,
+    dir: u64,
+    name: Slice[u8],
+    spans: Span,
+    mut found: mem::List[CommitMeta],
+    alloc: mem::Alloc,
+    ) fails StoreError uses wait {
+    var end = spans.end
+    while end > spans.from and found.len() < spans.limit {
+        let numbers = try await mut self.commits_naming(device, kind: KIND_PATH_CHANGE, dir, name, end, limit: (spans.limit - found.len()).min(LOOKED_UP), alloc)
+        if numbers.len() == 0 {
+            return
+        }
+        for number in numbers {
+            end = number
             if end < spans.from {
                 return
             }
@@ -98,13 +120,88 @@ fn Store.recent_changes[D: disk::Device](
             }
         }
     }
-} Store.recent_changes
+} Store.changes_in
 
-/// The latest change of a node, or of a node below it, as a snapshot shows it: the commit that made it, and whether the node is there; without it, the latest change below the last of its ancestors that is.
-struct Latest derives Copy {
-    commit: u64
-    there: bool
-} Latest
+/// The latest commit before `end` of the branch's line that made or deleted one of the dirs above the node `segments` name, each in the dir of `dirs` that holds it, 0 for none.
+fn Store.latest_turn[D: disk::Device](
+    mut self,
+    device: D,
+    head: usize,
+    dirs: Slice[u64],
+    segments: Slice[mem::Bytes],
+    end: u64,
+    alloc: mem::Alloc,
+    ) -> u64 fails StoreError uses wait {
+    var latest: u64 = 0
+    for at in 0..<dirs.len().min(segments.len() - 1) {
+        var below = end
+        loop {
+            let numbers = try await mut self.commits_naming(device, kind: KIND_TURN, dir: dirs[at], name: segments[at].view(), end: below, limit: 1, alloc)
+            let Some(number) = numbers.get(0) else {
+                break
+            }
+            if number <= latest {
+                break
+            }
+            below = number
+            match try await mut self.commit_entry(device, number, alloc) {
+                Some(entry) => {
+                    if self.on_line(head, meta: entry.meta) {
+                        latest = number
+                        break
+                    }
+                }
+                None => {
+                }
+            }
+        }
+    }
+    return latest
+} Store.latest_turn
+
+/// The numbers of at most `limit` commits before `end` whose catalog entries of kind `kind` name the child `name` of the versioned dir `dir`, newest first.
+fn Store.commits_naming[D: disk::Device](
+    mut self,
+    device: D,
+    kind: u8,
+    dir: u64,
+    name: Slice[u8],
+    end: u64,
+    limit: usize,
+    alloc: mem::Alloc,
+    ) -> mem::List[u64] fails StoreError uses wait {
+    let prefix = change_prefix(kind, tree: TREE_VERSIONED, dir, name, alloc)
+    var below = copied_bytes(prefix.view(), alloc)
+    var number = Array[u8, 8].filled(0)
+    mut number.view_mut().write_u64_be(0, value: end)
+    mut below.append(number.view())
+    var numbers = mem::List[u64].empty(alloc)
+    for leaf in try await mut self.tree_scan_back(device, root: self.catalog, prefix: prefix.view(), below: below.view(), limit, alloc) {
+        if leaf.key.len() != prefix.len() + 8 {
+            return numbers
+        }
+        mut numbers.push(leaf.key.view().u64_be(prefix.len()))
+    }
+    return numbers
+} Store.commits_naming
+
+/// How the node `segments` name stands on the line of the branch at `head` before commit `end`: at its head when `end` comes after it.
+fn Store.standing_before[D: disk::Device](
+    mut self,
+    device: D,
+    head: usize,
+    end: u64,
+    segments: Slice[mem::Bytes],
+    alloc: mem::Alloc,
+    ) -> Standing fails StoreError uses wait {
+    if end > self.heads[head].branch.head.number {
+        return try await mut self.standing_as_of(device, head, commit: None, segments, alloc)
+    }
+    let Some(before) = try await mut self.recorded_before(device, head, below: end, alloc) else {
+        return Standing(dirs: mem::List.empty(alloc), changed: 0, there: false)
+    }
+    return try await mut self.standing_as_of(device, head, commit: Some(before), segments, alloc)
+} Store.standing_before
 
 /// Adds to `found` the retained recorded commits numbered below `below` of the branch's line that hold a change of the node `segments` name or of a node below it, newest first, up to `limit`: from one that shows the latest change to the first retained since that change, then from the one before it.
 fn Store.past_changes[D: disk::Device](
@@ -122,18 +219,18 @@ fn Store.past_changes[D: disk::Device](
         let Some(commit) = shown else {
             return
         }
-        let latest = try await mut self.latest_change(device, head, commit, segments, alloc)
-        if latest.commit == 0 {
+        let latest = try await mut self.standing_as_of(device, head, commit: Some(commit), segments, alloc)
+        if latest.changed == 0 {
             return
         }
-        let Some(holder) = try await mut self.line_from(device, head, number: latest.commit, recorded: true, alloc) else {
+        let Some(holder) = try await mut self.line_from(device, head, number: latest.changed, recorded: true, alloc) else {
             return
         }
         shown = try await mut self.recorded_before(device, head, below: holder.meta.number.number, alloc)
         var held = latest.there
         if not held {
             held = match shown {
-                Some(earlier) => (try await mut self.latest_change(device, head, commit: earlier, segments, alloc)).there
+                Some(earlier) => (try await mut self.standing_as_of(device, head, commit: Some(earlier), segments, alloc)).there
                 None => false
             }
         }
@@ -158,35 +255,36 @@ fn Store.recorded_before[D: disk::Device](
     }
 } Store.recorded_before
 
-/// The latest change that commit `commit` of the branch's line shows of the node `segments` name, commit 0 for none.
-fn Store.latest_change[D: disk::Device](
+/// How the commit `commit` of the line of the branch at `head`, its head for `None`, shows the node `segments` name.
+fn Store.standing_as_of[D: disk::Device](
     mut self,
     device: D,
     head: usize,
-    commit: Retained,
+    commit: Option[Retained],
     segments: Slice[mem::Bytes],
     alloc: mem::Alloc,
-    ) -> Latest fails StoreError uses wait {
-    let snapshot = try await mut self.snapshot_of(device, head, target: Some(commit), alloc)
-    var latest = Latest(commit: 0, there: false)
+    ) -> Standing fails StoreError uses wait {
+    let snapshot = try await mut self.snapshot_of(device, head, target: commit, alloc)
+    var standing = Standing(dirs: mem::List.empty(alloc), changed: 0, there: false)
     var dir = TOP_DIR
     for at in 0..<segments.len() {
+        mut standing.dirs.push(dir)
         let Some(entry) = try await mut self.snapshot_entry(device, snapshot, dir, name: segments[at].view(), alloc) else {
-            return latest
+            return standing
         }
-        latest.commit = entry.version.max(entry.subtree)
+        standing.changed = entry.version.max(entry.subtree)
         if at + 1 == segments.len() {
-            latest.there = true
-            return latest
+            standing.there = true
+            return standing
         }
         let children = try child_dir(entry, tree: TREE_VERSIONED, alloc)
         if children.dir == 0 or children.tree != TREE_VERSIONED {
-            return latest
+            return standing
         }
         dir = children.dir
     }
-    return latest
-} Store.latest_change
+    return standing
+} Store.standing_as_of
 
 /// The recorded commits of the line of the branch at `head` before commit `end`, newest first, at most `limit`.
 fn Store.line_history[D: disk::Device](
@@ -225,12 +323,11 @@ pub fn Store.touched[D: disk::Device](
     path: ident::Path,
     since: ident::CommitId,
     limit: u32,
-    now: ident::WallTime,
     alloc: mem::Alloc,
     ) -> mem::List[Touched] fails StoreError uses wait {
     let head = try self.head_named(branch)
     var touched = mem::List[Touched].empty(alloc)
-    for meta in try await mut self.history(device, branch, path, before: None, limit, now, alloc) {
+    for meta in try await mut self.history(device, branch, path, before: None, limit, alloc) {
         if meta.number.number <= since.number {
             break
         }

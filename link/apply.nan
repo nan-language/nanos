@@ -31,7 +31,7 @@ pub closed enum Moved derives Encode {
     Delivered(entry: text::String, status: DeliveryStatus)
     Awaiting(approval: ident::ApprovalId, expires: ident::WallTime, crossing: Option[Record])
     Scheduled(approval: Option[ident::ApprovalId])
-    Ended(state: PlanState, code: Option[text::String])
+    Ended(state: PlanState, failure: Option[Failure])
 } Moved
 
 /// The clocks an apply waits by.
@@ -77,29 +77,31 @@ fn apply_charged(
     let account = match try await open_account(take charge, alloc) {
         Ok(open) => open
         Err(failure) => {
-            discard attempt await out.plan_moved(number, moved: finish_as(PlanState.Failed, code: failure.code.as_str(), alloc))
+            discard attempt await out.plan_moved(number, moved: finish_as(PlanState.Failed, take failure))
             return
         }
     }
+    let unread = applying.kept.failing("store.corrupt", alloc)
+    let hash = applying.kept.hash
     var held = Some(take applying)
-    var last = finish_as(PlanState.Failed, code: "store.corrupt", alloc)
+    var last = finish_as(PlanState.Failed, failure: take unread)
     try await task::scope(account.exec, body: fn[mut held, mut last](s: task::Scope) fails task::Cancelled uses wait {
         let Some(plan) = mut held.extract() else {
             return
         }
         let task::Channel(sender: moves, receiver: moving) = task::Channel[Moved].bounded(1, alloc)
         let running = s.spawn(fn[take plan, take moves]() -> Moved fails task::Cancelled uses wait limits stack 8_192 {
-            return match try await sys::Domain.run(fn[take plan, take moves]() -> Moved fails task::Cancelled uses wait limits stack 81_920 {
+            return match try await sys::Domain.run(fn[take plan, take moves]() -> Moved fails task::Cancelled uses wait limits stack 131_072 {
                 var given = Some(take plan)
                 return try await sys::run_headed(work_header(account), body: fn[mut given]() -> Moved fails task::Cancelled uses wait {
                     let Some(taken) = mut given.extract() else {
-                        return finish_as(PlanState.Failed, code: "store.corrupt", alloc: account.alloc)
+                        return finish_as(PlanState.Failed, failure: plan_failure("store.corrupt", hash, alloc: account.alloc))
                     }
                     return try await applied(take taken, tree, control, oversight, events, clocks, moves, exec: account.exec, alloc: account.alloc)
                 })
             }, exec: account.exec, alloc: account.alloc) {
                 Ok(moved) => moved
-                Err(caught) => finish_as(PlanState.Failed, code: trapped(caught.kind(), verb: "apply", alloc).code.as_str(), alloc)
+                Err(caught) => finish_as(PlanState.Failed, failure: trapped(caught.kind(), verb: "apply", alloc))
             }
         })
         var receiver = moving
@@ -130,7 +132,7 @@ fn applied(
     let acting = match first attempt await acting_on(tree, branch: work.kept.plan.effects.branch.as_str(), principal: ident::Principal(text: work.kept.plan.principal.text), session: work.kept.session, origins: origins_of(work, alloc), alloc) {
         Ok(view) => view
         Err(store::service::ViewError.Cancelled(cancelled)) => fail cancelled
-        Err(failed) => return finish_as(PlanState.Failed, code: failed.code().as_str(), alloc)
+        Err(failed) => return finish_as(PlanState.Failed, failure: Failure.of(failed.code().as_str(), subject: work.kept.plan.effects.branch.as_str(), alloc))
     }
     var cleared = Cleared.none(alloc)
     if work.scheduling {
@@ -140,7 +142,7 @@ fn applied(
             }
         }
         return match try await schedule(work, acting, alloc) {
-            Some(code) => finish_as(PlanState.Failed, code: code.as_str(), alloc)
+            Some(code) => finish_as(PlanState.Failed, failure: work.kept.failing(code.as_str(), alloc))
             None => Moved.Scheduled(approval: cleared.approval)
         }
     }
@@ -156,7 +158,7 @@ fn applied(
         }
         mut work.kept.records.truncate(0)
     }
-    return Moved.Ended(state: PlanState.Applied, code: None)
+    return Moved.Ended(state: PlanState.Applied, failure: None)
 } applied
 
 /// Commits the span `span` of `applying` once its replays gave what their forks foresaw, and follows it as `committed_span` does; its commit, or how the plan ends.
@@ -178,7 +180,7 @@ fn span_applied(
     }
     let commit = match try await replayed_commit(applying, span, acting, control, clocks, alloc) {
         Ok(done) => done
-        Err(code) => return Err(finish_as(PlanState.Failed, code: code.as_str(), alloc))
+        Err(failure) => return Err(finish_as(PlanState.Failed, take failure))
     }
     watch_commit(windows, commit)
     return match try await committed_span(applying, span, commit, mut windows, acting, control, events, clocks, moves, exec, alloc) {
@@ -206,8 +208,9 @@ fn committed_span(
     exec: task::Executor,
     alloc: mem::Alloc,
     ) -> Option[Moved] fails task::Cancelled uses wait {
+    let since = clocks.wall.now(clocks.clock)
     match try await audit_span(applying, span, commit, acting, events, alloc) {
-        Some(code) => return Some(finish_as(PlanState.Failed, code: code.as_str(), alloc))
+        Some(code) => return Some(finish_as(PlanState.Failed, failure: Failure.of(code.as_str(), subject: "/journal/audit", alloc)))
         None => {
         }
     }
@@ -249,7 +252,7 @@ fn committed_span(
             }
             Ok(None) => {
             }
-            Err(code) => return Some(finish_as(PlanState.Failed, code: code.as_str(), alloc))
+            Err(code) => return Some(finish_as(PlanState.Failed, failure: try await unanswered_by(commanded.moniker, code: code.as_str(), since, tree: acting, clocks, alloc)))
         }
     }
     try await converged(tree_activations(span, alloc), commit, tree: acting, clocks, alloc)
@@ -260,16 +263,24 @@ fn committed_span(
     }
     if health_s > 0 {
         try await open_windows(mut windows, activations: span.activations, updates: false, commit: Some(commit), control, alloc)
-        if not try await healthy(mut windows, window_ms: u64.widen(health_s) * 1_000, control, clock: clocks.clock, exec, alloc) {
-            return Some(try await reverted(applying, span, commit, acting, control, code: "plan.unhealthy", moves, alloc))
+        match try await failing_in(mut windows, window_ms: u64.widen(health_s) * 1_000, control, clock: clocks.clock, exec, alloc) {
+            Some(failing) => return Some(match try await taken_back(applying, span, commit, acting, control, moves, alloc) {
+                Some(failure) => finish_as(PlanState.Failed, take failure)
+                None => finish_as(PlanState.Reverted, failure: try await unhealthy(take failing, health_s, since, reader: applying.kept.plan.principal, tree: acting, clocks, alloc))
+            })
+            None => {
+            }
         }
     }
     if confirm_s > 0 and not try await confirmed(applying.kept.hash, within_s: confirm_s.saturating_sub(health_s), tree: acting, clocks, alloc) {
-        return Some(try await reverted(applying, span, commit, acting, control, code: "plan.unconfirmed", moves, alloc))
+        return Some(match try await taken_back(applying, span, commit, acting, control, moves, alloc) {
+            Some(failure) => finish_as(PlanState.Failed, take failure)
+            None => finish_as(PlanState.Reverted, failure: applying.kept.unconfirmed(confirm_s, alloc))
+        })
     }
     discard attempt await moves.send(Moved.Passed)
     return match try await deliver_outbox(applying, span, control, acting, events, clocks, moves, alloc) {
-        Some(code) => Some(finish_as(PlanState.Failed, code: code.as_str(), alloc))
+        Some(failure) => Some(finish_as(PlanState.Failed, take failure))
         None => None
     }
 } committed_span
@@ -296,10 +307,8 @@ fn commit_writes(plan: Option[ident::HashValue], take writes: mem::List[store::W
     }
 } commit_writes
 
-/// The end of an apply in `state` with the code `code`.
-fn finish_as(state: PlanState, code: Str, alloc: mem::Alloc) -> Moved {
-    return Moved.Ended(state: state, code: Some(text::String.of(code, alloc)))
-} finish_as
+/// The end of an apply in `state` with `failure`.
+fn finish_as(state: PlanState, take failure: Failure) -> Moved = Moved.Ended(state: state, failure: Some(take failure))
 
 /// Commits the span `span` of `applying` through `acting` under the request key `<key>.<span>`: the writes of its steps, a `Held` outbox entry per irreversible delivery, the plan's record when the span is provisional, the deletion of the records telling that the plan waited, and the plan's reads, each at its recorded commit or at the commit of the earlier span that wrote it, its bytes drawn from the budgets of the grants its steps use and those of `drawn`; `plan.stale` when a node read changed or a number its creates took is used.
 pub fn commit_span(
@@ -308,12 +317,12 @@ pub fn commit_span(
     take drawn: mem::List[store::service::Draw],
     acting: store::service::View,
     alloc: mem::Alloc,
-    ) -> Result[ident::CommitId, text::String] fails task::Cancelled uses wait {
+    ) -> Result[ident::CommitId, Failure] fails task::Cancelled uses wait {
     let held = applying.kept
     var all = mem::List[store::Write].empty(alloc)
     for each in span.steps {
         let Some(writes) = duplicate(each.writes, alloc) else {
-            return Err(text::String.of("store.corrupt", alloc))
+            return Err(held.failing("store.corrupt", alloc))
         }
         for write in take writes {
             mut all.push(take write)
@@ -339,8 +348,8 @@ pub fn commit_span(
     if span.takes.created.len() > 0 {
         match try await unused(span.takes.created, view: acting, alloc) {
             Ok(Some(version)) => mut reads.push(store::Read(path: ident::Path(text: text::String.of(store::service::NUMBERED_PATH, alloc)), version: take version, scope: store::Scope.Node))
-            Ok(None) => return Err(text::String.of("plan.stale", alloc))
-            Err(failure) => return Err(text::String.of(failure.code.as_str(), alloc))
+            Ok(None) => return Err(try await held.outrun(span, view: acting, alloc))
+            Err(failure) => return Err(take failure)
         }
     }
     var draws = copied_draws(span.takes.draws, alloc)
@@ -358,8 +367,8 @@ pub fn commit_span(
     return match first attempt await acting.commit_drawing(take transaction, take draws, alloc) {
         Ok(done) => Ok(done.number)
         Err(store::service::ViewError.Cancelled(cancelled)) => fail cancelled
-        Err(store::service::ViewError.Failed(store::service::Failure.ConflictRead)) or Err(store::service::ViewError.Failed(store::service::Failure.ConflictWrite)) or Err(store::service::ViewError.Failed(store::service::Failure.ConflictExpect)) => Err(text::String.of("plan.stale", alloc))
-        Err(failed) => Err(text::String.of(failed.code().as_str(), alloc))
+        Err(store::service::ViewError.Failed(store::service::Failure.ConflictRead)) or Err(store::service::ViewError.Failed(store::service::Failure.ConflictWrite)) or Err(store::service::ViewError.Failed(store::service::Failure.ConflictExpect)) => Err(try await held.outrun(span, view: acting, alloc))
+        Err(failed) => Err(held.failing(failed.code().as_str(), alloc))
     }
 } commit_span
 
@@ -393,22 +402,6 @@ fn KeptPlan.writes_secret(self) -> bool {
     }
     return false
 } KeptPlan.writes_secret
-
-/// The code `plan.stale` when a node of `reads`, as `view` reads it, is not at its version there, or the code of the failing read.
-pub fn stale_read(reads: mem::List[store::Read], view: store::service::View, alloc: mem::Alloc) -> Option[text::String] fails task::Cancelled uses wait {
-    for read in reads {
-        let found = match first attempt await view.get(ident::Path(text: text::String.of(read.path.text.as_str(), alloc)), at: None, alloc) {
-            Ok(node) => store::Version.Commit(node.version)
-            Err(store::service::ViewError.Failed(store::service::Failure.NotFound)) => store::Version.Absent
-            Err(store::service::ViewError.Cancelled(cancelled)) => fail cancelled
-            Err(failed) => return Some(text::String.of(failed.code().as_str(), alloc))
-        }
-        if found != read.version {
-            return Some(text::String.of("plan.stale", alloc))
-        }
-    }
-    return None
-} stale_read
 
 /// The read set of the plan, each node at the version it has when the span after those committed commits.
 fn KeptPlan.awaited_reads(self, alloc: mem::Alloc) -> mem::List[store::Read] {
@@ -515,33 +508,32 @@ fn confirmed(
     }
 } confirmed
 
-/// Reverts the commit `commit` of the span `span` of `applying` as revert by blame does, its outbox entries then `Cancelled`, which `out` hears of, and what its replays keep dropped through `control`, the plan ending `reverted` with `code`, or `failed` with `conflict.revert` when a later commit changed what it restores.
-fn reverted(
+/// Reverts the commit `commit` of the span `span` of `applying` as revert by blame does, its outbox entries then `Cancelled`, which `moves` hears of, and what its replays keep dropped through `control`; the failure of a revert that the commits after it refuse.
+fn taken_back(
     applying: Applying,
     span: SpanWork,
     commit: ident::CommitId,
     acting: store::service::View,
     control: os::Control,
-    code: Str,
     moves: task::Sender[Moved],
     alloc: mem::Alloc,
-    ) -> Moved fails task::Cancelled uses wait {
+    ) -> Option[Failure] fails task::Cancelled uses wait {
     match first attempt await acting.revert(commit, dry_run: false, alloc) {
         Ok(_) => {
         }
         Err(store::service::ViewError.Cancelled(cancelled)) => fail cancelled
-        Err(failed) => return finish_as(PlanState.Failed, code: failed.code().as_str(), alloc)
+        Err(failed) => return Some(try await revert_refused(failed, commit, view: acting, alloc))
     }
     try await dropped(span, control, alloc)
     let entries = outbox_of(applying, span, alloc)
     let cancelled = entries_in(applying, span: span.span, entries, from: 0, status: DeliveryStatus.Cancelled, alloc)
     if cancelled.len() > 0 {
         match try await commit_writes(Some(applying.kept.hash), writes: take cancelled, view: acting, alloc) {
-            Some(failed) => return finish_as(PlanState.Failed, code: failed.as_str(), alloc)
+            Some(code) => return Some(applying.kept.failing(code.as_str(), alloc))
             None => {
             }
         }
         try await told_cancelled(applying, span: span.span, from: 1, through: entries.len(), moves, alloc)
     }
-    return finish_as(PlanState.Reverted, code, alloc)
-} reverted
+    return None
+} taken_back

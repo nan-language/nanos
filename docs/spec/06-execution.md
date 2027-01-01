@@ -249,7 +249,7 @@ The message a handler call was handling when its domain was abandoned is deliver
 | `header` | `Array[u8, 24]` | the message's [header](07-communication.md#headers) |
 | `sender` | `Option[Moniker]` | the sending instance, none for the core |
 | `operation` | `text::String` | the operation's name |
-| `message` | `Option[mem::Bytes]` | its `mem::wire` encoding, present when it holds at most 16 KiB, or at most 1 MiB while the [flight recorder](17-observability.md#flight-recorders) was armed |
+| `message` | `Option[mem::Bytes]` | its `mem::wire` encoding, present when it holds at most 16 KiB, or at most 1 MiB while the [flight recorder](17-observability.md#flight-recorders) was armed; never for `console`, `keys` and `store`, whose messages may hold PINs and secrets |
 | `kind` | `text::String` | the trap kind |
 | `report` | `text::String` | the trap report ([NaN 11 §Trap reports](https://github.com/nan-language/nan/blob/main/docs/spec/11-errors-domains.md#trap-reports)) or the [fault](04-kernel.md#faults) report |
 | `redeliveries` | `mem::List[Redelivery]` | each redelivery, `Redelivery {cause: Cause, outcome}`, its `outcome` `handled` or the `seq` of the dead letter it became |
