@@ -273,6 +273,16 @@ A message arriving, a pending `after` message falling due, or the `wake` operati
 
 A `lazy` instance enters `hibernated` without an image when it is created or its `stopped` is cleared ([Lifecycle](#lifecycle)). Its first message starts it, not as a revival. A restart after an abandonment starts it at once.
 
+## Pauses
+
+A **pause** holds an instance between its handler calls: its calls wait in its intake, it handles no message, and its keyed tasks go on. An instance is paused for:
+
+- a plan, while an apply replays steps on it and commits ([procedure](14-changes.md#procedure)). The pause of a plan holds once those of the plans before it have ended;
+- the freeze of the machine ([emergency controls](19-oversight.md#emergency-controls)), which pauses every instance but the base instances and those below `devices`, and each one created while it lasts;
+- a [power off or reboot](08-scheduling.md#power-off-and-reboot), until the machine is found to still run, which pauses every instance but `store`, `keys`, `journal` and those below `devices`, and each one created meanwhile.
+
+It runs again once no pause holds it. The pauses of a plan end with the domain of the instance that applies it: when `link` stops or restarts, the runner drops what the plan's replays kept and resumes the instances, before `link` starts again. A job is never paused.
+
 ## Forks
 
 A **fork** is a copy of an instance that the runner makes at quiescence for a [preview](14-changes.md#preview) or a [replay](17-observability.md#replay). It encodes the state and decodes it into a new domain, under the instance's bundle or the bundle a replay names, with an Env of recording substitutes (requires [N27](22-nan.md#n27)). A fork handles only the calls the preview or replay gives it, within the instance's [handler limits](#handler-limits), with an Env like the instance's own, in which a grant revoked since confers nothing; the Env of a preview's fork is built from the specifications and grants of the preview's branch ([forked runs](14-changes.md#forked-runs)). Its held effects are recorded and never released. It never checkpoints, never appears in `/live`, and ends with its preview or replay. An instance holding a resource is never forked.

@@ -10,7 +10,7 @@ The **device manager** is the [base instance](20-base.md#base-instances) `device
 2. The device tree, on AArch64 machines booted without ACPI: nodes with `compatible`, `reg`, `interrupts` and `iommus`, and `/chosen` with `stdout-path`.
 3. PCIe, through the ECAM windows of MCFG or of `pci-host-ecam-generic` nodes. `devices` scans every bus below each host bridge, depth first, reading each function's identifiers, BARs and capabilities, and keeps the bus numbers and BAR addresses the firmware assigned; a function with an unassigned memory BAR gets status `failed(device.bar-unassigned)` (requires [N32](22-nan.md#n32)). A machine without ECAM has no PCI devices.
 
-The AML evaluator is the instance `devices.aml`, which holds the AML table bytes and no device capability. It evaluates only `\_S5`, `_PRT` and `_CRS`, and reads `_HID`, `_CID`, `_UID` and `_ADR` when they are data objects. An evaluation that reaches an operation region, runs more than 100,000 AML opcodes or allocates more than 1 MiB fails, and the device it describes gets status `failed(device.aml)`.
+The AML evaluator is the instance `devices.aml`, which holds the AML table bytes, given by `devices` at each of its starts, and no device capability. It evaluates only `\_S5`, `_PRT` and `_CRS`, and reads `_HID`, `_CID`, `_UID` and `_ADR` when they are data objects. An evaluation that reaches an operation region, runs more than 100,000 AML opcodes or allocates more than 1 MiB fails, and the device it describes gets status `failed(device.aml)`.
 
 With native PCIe hot plug, a presence change on a downstream port makes `devices` rescan below it: a new function is added and matched; a removed function is cut off ([reset](#reset)) and its record deleted.
 

@@ -62,7 +62,7 @@ The lazy base instances have `lazy` set, start at their first message ([lazy sta
 | `freeze` | `frozen: bool` | — | — | `restorable` |
 
 - `start` and `stop` write `InstanceSpec.stopped`; they and `redeliver` are also plan steps ([steps](14-changes.md#steps)).
-- `freeze` writes `SupervisorConfig { frozen: bool, probation: Probation }` at `/sys/config/supervisor`, `frozen` being `false` by default and `probation` holding the [probation](10-code.md#probation) defaults. While `frozen`, the intake of every instance other than a base instance stays paused. Only `console` holds `freeze` ([emergency controls](19-oversight.md#emergency-controls)).
+- `freeze` writes `SupervisorConfig { frozen: bool, probation: Probation }` at `/sys/config/supervisor`, `frozen` being `false` by default and `probation` holding the [probation](10-code.md#probation) defaults. While `frozen`, every instance but the base instances and those below `devices` stays [paused](06-execution.md#pauses). Only `console` holds `freeze` ([emergency controls](19-oversight.md#emergency-controls)).
 - Wiring: a `Control` grant over every moniker; ports to `store`, `journal`, `admission`, `boot` and `devices`.
 
 ## `devices`

@@ -516,7 +516,7 @@ A **request key** names a mutating request: `apply`, `call`, `confirm`, `cancel`
 
 ## Concurrency
 
-Commits are optimistic: each span validates the plan's read set at its [commit](11-store.md#transactions), and other writers commit freely between spans. Agents coordinate through branches, merges and `--expect` ([branches](11-store.md#branches)); no lock exists. Activation pauses intakes in [moniker](02-identifiers.md#monikers) order for at most `PlanConfig.activation_ms`, and two plans pausing a common [instance](06-execution.md#instances) pause it in that order.
+Commits are optimistic: each span validates the plan's read set at its [commit](11-store.md#transactions), and other writers commit freely between spans. Agents coordinate through branches, merges and `--expect` ([branches](11-store.md#branches)); no lock exists. Activation pauses intakes in [moniker](02-identifiers.md#monikers) order for at most `PlanConfig.activation_ms`, and of two plans pausing a common [instance](06-execution.md#instances), the later pauses it once the earlier has resumed it ([pauses](06-execution.md#pauses)).
 
 ## Timed plans
 

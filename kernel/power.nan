@@ -1,4 +1,4 @@
-//! Power off, through the sandbox's exit port, and reboot, through the reset register the FADT names, as the core carries them out with the watchdog stopped, the power settings it applies, the energy-performance preferences it writes on a machine with HWP, and its calibration of the power of a running CPU on a machine with RAPL.
+//! Power off, through the sandbox's exit port and the sleep registers the FADT names, and reboot, through its reset register, as the core carries them out once the machine rests and with the watchdog stopped, the power settings it applies, the energy-performance preferences it writes on a machine with HWP, and its calibration of the power of a running CPU on a machine with RAPL.
 
 const EXIT_PORT: u16 = 0xF4
 
@@ -13,6 +13,30 @@ registers ExitPort {
 registers ResetRegister {
     reset: u8 at 0x0 write
 } ResetRegister
+
+/// A PM1 control register, as an I/O port or in memory.
+registers SleepControl {
+    control: u16 at 0x0 read write
+} SleepControl
+
+/// The sleep control register of a hardware-reduced machine, as an I/O port or in memory.
+registers ReducedControl {
+    control: u8 at 0x0 write
+} ReducedControl
+
+/// The bits of a PM1 control register holding the sleep type, and the one that has the machine fall asleep with it.
+const SLEEP_TYPE: u16 = 0x1C00
+
+const SLEEP_ENABLE: u16 = 0x2000
+
+/// The bit of the sleep control register that has the machine fall asleep with the sleep type it takes two bits up.
+const REDUCED_ENABLE: u8 = 0x20
+
+/// The registers through which the FADT has the machine fall asleep and reset.
+struct PowerRegisters derives Copy {
+    sleep: Option[acpi::SleepRegisters]
+    reset: Option[acpi::ResetRegister]
+} PowerRegisters
 
 /// The time a CPU waits after writing its energy-performance preference before it writes another.
 const PREFERENCE_PACE_NS: u64 = 10_000_000
@@ -183,27 +207,33 @@ test calibrations_divide_the_energy_by_the_work for power_mw {
 /// The time after a power off or a reboot by which the machine stopped, else the watchdog counts again.
 const SWITCH_WAIT_MS: u64 = 5_000
 
-/// Carries out each power off or reboot `orders` brings, a reboot through the reset register `reset` when the FADT names one, the watchdog stopped meanwhile and armed again when the machine still runs 5 s on, applies each setting of power to `cpus`, and times the watchdog, for as long as they come.
-fn switch_power(take orders: task::Receiver[power::Switching], reset: Option[acpi::ResetRegister], cpus: mem::Shared[sched::State], clock: sys::Clock) fails task::Cancelled uses wait {
+/// Carries out each order `orders` brings: a power off through the exit port and the sleep registers of `firmware`, or a reboot through its reset register, once `core` has the machine at rest and with the watchdog stopped; the settings of power, which it applies to `cpus`; the watchdog's timeout; a halt.
+fn switch_power(
+    take orders: task::Receiver[power::Switching],
+    core: runner::Core,
+    firmware: PowerRegisters,
+    cpus: mem::Shared[sched::State],
+    clock: sys::Clock,
+    ) fails task::Cancelled uses wait {
     var receiver = orders
     loop {
         let Some(switching) = try await mut receiver.receive() else {
             return
         }
         match switching {
-            power::Switching.Off => {
+            power::Switching.Off(sleep: sleep, failed: failed) => {
+                try await core.rest(clock)
                 cpus.contents().stop_watchdog()
-                var port = trusted "the exit port is I/O port 0xF4, which the sandbox decodes and the core maps nowhere else" { hw::Ports[ExitPort].map(port: EXIT_PORT) }
-                mut port.write(ExitPort.status, value: OFF)
-                take port.unmap()
-                try await clock.sleep(SWITCH_WAIT_MS)
-                cpus.contents().resume_watchdog()
+                power_off(firmware.sleep, types: sleep)
+                try await go_on(core, cpus: cpus.contents(), clock)
+                discard attempt await failed.send(Unit)
             }
-            power::Switching.Reboot => {
+            power::Switching.Reboot(failed: failed) => {
+                try await core.rest(clock)
                 cpus.contents().stop_watchdog()
-                reboot(reset)
-                try await clock.sleep(SWITCH_WAIT_MS)
-                cpus.contents().resume_watchdog()
+                reboot(firmware.reset)
+                try await go_on(core, cpus: cpus.contents(), clock)
+                discard attempt await failed.send(Unit)
             }
             power::Switching.Apply(busy_mw: busy_mw, preferences: preferences, idle_states: idle_states) => cpus.contents().apply(busy_mw, preferences, idle_states: idle_states_of(idle_states))
             power::Switching.Watchdog(timeout_s: timeout_s) => cpus.contents().time_watchdog(timeout_s)
@@ -211,6 +241,80 @@ fn switch_power(take orders: task::Receiver[power::Switching], reset: Option[acp
         }
     }
 } switch_power
+
+/// Arms the watchdog again and has every instance go on, once the machine still runs 5 s after it was to stop.
+fn go_on(core: runner::Core, cpus: sched::State, clock: sys::Clock) fails task::Cancelled uses wait {
+    try await clock.sleep(SWITCH_WAIT_MS)
+    cpus.resume_watchdog()
+    try await core.reopen()
+} go_on
+
+/// Ends the sandbox's run through its exit port, then has the machine fall asleep through the registers `named` with the sleep types `types`, when its firmware gives both.
+fn power_off(named: Option[acpi::SleepRegisters], types: Option[devices::aml::Sleep]) {
+    var port = trusted "the exit port is I/O port 0xF4, which the sandbox decodes and the core maps nowhere else" { hw::Ports[ExitPort].map(port: EXIT_PORT) }
+    mut port.write(ExitPort.status, value: OFF)
+    take port.unmap()
+    let Some(sleep) = types else {
+        return
+    }
+    match named {
+        Some(acpi::SleepRegisters.Pm1(a: a, b: b)) => fall_asleep(a, b, sleep)
+        Some(acpi::SleepRegisters.Reduced(control)) => write_reduced(control, value: ((sleep.a & 7) << 2) | REDUCED_ENABLE)
+        None => {
+        }
+    }
+} power_off
+
+/// Writes the sleep types `sleep` to the PM1 control registers `a` and `b`, which keep their other bits, then has the machine fall asleep with them.
+fn fall_asleep(a: acpi::Register, b: Option[acpi::Register], sleep: devices::aml::Sleep) {
+    let first_typed = (read_control(a) & ~(SLEEP_TYPE | SLEEP_ENABLE)) | ((u16.widen(sleep.a) & 7) << 10)
+    write_control(a, value: first_typed)
+    let Some(other) = b else {
+        write_control(a, value: first_typed | SLEEP_ENABLE)
+        return
+    }
+    let other_typed = (read_control(other) & ~(SLEEP_TYPE | SLEEP_ENABLE)) | ((u16.widen(sleep.b) & 7) << 10)
+    write_control(other, value: other_typed)
+    write_control(a, value: first_typed | SLEEP_ENABLE)
+    write_control(other, value: other_typed | SLEEP_ENABLE)
+} fall_asleep
+
+fn read_control(control: acpi::Register) -> u16 {
+    if control.io {
+        var port = trusted "the FADT names this I/O port as a PM1 control register, which nothing else maps" { hw::Ports[SleepControl].map(port: u16.truncate(control.address)) }
+        let held = mut port.read(SleepControl.control)
+        take port.unmap()
+        return held
+    }
+    var memory = trusted "the FADT names this register as a PM1 control register, which nothing else maps" { hw::Mmio[SleepControl].map(phys: control.address) }
+    let held = mut memory.read(SleepControl.control)
+    take memory.unmap()
+    return held
+} read_control
+
+fn write_control(control: acpi::Register, value: u16) {
+    if control.io {
+        var port = trusted "the FADT names this I/O port as a PM1 control register, which nothing else maps" { hw::Ports[SleepControl].map(port: u16.truncate(control.address)) }
+        mut port.write(SleepControl.control, value)
+        take port.unmap()
+        return
+    }
+    var memory = trusted "the FADT names this register as a PM1 control register, which nothing else maps" { hw::Mmio[SleepControl].map(phys: control.address) }
+    mut memory.write(SleepControl.control, value)
+    take memory.unmap()
+} write_control
+
+fn write_reduced(control: acpi::Register, value: u8) {
+    if control.io {
+        var port = trusted "the FADT names this I/O port as the machine's sleep control register, which nothing else maps" { hw::Ports[ReducedControl].map(port: u16.truncate(control.address)) }
+        mut port.write(ReducedControl.control, value)
+        take port.unmap()
+        return
+    }
+    var memory = trusted "the FADT names this register as the machine's sleep control register, which nothing else maps" { hw::Mmio[ReducedControl].map(phys: control.address) }
+    mut memory.write(ReducedControl.control, value)
+    take memory.unmap()
+} write_reduced
 
 /// Runs the core's work whose timers never wake a machine at rest: the watchdog's refresh, and the sampling of the metrics through `meters` into `backlog`.
 fn run_deferrable(take meters: Meters, backlog: journal::Backlog, config: runner::Config) fails task::Cancelled uses wait {
@@ -274,21 +378,18 @@ fn idle_states_of(states: Array[Option[power::IdleState], power::MOST_IDLE_STATE
 } idle_states_of
 
 /// Applying the power settings sets the power of a running CPU the core charges energy at, the energy-performance preference of each class, and the MWAIT states an idle CPU enters on a machine with MWAIT.
-test settings_apply_to_the_cores_state for switch_power {
+test settings_apply_to_the_cores_state for idle_states_of {
     let world = testing::world()
     var places = mem::List[sched::Place].empty(world.alloc)
     mut places.push(sched::Place(package_id: 0, core: 0, cache: 0, node: 0))
     let cpus = mem::Shared.of(sched::State.of(take places, clock: world.clock, mwait: true, hwp: false, rapl: false, alloc: world.alloc), alloc: world.alloc)
-    let task::Channel(sender: orders, receiver: ordered) = task::Channel[power::Switching].bounded(1, alloc: world.alloc)
     let before = cpus.contents().busy_mw.contents().load()
     var preferences = Array[u8, 3].filled(10)
     preferences[1] = 20
     preferences[2] = 30
     var states = Array[Option[power::IdleState], power::MOST_IDLE_STATES].filled(None)
     states[0] = Some(power::IdleState(hint: 0x20, exit_latency_us: 2))
-    try await orders.send(power::Switching.Apply(busy_mw: 2_500, preferences: preferences, idle_states: states))
-    discard orders
-    try await switch_power(take ordered, reset: None, cpus: cpus.share(), clock: world.clock)
+    cpus.contents().apply(busy_mw: 2_500, preferences, idle_states: idle_states_of(states))
     let after = cpus.contents().busy_mw.contents().load()
     let applied = cpus.contents().preferences.load()
     let scheduler = sched::Scheduler.of(cpus.share())

@@ -1,4 +1,4 @@
-//! The supervisor: the base instance that starts the base instances in their order, then reconciles the instances that run with `/sys/instances` and `/sys/config` and the bundles the core holds for their contributions with `/sys/code`, has `admission` judge the admitted bundles again when `/sys/policy` or `/sys/principals` change, pauses the intake of every instance but the base ones while its configuration is frozen, and stops and restarts instances.
+//! The supervisor: the base instance that starts the base instances in their order, then reconciles the instances that run with `/sys/instances` and `/sys/config` and the bundles the core holds for their contributions with `/sys/code`, has `admission` judge the admitted bundles again when `/sys/policy` or `/sys/principals` change, has the runner freeze the machine while its configuration asks for it, and stops and restarts instances.
 
 /// The key of the keyed task that starts the base instances, then subscribes to the desired state.
 const STARTING: u64 = 1
@@ -12,10 +12,8 @@ const HOLDING_PASS: u64 = 3
 /// The key of the keyed task asking `admission` to judge the admitted bundles again.
 const READMITTING: u64 = 4
 
-/// The keys of the keyed tasks reading whether the configuration is frozen, and pausing or resuming the intake of the instances.
+/// The key of the keyed task freezing the machine, or ending its freeze, as the configuration asks.
 const FREEZING: u64 = 5
-
-const PAUSING: u64 = 6
 
 /// A subscription's first commit when it tells of the commits from now on only.
 const FROM_NOW: ident::CommitId = ident::CommitId(number: 0xFFFF_FFFF_FFFF_FFFF)
@@ -62,8 +60,6 @@ pub protocol Supervisor {
     fn left(update: Update, version: u64) limits traceless
     /// Restores the earlier specification of the instance of `update`, unless a commit wrote it after `written`.
     fn restore(update: Update, written: u64) limits traceless
-    /// The commit `reached` left `frozen` in `/sys/config/supervisor`.
-    fn froze(frozen: bool, reached: u64) limits traceless
     /// The request `request` ended with `reply`.
     fn answered(request: u64, reply: sys::Encoded) limits traceless
 } Supervisor
@@ -113,15 +109,13 @@ pub closed struct Env {
     pub alloc: mem::Alloc
 } Env
 
-/// The supervisor's state: the monikers whose specifications it last found in `/sys/instances`, which a later pass deletes when their specifications are gone, whether a pass is under way and the cause, as a header holds it, of the work another is due for after it, the sources of the `drivers` entries of the bundles the core holds, as the last holding pass gave them, `None` before the first, how far a holding pass is, whether its configuration is frozen, and the last commit it read its configuration at.
+/// The supervisor's state: the monikers whose specifications it last found in `/sys/instances`, which a later pass deletes when their specifications are gone, whether a pass is under way and the cause, as a header holds it, of the work another is due for after it, the sources of the `drivers` entries of the bundles the core holds, as the last holding pass gave them, `None` before the first, and how far a holding pass is.
 pub closed struct Supervision derives Render, Encode {
     pub listed: mem::List[ident::Moniker]
     pub reconciling: bool
     pub due: Option[u64]
     pub sources: Option[mem::List[devices::Sourced]]
     pub pass: Pass
-    pub frozen: bool
-    pub configured_at: Option[u64]
 } Supervision
 
 /// Whether a holding pass is under way, and whether another is due after it, for work of a cause as a header holds it.
@@ -149,7 +143,7 @@ pub fn Env.build(take world: nanos::World, registries: devices::Registries, reco
     return Env(control: try nanos::Cap[os::Control].get(world.caps, key: "control"), devices: devices, tree: tree, live: live, admission: admitting, registries: registries, recovery: recovery, exec: world.exec, alloc: world.alloc)
 } Env.build
 
-pub fn Supervision.start(mut env: Env) -> Supervision = Supervision(listed: mem::List.empty(env.alloc), reconciling: false, due: None, sources: None, pass: Pass.Idle, frozen: false, configured_at: None)
+pub fn Supervision.start(mut env: Env) -> Supervision = Supervision(listed: mem::List.empty(env.alloc), reconciling: false, due: None, sources: None, pass: Pass.Idle)
 
 /// Once started, starts the base instances in their order, then subscribes to the desired state, whose commits since genesis each start a reconciling pass.
 pub fn Supervision.resume(mut self, reason: sys::ResumeReason, mut env: Env, mut cx: sys::Cx[Supervisor]) {
@@ -272,7 +266,7 @@ fn Supervision.answered(
     mut cx.cancel(key: ANSWERING + request)
 } Supervision.answered
 
-/// Reconciles with a commit's desired state: a pass over every specification and an Env rebuild of each instance other than itself and `net` whose configuration record it changed, when it changed either, `net` reaching the commit without one, a reading of its own configuration when it changed it, a holding pass when it changed `/sys/code`, and a judgement of the admitted bundles when it changed `/sys/policy` or `/sys/principals`.
+/// Reconciles with a commit's desired state: a pass over every specification and an Env rebuild of each instance other than itself and `net` whose configuration record it changed, when it changed either, `net` reaching the commit without one, a freeze of the machine or its end when it changed its own, a holding pass when it changed `/sys/code`, and a judgement of the admitted bundles when it changed `/sys/policy` or `/sys/principals`.
 pub fn Supervision.changed(
     mut self,
     take subscription: u64,
@@ -286,6 +280,7 @@ pub fn Supervision.changed(
     var specified = more > 0
     var policed = false
     var rekeyed = false
+    var reconfigured = more > 0
     for path in paths {
         if path.text.as_str().starts_with("/sys/code") {
             admitted = true
@@ -304,7 +299,7 @@ pub fn Supervision.changed(
             continue
         }
         if moniker.text.as_str() == "supervisor" {
-            read_frozen(mut cx, tree: env.tree, reached: commit.number, alloc: env.alloc)
+            reconfigured = true
             continue
         }
         let order = match os::follows_config(moniker) {
@@ -312,6 +307,9 @@ pub fn Supervision.changed(
             false => Carried.Rebuild
         }
         carry_out(mut cx, control: env.control, tree: env.tree, take moniker, order, reached: Some(commit.number), alloc: env.alloc)
+    }
+    if reconfigured {
+        freeze(mut cx, control: env.control, tree: env.tree, alloc: env.alloc)
     }
     if admitted {
         mut self.hold(cause: os::Header.current().cause, mut env, mut cx)
@@ -328,80 +326,20 @@ pub fn Supervision.changed(
     }
 } Supervision.changed
 
-/// Reads from a keyed task whether `/sys/config/supervisor` is frozen.
-fn read_frozen(mut cx: sys::Cx[Supervisor], tree: Option[store::service::View], reached: u64, alloc: mem::Alloc) {
+/// Freezes the machine from a keyed task, or ends its freeze, as the configuration asks.
+fn freeze(mut cx: sys::Cx[Supervisor], control: os::Control, tree: Option[store::service::View], alloc: mem::Alloc) {
     let Some(view) = tree else {
         return
     }
     mut cx.spawn(key: FREEZING, run: fn(out: sys::Outbox[Supervisor]) fails task::Cancelled uses wait limits stack 32_768 {
-        let node = match first attempt await view.get(desired("/config/supervisor", alloc), at: None, alloc) {
-            Ok(found) => found
-            Err(store::service::ViewError.Cancelled(cancelled)) => fail cancelled
-            Err(_) => return
-        }
-        let Some(value) = node.value else {
-            return
-        }
-        discard attempt await out.froze(frozen: frozen_of(value.view(), alloc), reached)
+        try await follow_freeze(control, view, alloc)
     })
-} read_frozen
-
-/// Whether the configuration record `raw` is frozen.
-validator fn frozen_of(raw: Untrusted[Slice[u8]], alloc: mem::Alloc) -> bool {
-    return match attempt mem::wire::Codec[SupervisorConfig].decode(raw, alloc) {
-        Ok(config) => config.frozen
-        Err(_) => false
-    }
-} frozen_of
-
-/// Pauses or resumes, as `frozen` changed, the intake of every instance but the base ones.
-fn Supervision.froze(
-    mut self,
-    take frozen: bool,
-    take reached: u64,
-    mut env: Env,
-    mut cx: sys::Cx[Supervisor],
-    ) {
-    self.configured_at = Some(reached)
-    if frozen == self.frozen {
-        carry_out(mut cx, control: env.control, tree: env.tree, moniker: own_moniker(), order: Carried.Follow, reached: Some(reached), alloc: env.alloc)
-        return
-    }
-    self.frozen = frozen
-    mut self.pause_all(mut env, mut cx)
-} Supervision.froze
+} freeze
 
 /// The supervisor's own moniker.
 fn own_moniker() -> ident::Moniker {
     return ident::Moniker(text: text::Fixed[59].of("supervisor"))
 } own_moniker
-
-/// Has a keyed task pause the intake of each instance listed but the base ones while frozen, or resume it, then tell that the supervisor reached the commit it read its configuration at.
-fn Supervision.pause_all(mut self, mut env: Env, mut cx: sys::Cx[Supervisor]) {
-    var others = mem::List[ident::Moniker].empty(env.alloc)
-    for moniker in self.listed {
-        if not os::is_base(moniker) {
-            mut others.push(ident::Moniker(text: moniker.text))
-        }
-    }
-    let frozen = self.frozen
-    let reached = self.configured_at
-    let control = env.control
-    let alloc = env.alloc
-    mut cx.spawn(key: PAUSING, run: fn[take others](out: sys::Outbox[Supervisor]) fails task::Cancelled uses wait limits stack 16_384 {
-        for moniker in take others {
-            let paused = match frozen {
-                true => attempt await control.pause(take moniker, alloc)
-                false => attempt await control.resume(take moniker, alloc)
-            }
-            try settled(take paused)
-        }
-        let Some(commit) = reached else {
-            return
-        }
-        try settled(attempt await control.converge(own_moniker(), stopped: None, desired: commit, alloc))
-    })
-} Supervision.pause_all
 
 /// Has `admission` judge the admitted bundles again, from a keyed task, with the policy as the commit `changed` left it when it names one.
 fn readmit(mut cx: sys::Cx[Supervisor], admitting: Option[os::Port[admission::Admitting]], changed: Option[u64], alloc: mem::Alloc) {
@@ -519,9 +457,6 @@ fn Supervision.reconciled(
         }
     }
     self.reconciling = false
-    if self.frozen {
-        mut self.pause_all(mut env, mut cx)
-    }
     match self.due {
         Some(cause) => {
             self.due = None

@@ -1,5 +1,13 @@
 //! Pauses: an instance held between its handler calls, its calls waiting in its intake, the calls replayed on it meanwhile, and the messages and keyed tasks the replays gave, which it keeps until each is released, delivered or dropped.
 
+/// A pause of an instance, for `by`, ordered through the grant `grant` in work of the cause `cause`: `done`, where its order hears that it holds, until the holder of the instance's domain has it.
+struct Pause {
+    by: os::Pauser
+    grant: Option[u64]
+    cause: u64
+    done: Option[task::Sender[Result[os::Outcome, os::ControlError]]]
+} Pause
+
 /// A replay ordered on a paused instance: its call, the dead letter it delivers again, the branch its Views of `main` reach and the readings its clock and random source serve meanwhile, where its outcome goes, and the cause ordering it.
 struct Waking {
     call: os::ForkCall
@@ -16,45 +24,54 @@ struct Replaying {
     handled: Handled
 } Replaying
 
-/// Carries out `action`, ordered under the cause `cause`, when it pauses or resumes the instance, or replays on it, or releases, delivers or drops what its replays keep, telling `done`; `request.invalid-operand` for any other action.
+/// Carries out `action`, ordered through the grant `grant` under the cause `cause`, when it pauses or resumes the instance, or replays on it, or releases, delivers or drops what its replays keep, or has it keep a checkpoint, telling `done`; `request.invalid-operand` for any other action, and for a job.
 fn Shared.pause_order[J: Journal](
     self,
     mut driver: Driver,
     take action: os::Action,
     take done: task::Sender[Result[os::Outcome, os::ControlError]],
+    grant: Option[u64],
     cause: u64,
     sender: task::Sender[Input],
     journal: J,
     s: task::Scope,
     ) fails task::Cancelled uses wait {
+    if driver.job.is_some() {
+        discard attempt await done.send(Err(os::ControlError.Invalid))
+        return
+    }
     let now_ns = now(self.config.clock)
     match action {
-        os::Action.Pause => try await mut driver.pause(take done)
-        os::Action.Resume => {
-            try await mut driver.resume(now_ns)
+        os::Action.Pause(by: by) => try await mut driver.pause(by, grant, cause, take done)
+        os::Action.Resume(by: by) => {
+            try await mut driver.resume(by, cause, now_ns)
             discard attempt await done.send(Ok(os::Outcome.Done))
         }
         os::Action.Replay(call: call, redelivery: redelivery, branch: branch, recorded: recorded) => try await self.replay(mut driver, waking: Waking(call: take call, redelivery: redelivery, branch: take branch, recorded: take recorded, done: take done, cause: cause), sender, journal, s)
         os::Action.Release(kept: kept) => {
-            let staying = mut driver.release_messages(kept)
+            let staying = mut driver.release_messages(kept, cause)
             try await self.fall_due(mut driver, now_ns, sender, journal, s)
-            try await driver.hold_order(HolderOrder.Release(staying: staying, done: take done))
+            try await driver.hold_order(HolderOrder.Release(cause: cause, staying: staying, done: take done))
         }
         os::Action.Deliver(kept: kept) => {
             if kept.task {
-                try await driver.hold_order(HolderOrder.Deliver(done: take done))
+                try await driver.hold_order(HolderOrder.Deliver(cause: cause, done: take done))
                 return
             }
-            let delivered = mut driver.release_message(kept.blake3)
+            let delivered = mut driver.release_message(kept.blake3, cause)
             try await self.fall_due(mut driver, now_ns, sender, journal, s)
             discard attempt await done.send(match delivered {
                 true => Ok(os::Outcome.Done)
                 false => Err(os::ControlError.Missing)
             })
         }
-        os::Action.Discard => {
-            mut driver.kept.truncate(0)
-            try await driver.hold_order(HolderOrder.Discard(done: take done))
+        os::Action.Discard(every: every) => try await mut driver.discard_kept(match every {
+            true => None
+            false => Some(cause)
+        }, take done)
+        os::Action.Checkpoint => {
+            driver.checkpointing = Some(take done)
+            try await mut driver.hold_checkpoint()
         }
         else => {
             discard attempt await done.send(Err(os::ControlError.Invalid))
@@ -62,46 +79,227 @@ fn Shared.pause_order[J: Journal](
     }
 } Shared.pause_order
 
-/// Pauses the instance, telling `done` once no handler of its component runs.
-fn Driver.pause(mut self, take done: task::Sender[Result[os::Outcome, os::ControlError]]) fails task::Cancelled uses wait {
-    if self.paused {
-        discard attempt await done.send(Ok(os::Outcome.Done))
-        return
+/// Pauses every instance a freeze reaches, and each created from then on, or ends their pauses, as the commit `commit` asks through an order of the grant `grant` in work of the cause `cause`: tells `done` from a task of `s` once every pause holds or has ended.
+fn Shared.freeze(
+    self,
+    frozen: bool,
+    commit: u64,
+    grant: Option[u64],
+    take done: task::Sender[Result[os::Outcome, os::ControlError]],
+    cause: u64,
+    s: task::Scope,
+    ) fails task::Cancelled uses wait {
+    let alloc = self.config.alloc
+    let directory = self.directory.share()
+    match await when mut directory => mut directory.freeze(frozen, commit, grant) {
+        Some(outcome) => {
+            discard attempt await done.send(take outcome)
+            return
+        }
+        None => {
+        }
     }
-    self.paused = true
-    self.pausing = Some(take done)
-    try await mut self.pause_holder()
+    let heard = try await order_each(self.routes.share(), reached: os::freezes, action: fn() => match frozen {
+        true => os::Action.Pause(by: os::Pauser.Freeze)
+        false => os::Action.Resume(by: os::Pauser.Freeze)
+    }, grant, cause, alloc)
+    discard s.spawn(fn[take heard, take done]() fails task::Cancelled uses wait limits stack 8_192 {
+        try await all_answered(take heard)
+        discard attempt await done.send(Ok(os::Outcome.Done))
+    })
+} Shared.freeze
+
+/// Gives the driver of each instance `reached` takes an order for what `action` makes, through the grant `grant` in work of the cause `cause`: where each is answered.
+fn order_each(
+    routes: task::Cown[mem::Map[ident::Moniker, task::Sender[Input]]],
+    reached: fn(moniker: ident::Moniker) -> bool limits pure, terminates,
+    action: fn() -> os::Action limits pure, terminates,
+    grant: Option[u64],
+    cause: u64,
+    alloc: mem::Alloc,
+    ) -> mem::List[task::Receiver[Result[os::Outcome, os::ControlError]]] fails task::Cancelled uses wait {
+    var heard = mem::List[task::Receiver[Result[os::Outcome, os::ControlError]]].empty(alloc)
+    for each in await when routes => routed(routes, alloc) {
+        if not reached(each.moniker) {
+            continue
+        }
+        let task::Channel(sender: ended, receiver: outcome) = task::Channel[Result[os::Outcome, os::ControlError]].bounded(1, alloc)
+        let order = os::Order(action: action(), moniker: ident::Moniker(text: each.moniker.text), grant: grant, done: take ended, cause: cause)
+        discard attempt await each.inputs.send(Input.Order(mem::Heap.of(alloc).boxed(take order)))
+        mut heard.push(take outcome)
+    }
+    return heard
+} order_each
+
+/// Returns once each order of `heard` is answered, or dropped.
+fn all_answered(take heard: mem::List[task::Receiver[Result[os::Outcome, os::ControlError]]]) fails task::Cancelled uses wait {
+    for outcome in take heard {
+        var receiver = outcome
+        discard try await mut receiver.receive()
+    }
+} all_answered
+
+/// Freezes the machine or ends its freeze, as the commit `commit` asks. The answer of an order that does neither: `instance.denied` when `grant` does not act for `system`, `Done` when a later commit asked already.
+fn Directory.freeze(mut self, frozen: bool, commit: u64, grant: Option[u64]) -> Option[Result[os::Outcome, os::ControlError]] {
+    if not self.acts_for_system(grant) {
+        return Some(Err(os::ControlError.Denied))
+    }
+    if commit < self.frozen_at {
+        return Some(Ok(os::Outcome.Done))
+    }
+    self.frozen = frozen
+    self.frozen_at = commit
+    return None
+} Directory.freeze
+
+/// Has every driver end its instance's pauses for the plans applied through the grant `grant`, then tells `done`.
+fn Shared.end_plans(self, grant: Option[u64], take done: task::Sender[Result[os::Outcome, os::ControlError]]) fails task::Cancelled uses wait {
+    match grant {
+        Some(number) => {
+            let routes = self.routes.share()
+            let alloc = self.config.alloc
+            for each in await when routes => routed(routes, alloc) {
+                discard attempt await each.inputs.send(Input.Interrupted(grant: number))
+            }
+        }
+        None => {
+        }
+    }
+    discard attempt await done.send(Ok(os::Outcome.Done))
+} Shared.end_plans
+
+/// Orders, from tasks of `s`, the end of the plans the instance applied through the `Control` capabilities of the domain it left, behind the orders it gave through them: its next domain waits for it, so that no pause that domain orders ends with them.
+fn Shared.leave_plans(self, mut driver: Driver, s: task::Scope) {
+    let alloc = self.config.alloc
+    for at in 0..<driver.minted.controls.len() {
+        let task::Channel(sender: done, receiver: parted) = task::Channel[Result[os::Outcome, os::ControlError]].bounded(1, alloc)
+        let order = os::Order(action: os::Action.Interrupt, moniker: ident::Moniker(text: driver.moniker.text), grant: Some(driver.minted.controls[at].grant), done: take done, cause: driver.cause)
+        let orders = self.orders.split()
+        discard s.spawn(fn[take order, take orders]() fails task::Cancelled uses wait limits stack 8_192 {
+            discard attempt await orders.send(take order)
+        })
+        mut driver.parting.push(take parted)
+    }
+} Shared.leave_plans
+
+/// What tells that the plans the instance's last domain applied have ended, taken from the driver.
+fn Driver.take_parting(mut self) -> mem::List[task::Receiver[Result[os::Outcome, os::ControlError]]] {
+    var parting = mem::List[task::Receiver[Result[os::Outcome, os::ControlError]]].empty(self.alloc)
+    while self.parting.len() > 0 {
+        mut parting.push(mut self.parting.remove(0))
+    }
+    return parting
+} Driver.take_parting
+
+/// Pauses the instance for `by`, as an order through the grant `grant` in work of the cause `cause`, telling `done` once the pause holds. One the instance is already paused for holds again once no handler of its component runs, and takes the place of one that waits to hold, whose order is answered `port.stopped`.
+fn Driver.pause(
+    mut self,
+    by: os::Pauser,
+    grant: Option[u64],
+    cause: u64,
+    take done: task::Sender[Result[os::Outcome, os::ControlError]],
+    ) fails task::Cancelled uses wait {
+    match self.pause_for(by, cause) {
+        Some(at) => {
+            let former = mut self.pauses[at].done.extract()
+            self.pauses[at].done = Some(take done)
+            match former {
+                Some(waiting) => {
+                    discard attempt await waiting.send(Err(os::ControlError.Stopped))
+                }
+                None => {
+                }
+            }
+        }
+        None => mut self.pauses.push(Pause(by: by, grant: grant, cause: cause, done: Some(take done)))
+    }
+    try await mut self.hold_pauses()
 } Driver.pause
 
-/// Hands the order waiting for the instance to pause to the holder of its domain once no call is outstanding.
-fn Driver.pause_holder(mut self) fails task::Cancelled uses wait {
-    let calling = match self.domain {
-        Some(domain) => domain.outstanding.is_some()
+/// Where the instance's pause for `by` lies, a plan's being the one of the cause `cause`.
+fn Driver.pause_for(self, by: os::Pauser, cause: u64) -> Option[usize] {
+    return self.pauses.position(fn(pause: Pause) => pause.by == by and (by != os::Pauser.Plan or pause.cause == cause))
+} Driver.pause_for
+
+/// Hands each pause that waits to hold to the holder of the instance's domain, once no call is outstanding, but that of a plan while an earlier plan has one.
+fn Driver.hold_pauses(mut self) fails task::Cancelled uses wait {
+    if self.dispatching().is_some() {
+        return
+    }
+    var planned = false
+    for at in 0..<self.pauses.len() {
+        if self.pauses[at].by == os::Pauser.Plan {
+            if planned {
+                continue
+            }
+            planned = true
+        }
+        match mut self.pauses[at].done.extract() {
+            Some(done) => try await self.hold_order(HolderOrder.Pause(done: take done))
+            None => {
+            }
+        }
+    }
+} Driver.hold_pauses
+
+/// Whether the pause of the plan of the cause `cause` holds.
+fn Driver.held_for(self, cause: u64) -> bool {
+    return match self.pauses.position(fn(pause: Pause) => pause.by == os::Pauser.Plan) {
+        Some(at) => self.pauses[at].cause == cause and self.pauses[at].done.is_none()
         None => false
     }
-    if calling {
-        return
-    }
-    let Some(done) = mut self.pausing.extract() else {
-        return
-    }
-    try await self.hold_order(HolderOrder.Pause(done: take done))
-} Driver.pause_holder
+} Driver.held_for
 
-/// Ends the instance's pause, its queued calls reaching it from `now_ns` on; an order waiting for the pause is answered `port.stopped`.
-fn Driver.resume(mut self, now_ns: u64) fails task::Cancelled uses wait {
-    if not self.paused {
+/// Ends the instance's pause for `by`, a plan's being the one of the cause `cause`: one that still waited to hold is answered `port.stopped`. Once none is left, the queued calls reach the instance from `now_ns` on.
+fn Driver.resume(mut self, by: os::Pauser, cause: u64, now_ns: u64) fails task::Cancelled uses wait {
+    let Some(at) = self.pause_for(by, cause) else {
         return
     }
-    self.paused = false
-    match mut self.pausing.extract() {
+    let Pause(by: _, grant: _, cause: _, done: waiting) = mut self.pauses.remove(at)
+    match waiting {
         Some(done) => {
             discard attempt await done.send(Err(os::ControlError.Stopped))
         }
-        None => try await self.hold_order(HolderOrder.Resume)
+        None => {
+        }
     }
+    if self.pauses.len() == 0 {
+        try await self.hold_order(HolderOrder.Resume)
+    }
+    try await mut self.hold_checkpoint()
     try await mut self.deliver(now_ns)
 } Driver.resume
+
+/// Hands the checkpoint asked of the instance to the holder of its domain once no plan pauses it, as what a plan's replays changed waits for its commit.
+fn Driver.hold_checkpoint(mut self) fails task::Cancelled uses wait {
+    if self.pauses.position(fn(pause: Pause) => pause.by == os::Pauser.Plan).is_some() {
+        return
+    }
+    match mut self.checkpointing.extract() {
+        Some(done) => try await self.hold_order(HolderOrder.Checkpoint(done: take done))
+        None => {
+        }
+    }
+} Driver.hold_checkpoint
+
+/// Ends the instance's pauses for the plans applied through the grant `grant`, whose holder left its domain, and drops what their replays keep.
+fn Driver.interrupted(mut self, grant: u64, now_ns: u64) fails task::Cancelled uses wait {
+    loop {
+        let Some(at) = self.pauses.position(fn(pause: Pause) => pause.by == os::Pauser.Plan and pause.grant == Some(grant)) else {
+            return
+        }
+        let cause = self.pauses[at].cause
+        let task::Channel(sender: done, receiver: _) = task::Channel[Result[os::Outcome, os::ControlError]].bounded(1, alloc: self.alloc)
+        try await mut self.discard_kept(Some(cause), take done)
+        try await mut self.resume(os::Pauser.Plan, cause, now_ns)
+    }
+} Driver.interrupted
+
+/// Drops the messages and has the holder drop the keyed tasks the instance's replays keep, those of the cause `cause` alone when given, telling `done`.
+fn Driver.discard_kept(mut self, cause: Option[u64], take done: task::Sender[Result[os::Outcome, os::ControlError]]) fails task::Cancelled uses wait {
+    mut self.kept.retain(keep: fn(each: KeptSent) => cause.is_some() and cause != Some(each.message.header.cause))
+    try await self.hold_order(HolderOrder.Discard(cause: cause, done: take done))
+} Driver.discard_kept
 
 /// Hands `order` to the holder of the running domain, or answers it: as one that lapsed when no domain runs, or `port.full` when it finds no place.
 fn Driver.hold_order(self, take order: HolderOrder) fails task::Cancelled uses wait {
@@ -117,9 +315,9 @@ fn Driver.hold_order(self, take order: HolderOrder) fails task::Cancelled uses w
     }
 } Driver.hold_order
 
-/// Has the holder of the domain that has just started pause its component when the instance is paused.
+/// Has the holder of the domain that has just started pause its component when a pause of the instance holds.
 fn Driver.pause_started(self) fails task::Cancelled uses wait {
-    if self.paused {
+    if self.pauses.position(fn(pause: Pause) => pause.done.is_none()).is_some() {
         let task::Channel(sender: done, receiver: _) = task::Channel[Result[os::Outcome, os::ControlError]].bounded(1, alloc: self.alloc)
         try await self.hold_order(HolderOrder.Pause(done: take done))
     }
@@ -138,7 +336,7 @@ fn Shared.replay[J: Journal](
         discard attempt await waking.done.send(Err(os::ControlError.NotForkable))
         return
     }
-    if driver.lifecycle != Some(os::Lifecycle.Hibernated) or not driver.paused or driver.waking.is_some() {
+    if driver.lifecycle != Some(os::Lifecycle.Hibernated) or not driver.held_for(waking.cause) or driver.waking.is_some() {
         try await mut driver.replay(take waking)
         return
     }
@@ -154,7 +352,7 @@ fn Driver.replay(mut self, take waking: Waking) fails task::Cancelled uses wait 
         discard attempt await done.send(Err(os::ControlError.Stopped))
         return
     }
-    if not self.paused or self.pausing.is_some() or self.replaying.is_some() or domain.outstanding.is_some() {
+    if not self.held_for(cause) or self.replaying.is_some() or domain.outstanding.is_some() {
         discard attempt await done.send(Err(os::ControlError.Invalid))
         return
     }
@@ -171,10 +369,12 @@ fn Driver.replay(mut self, take waking: Waking) fails task::Cancelled uses wait 
     self.replaying = Some(Replaying(done: take done, handled: take handled))
 } Driver.replay
 
-/// Tells the replay running on the instance its outcome `outcome`, keeps the messages `kept` it gave, and gives the note of the dead letter it delivered again once it was handled.
+/// Tells the replay running on the instance its outcome `outcome`, keeps the messages `kept` it gave while the pause of its plan holds, and gives the note of the dead letter it delivered again once it was handled.
 fn Driver.replayed(mut self, take outcome: Result[os::Replayed, os::ControlError], take kept: mem::List[KeptSent]) -> Option[Noted] fails task::Cancelled uses wait {
     for message in take kept {
-        mut self.kept.push(take message)
+        if self.held_for(message.message.header.cause) {
+            mut self.kept.push(take message)
+        }
     }
     let Some(replaying) = mut self.replaying.extract() else {
         return None
@@ -215,8 +415,8 @@ fn Driver.woken(mut self) fails task::Cancelled uses wait {
     discard attempt await waking.done.send(Err(os::ControlError.Stopped))
 } Driver.woken
 
-/// Has each message the instance's replays keep fall due again but one per message `names` names, and gives how many keyed tasks `names` names.
-fn Driver.release_messages(mut self, names: mem::List[os::Kept]) -> usize {
+/// Has each message the instance's replays of the cause `cause` keep fall due again but one per message `names` names, and gives how many keyed tasks `names` names.
+fn Driver.release_messages(mut self, names: mem::List[os::Kept], cause: u64) -> usize {
     var staying = mem::List[ident::HashValue].empty(self.alloc)
     var tasks: usize = 0
     for name in names {
@@ -228,6 +428,10 @@ fn Driver.release_messages(mut self, names: mem::List[os::Kept]) -> usize {
     }
     var at: usize = 0
     while at < self.kept.len() {
+        if self.kept[at].message.header.cause != cause {
+            at += 1
+            continue
+        }
         let blake3 = self.kept[at].blake3
         match staying.position(fn(each: ident::HashValue) => each == blake3) {
             Some(held) => {
@@ -243,9 +447,15 @@ fn Driver.release_messages(mut self, names: mem::List[os::Kept]) -> usize {
     return tasks
 } Driver.release_messages
 
-/// Has the first message of BLAKE3 `blake3` the instance's replays keep fall due again; whether they keep one.
-fn Driver.release_message(mut self, blake3: ident::HashValue) -> bool {
-    let Some(at) = self.kept.position(fn(each: KeptSent) => each.blake3 == blake3) else {
+/// Has the first message of BLAKE3 `blake3` the instance's replays keep fall due again, one of the cause `cause` before any other; whether they keep one.
+fn Driver.release_message(mut self, blake3: ident::HashValue, cause: u64) -> bool {
+    let own = self.kept.position(fn(each: KeptSent) => each.blake3 == blake3 and each.message.header.cause == cause)
+    let any = self.kept.position(fn(each: KeptSent) => each.blake3 == blake3)
+    let found = match own {
+        Some(at) => Some(at)
+        None => any
+    }
+    let Some(at) = found else {
         return false
     }
     let KeptSent(message: message, blake3: _) = mut self.kept.remove(at)

@@ -411,7 +411,7 @@ A signed request is accepted when its signature verifies (`auth.bad-signature`),
 | --- | --- |
 | `freeze agents` | removes every grant the principals of agents' families hold ([revocation](09-authority.md#revocation)): their sessions end, their approvals are `withdrawn`, and their plans awaiting approval or scheduled and their jobs are cancelled, a job with reason `freeze` ([branches and results](06-execution.md#branches-and-results)) |
 | `freeze egress` | removes every grant of an `Egress` object; the egress gate resets their flows |
-| `freeze all` | both, and sets `frozen` in `/sys/config/supervisor`, pausing the intake of every instance but the base instances ([instance specifications](06-execution.md#instance-specifications)) |
+| `freeze all` | both, and sets `frozen` in `/sys/config/supervisor`, which [pauses](06-execution.md#pauses) every instance but the base instances and those below `devices` |
 | `rollback` | `boot` boots the previous good generation ([generation operations](03-boot.md#generation-operations)) |
 | `recovery` | `boot` sets `next once` to recovery and reboots ([recovery](03-boot.md#recovery)) |
 

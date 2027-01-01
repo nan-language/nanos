@@ -1,10 +1,10 @@
-//! The `power` instance: power off and reboot, which the core carries out through the switch it mints for `power`, and the power settings, `/sys/config/power`, which the core applies through that switch.
+//! The `power` instance: power off and reboot, which the core carries out through the switch it mints for `power`, a power off with the sleep type `devices.aml` evaluates, and the power settings, `/sys/config/power`, which the core applies through that switch.
 
 /// The type of `power`'s configuration record.
 const POWER_CONFIG_TYPE: Str = "power::PowerConfig"
 
-/// How long the machine may still run after the write before the operation fails.
-const SETTLE_MS: u64 = 5_000
+/// The sleep state of a machine powered off, S5.
+const SOFT_OFF: u8 = 5
 
 /// The key of the keyed task answering a request, plus its number.
 const ANSWERING: u64 = 0x1_0000_0000
@@ -22,7 +22,7 @@ pub protocol Power {
 } Power
 
 pub closed enum PowerFailure derives Eq, Render, Encode {
-    /// The machine still ran 5 s after the write.
+    /// The machine still runs.
     PowerFailed
     /// The settings name no idle state.
     Invalid
@@ -48,12 +48,17 @@ pub closed struct PowerConfig derives Render, Encode {
     pub busy_mw: u32
 } PowerConfig
 
-/// What the core does with the machine's power: power it off, reboot it, apply the power settings, the power of a running CPU without a calibration source being `busy_mw`, the energy-performance preferences of `latency`, `normal` and `background` work `preferences`, in that order, and the MWAIT idle states `idle_states`, the first slots holding them, time the watchdog that resets a halted machine, or halt the kernel once the reboot at the health gate's deadline of generation `generation` has failed.
-pub closed enum Switching derives Copy, Eq {
-    Off
-    Reboot
+/// What the core does with the machine's power.
+pub closed enum Switching {
+    /// Brings the machine to rest and powers it off, with the sleep type `sleep` when its firmware describes one; `failed` hears when the machine still runs, its instances going on again.
+    Off(sleep: Option[devices::aml::Sleep], failed: task::Sender[Unit])
+    /// Brings the machine to rest and reboots it; `failed` hears as for `Off`.
+    Reboot(failed: task::Sender[Unit])
+    /// Applies the power settings: the power of a running CPU without a calibration source in mW, the energy-performance preferences of `latency`, `normal` and `background` work in that order, and the MWAIT idle states, which the first slots hold.
     Apply(busy_mw: u64, preferences: Array[u8, 3], idle_states: Array[Option[IdleState], MOST_IDLE_STATES])
+    /// Has the watchdog reset a machine halted for `timeout_s` seconds.
     Watchdog(timeout_s: u32)
+    /// Halts the kernel, the reboot at the health gate's deadline of generation `generation` having failed.
     Halt(generation: u64)
 } Switching
 
@@ -72,11 +77,11 @@ pub open linear struct MintedSwitch derives Send {
     minter: sys::Minter[Switch, Switches, u8]
 } MintedSwitch
 
-/// The Env of `power`: its switch, its View of its configuration record, the monotonic clock and its cell.
+/// The Env of `power`: its switch, its port to `devices.aml`, its View of its configuration record and its cell.
 pub open struct Env derives Send {
     switch: Switch
+    aml: os::Port[devices::aml::Aml]
     configuring: store::service::View
-    clock: sys::Clock
     alloc: mem::Alloc
 } Env
 
@@ -101,19 +106,35 @@ pub fn MintedSwitch.close(take self) {
 } MintedSwitch.close
 
 /// Has the core carry out `switching`; nothing once the switch is stale.
-pub fn Switch.order(self, switching: Switching) fails task::Cancelled uses wait {
+pub fn Switch.order(self, take switching: Switching) fails task::Cancelled uses wait {
     let Some(orders) = sys::reach(self, body: fn(state: Switches, record: u8) => state.orders.split()) else {
         return
     }
-    match attempt await orders.send(switching) {
+    match attempt await orders.send(take switching) {
         Err(task::SendError.Cancelled(cancelled)) => fail cancelled
         else => {
         }
     }
 } Switch.order
 
-pub fn Env.of(switch: Switch, configuring: store::service::View, clock: sys::Clock, alloc: mem::Alloc) -> Env {
-    return Env(switch: switch, configuring: configuring, clock: clock, alloc: alloc)
+/// Powers the machine off with the sleep type `sleep` when its firmware describes one, returning when it still runs.
+fn Switch.power_off(self, sleep: Option[devices::aml::Sleep], alloc: mem::Alloc) fails task::Cancelled uses wait {
+    let task::Channel(sender: failed, receiver: fails_to) = task::Channel[Unit].bounded(1, alloc)
+    try await self.order(Switching.Off(sleep: sleep, failed: take failed))
+    var receiver = fails_to
+    discard try await mut receiver.receive()
+} Switch.power_off
+
+/// Reboots the machine, returning when it still runs.
+fn Switch.reboot(self, alloc: mem::Alloc) fails task::Cancelled uses wait {
+    let task::Channel(sender: failed, receiver: fails_to) = task::Channel[Unit].bounded(1, alloc)
+    try await self.order(Switching.Reboot(failed: take failed))
+    var receiver = fails_to
+    discard try await mut receiver.receive()
+} Switch.reboot
+
+pub fn Env.of(switch: Switch, aml: os::Port[devices::aml::Aml], configuring: store::service::View, alloc: mem::Alloc) -> Env {
+    return Env(switch: switch, aml: aml, configuring: configuring, alloc: alloc)
 } Env.of
 
 /// What the core applies of the settings.
@@ -138,12 +159,42 @@ pub fn PowerConfig.default_of(alloc: mem::Alloc) -> PowerConfig {
 pub fn Powering.start(mut env: Env) -> Powering = Powering()
 
 pub fn Powering.off(mut self, mut env: Env, mut cx: sys::Cx[Power]) fails PowerFailure {
-    fail mut self.switched(Switching.Off, mut env, mut cx)
+    let switch = env.switch
+    let aml = env.aml
+    let alloc = env.alloc
+    let Some(request) = mut cx.postpone() else {
+        fail PowerFailure.PowerFailed
+    }
+    mut cx.spawn(key: ANSWERING + request, run: fn(out: sys::Outbox[Power]) fails task::Cancelled uses wait limits stack 16_384 {
+        try await switch.power_off(sleep: try await sleep_types(aml, alloc), alloc)
+        discard attempt await out.answered(request, reply: reply_of(Err(PowerFailure.PowerFailed), alloc))
+    })
+    fail PowerFailure.PowerFailed
 } Powering.off
 
 pub fn Powering.reboot(mut self, mut env: Env, mut cx: sys::Cx[Power]) fails PowerFailure {
-    fail mut self.switched(Switching.Reboot, mut env, mut cx)
+    let switch = env.switch
+    let alloc = env.alloc
+    let Some(request) = mut cx.postpone() else {
+        fail PowerFailure.PowerFailed
+    }
+    mut cx.spawn(key: ANSWERING + request, run: fn(out: sys::Outbox[Power]) fails task::Cancelled uses wait limits stack 16_384 {
+        try await switch.reboot(alloc)
+        discard attempt await out.answered(request, reply: reply_of(Err(PowerFailure.PowerFailed), alloc))
+    })
+    fail PowerFailure.PowerFailed
 } Powering.reboot
+
+/// The sleep types of a machine powered off as `aml` evaluates them, `None` when the firmware describes none it can read.
+fn sleep_types(aml: os::Port[devices::aml::Aml], alloc: mem::Alloc) -> Option[devices::aml::Sleep] fails task::Cancelled uses wait {
+    var call = sys::Encoded.empty(alloc)
+    let reply = sys::Wire[devices::aml::Aml].sleep_state(mut call, state: SOFT_OFF)
+    return match first attempt await aml.call(take call, reply, alloc) {
+        Ok(sleep) => Some(sleep)
+        Err(os::PortError.Cancelled(cancelled)) => fail cancelled
+        Err(_) => None
+    }
+} sleep_types
 
 pub fn Powering.configure(mut self, take config: PowerConfig, mut env: Env, mut cx: sys::Cx[Power]) fails PowerFailure {
     if config.idle_states.len() == 0 or config.idle_states.len() > MOST_IDLE_STATES {
@@ -171,23 +222,6 @@ fn Powering.answered(
     discard attempt mut cx.reply(request, reply)
     mut cx.cancel(key: ANSWERING + request)
 } Powering.answered
-
-/// Has the core carry out `switching` from a keyed task, which answers `fault.power-failed` once the machine still runs 5 s after; the failure returned is the one a postponed request drops.
-fn Powering.switched(mut self, switching: Switching, mut env: Env, mut cx: sys::Cx[Power]) -> PowerFailure {
-    let switch = env.switch
-    let clock = env.clock
-    let alloc = env.alloc
-    let Some(request) = mut cx.postpone() else {
-        return PowerFailure.PowerFailed
-    }
-    mut cx.spawn(key: ANSWERING + request, run: fn(out: sys::Outbox[Power]) fails task::Cancelled uses wait limits stack 16_384 {
-        try await switch.order(switching)
-        try await clock.sleep(SETTLE_MS)
-        let failed: Result[Unit, PowerFailure] = Err(PowerFailure.PowerFailed)
-        discard attempt await out.answered(request, reply: reply_of(failed, alloc))
-    })
-    return PowerFailure.PowerFailed
-} Powering.switched
 
 /// Writes `config` as `power`'s configuration record.
 fn write_config(configuring: store::service::View, config: PowerConfig, alloc: mem::Alloc) -> Result[Unit, PowerFailure] fails task::Cancelled uses wait {
