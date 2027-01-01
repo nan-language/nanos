@@ -46,11 +46,12 @@ This chapter defines the features NaN OS requires of NaN beyond language 1 as th
 - **NaN OS requires:** `protocol` items with:
   - named operations, each with its head, contracts, digest and declared reversibility bound;
   - a protocol hash over the heads and the schema hashes of their types;
+  - in code roots, the operation hashes and the schema trees of each protocol, for the [compatibility check](07-communication.md#wiring);
   - derived codecs between separately built closures;
   - an optional summary type that its servers publish;
   - capability fields transferred beside the encoding.
 - **Chapters:** [06](06-execution.md), [07](07-communication.md), [11](11-store.md), [14](14-changes.md), [15](15-devices.md).
-- **Issue:** [nan-language/nan#7](https://github.com/nan-language/nan/issues/7).
+- **Issues:** [nan-language/nan#7](https://github.com/nan-language/nan/issues/7), [nan-language/nan#368](https://github.com/nan-language/nan/issues/368).
 
 ## N5
 

@@ -18,7 +18,7 @@ The **protocol hash** covers each operation's name, kind and head, the schema ha
 
 A **port** is a `nanos::Port[P]`: a Copy capability that sends messages of protocol `P` to one instance (requires [N27](22-nan.md#n27)). It holds its target instance, its protocol, an operation mask over `P`'s operations other than internal ones, and the credit of [Credits](#credits).
 
-- The runner mints a port for each wire when it builds an Env, and for each `Port` grant that `grants` names. A wire mints its port only when the instance or the principal it acts for holds a grant covering the wire's target; a plan writing a wire that no grant covers is refused (`auth.denied`) ([Env construction](09-authority.md#env-construction)). Such a port is a **minted port**. A port derived from it by attenuation, or copied from it, shares its minted port. A wire's minted port lasts as long as the wire: an Env rebuilt with the wire unchanged holds the same minted port.
+- The runner mints a port for each wire when it builds an Env, and for each `Port` grant that `grants` names. A wire mints its port only when the instance or the principal it acts for holds a grant covering the wire's target; a plan writing a wire that no grant covers is refused (`auth.denied`) ([Env construction](09-authority.md#env-construction)). Such a port is a **minted port**. A port derived from it by attenuation, or copied from it, shares its minted port. A wire's minted port lasts as long as the wire and its target: an Env rebuilt with the wire unchanged holds the same minted port, which a target moved to another bundle keeps serving while the check of [Wiring](#wiring) holds.
 - The mask of a minted port to a base instance lacks the operations that [base instances](20-base.md#common-rules) gives to other holders than the port's instance.
 - A port names an instance, not a moniker. When the instance is removed, its ports never reach an instance created again under its moniker.
 - `Port.only(operations)` attenuates: it returns a port whose mask holds only the operations it is given that the port's mask holds ([NaN 14 §Attenuation](https://github.com/nan-language/nan/blob/main/docs/spec/14-authority.md#attenuation)). Ports attenuate only by mask; an expiry is a scheduled revocation ([revocation](09-authority.md#revocation)).
@@ -36,13 +36,15 @@ A **port** is a `nanos::Port[P]`: a Copy capability that sends messages of proto
 
 The Env field's type is `Port[P]`. `P`, as the instance's bundle declares it, is the wire's **client protocol**; the protocol the target serves is its **server protocol**. A plan writing a wire whose target instance has no specification is refused (`port.no-target`).
 
-The **compatibility check** of a wire holds when its client and server protocols come from one bundle, when their protocol hashes are equal, or when each operation of the mask has equal operation hashes on both sides or satisfies all of these (requires [N4](22-nan.md#n4), [N20](22-nan.md#n20)):
+The **compatibility check** of a wire holds when its client and server protocols have equal protocol hashes, or when each operation of the mask has equal operation hashes on both sides or satisfies all of these (requires [N4](22-nan.md#n4), [N20](22-nan.md#n20)):
 
 1. The server protocol has an operation of the same name and kind that is not internal.
 2. The server's argument schema tree accepts the client's ([NaN 29 §Encode class](https://github.com/nan-language/nan/blob/main/docs/spec/29-identity-versioning.md#encode-class)), and the client's result and failure schema trees accept the server's.
 3. The server's reversibility bound is at most the client's.
 
 The check runs when a plan writes a wire, when the runner builds an Env, and when either end changes bundle or component; it never runs per message. A plan whose wire fails it, or whose mask names an operation the client protocol lacks, keeps internal or that the target gives to other holders, is refused (`port.incompatible`); a start fails the same way ([starting](06-execution.md#starting)). A wire to a role has the device protocol of the role as server protocol ([device protocols](15-devices.md#device-protocols)). Admission applies the check to the wires of every instance of a bundle it admits ([admission](10-code.md#admission)).
+
+An instance also takes the calls of each protocol of the base bundle for which the check holds with its own as server protocol: through these protocols base instances call the ports they are given, such as the one a subscription to the store names ([Store](11-store.md#the-store-protocol)).
 
 ## Sends
 
@@ -122,7 +124,7 @@ The base instances form one bundle, so their messages move. A transfer between b
 
 - A decoder of a message enum that is a parsing type is a parsing validator; any other is a declassifying one, a trust escape that admission treats as such ([NaN 15 §Validator classes](https://github.com/nan-language/nan/blob/main/docs/spec/15-untrusted.md#validator-classes)). `Untrusted` fields decode structurally and stay opaque (requires [N29](22-nan.md#n29)).
 - A message that does not decode, or whose value the receiver's [cell](05-memory.md#cells-and-limits) cannot hold, is discarded: a request fails with `port.malformed`, and the runner emits `port.undecodable`.
-- When an instance changes bundle, the runner re-encodes the messages in its intake and its pending `after` messages with the old bundle's encoders, and the new bundle decodes them when a handler call takes them (requires [N4](22-nan.md#n4)).
+- When an instance changes bundle, the messages in its intake and its pending `after` messages keep the encoding they were sent in, and the new bundle decodes them when a handler call takes them (requires [N4](22-nan.md#n4)).
 
 ## Capability transfer
 

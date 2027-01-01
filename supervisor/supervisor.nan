@@ -39,14 +39,16 @@ const RESTORING: u64 = 0x2000_0000_0000_0000
 const LEFT_MS: u64 = 60_000
 
 pub protocol Supervisor {
-    /// Stops the instance `moniker`, setting `stopped` in its specification when the store holds it.
-    pub fn stop(moniker: ident::Moniker) limits restorable
-    /// Restarts the instance `moniker`.
-    pub fn restart(moniker: ident::Moniker) limits restorable
+    /// Starts the instance `moniker`, clearing `stopped` in its specification when the store holds it, and answers once it runs, or hibernates when it is lazy.
+    pub fn launch(moniker: ident::Moniker) fails SupervisorFailure limits restorable
+    /// Stops the instance `moniker`, setting `stopped` in its specification when the store holds it, and answers once it stopped.
+    pub fn stop(moniker: ident::Moniker) fails SupervisorFailure limits restorable
+    /// Restarts the instance `moniker` and answers once it runs again.
+    pub fn restart(moniker: ident::Moniker) fails SupervisorFailure limits restorable
     /// Hibernates the running checkpointed instance `moniker`: its state becomes a hibernation image and its memory is freed until a message, a due `after` message or `wake` revives it.
     pub fn hibernate(moniker: ident::Moniker) fails SupervisorFailure limits restorable
-    /// Revives the hibernated instance `moniker`.
-    pub fn wake(moniker: ident::Moniker) limits restorable
+    /// Revives the hibernated instance `moniker` and answers once it runs.
+    pub fn wake(moniker: ident::Moniker) fails SupervisorFailure limits restorable
     /// Cancels each running job acting for a principal of an agent's family, with reason `freeze`: how many it cancelled.
     pub fn freeze_jobs() -> u32 limits restorable
     /// A commit changed the desired state below a subscription's prefix.
@@ -81,20 +83,13 @@ pub closed struct Update derives Render, Encode {
     pub commit: u64
 } Update
 
-/// Why an operation on an instance failed: it keeps no checkpoints, or it does not run.
-pub closed enum SupervisorFailure derives Eq, Render, Encode {
+/// Why an operation on an instance failed: no instance has the moniker, it keeps no checkpoints, it does not run, or, with its code, what the store, the runner or the instance failed with.
+pub closed enum SupervisorFailure derives Copy, Eq, Render, Encode {
+    Unknown
     Volatile
     NotRunning
+    Failed(code: text::Fixed[32])
 } SupervisorFailure
-
-/// What the runner does to an instance for the supervisor, nothing to one that follows its configuration record itself.
-enum Carried derives Copy, Eq {
-    Stop
-    Restart
-    Rebuild
-    Wake
-    Follow
-} Carried
 
 /// The Env of `supervisor`, its View of `/live/instances` among it; in recovery mode, when `recovery`, it reconciles the base instances alone.
 pub closed struct Env {
@@ -165,46 +160,6 @@ pub fn Supervision.resume(mut self, reason: sys::ResumeReason, mut env: Env, mut
         try await subscribe(control, view: reaching.view, alloc)
     })
 } Supervision.resume
-
-pub fn Supervision.stop(mut self, take moniker: ident::Moniker, mut env: Env, mut cx: sys::Cx[Supervisor]) {
-    let Some(view) = env.tree else {
-        carry_out(mut cx, control: env.control, tree: env.tree, take moniker, order: Carried.Stop, reached: None, alloc: env.alloc)
-        return
-    }
-    let alloc = env.alloc
-    mut cx.spawn(key: keyed(moniker), run: fn[take moniker](out: sys::Outbox[Supervisor]) fails task::Cancelled uses wait limits stack 32_768 {
-        try await mark_stopped(view, take moniker, alloc)
-    })
-} Supervision.stop
-
-pub fn Supervision.restart(mut self, take moniker: ident::Moniker, mut env: Env, mut cx: sys::Cx[Supervisor]) {
-    carry_out(mut cx, control: env.control, tree: env.tree, take moniker, order: Carried.Restart, reached: None, alloc: env.alloc)
-} Supervision.restart
-
-/// Has the runner hibernate the instance `moniker` from a keyed task, which answers the request once it hibernated or still runs; the failure returned is the one a postponed request drops.
-pub fn Supervision.hibernate(mut self, take moniker: ident::Moniker, mut env: Env, mut cx: sys::Cx[Supervisor]) fails SupervisorFailure {
-    let control = env.control
-    let alloc = env.alloc
-    let Some(request) = mut cx.postpone() else {
-        fail SupervisorFailure.NotRunning
-    }
-    mut cx.spawn(key: ANSWERING + request, run: fn[take moniker](out: sys::Outbox[Supervisor]) fails task::Cancelled uses wait limits stack 16_384 {
-        let outcome: Result[Unit, SupervisorFailure] = match first attempt await control.hibernate(take moniker, alloc) {
-            Ok(_) => Ok(Unit)
-            Err(os::ControlError.Cancelled(cancelled)) => fail cancelled
-            Err(os::ControlError.Volatile) => Err(SupervisorFailure.Volatile)
-            Err(_) => Err(SupervisorFailure.NotRunning)
-        }
-        var reply = sys::Encoded.empty(alloc)
-        mem::wire::Codec[Result[Unit, SupervisorFailure]].encode(outcome, out: mut reply.bytes)
-        discard attempt await out.answered(request, take reply)
-    })
-    fail SupervisorFailure.NotRunning
-} Supervision.hibernate
-
-pub fn Supervision.wake(mut self, take moniker: ident::Moniker, mut env: Env, mut cx: sys::Cx[Supervisor]) {
-    carry_out(mut cx, control: env.control, tree: env.tree, take moniker, order: Carried.Wake, reached: None, alloc: env.alloc)
-} Supervision.wake
 
 /// Has a keyed task order each instance of `/live/instances` to cancel its job as `freeze`, answering the request with how many it cancelled; the count returned is the one a postponed request drops.
 pub fn Supervision.freeze_jobs(mut self, mut env: Env, mut cx: sys::Cx[Supervisor]) -> u32 {
@@ -302,11 +257,7 @@ pub fn Supervision.changed(
             reconfigured = true
             continue
         }
-        let order = match os::follows_config(moniker) {
-            true => Carried.Follow
-            false => Carried.Rebuild
-        }
-        carry_out(mut cx, control: env.control, tree: env.tree, take moniker, order, reached: Some(commit.number), alloc: env.alloc)
+        reconfigure(mut cx, control: env.control, tree: env.tree, take moniker, commit: commit.number, alloc: env.alloc)
     }
     if reconfigured {
         freeze(mut cx, control: env.control, tree: env.tree, alloc: env.alloc)
@@ -534,38 +485,31 @@ fn keyed(moniker: ident::Moniker) -> u64 {
     return key | 0x8000_0000_0000_0000
 } keyed
 
-/// Has the runner carry out `order` on the instance `moniker` from a keyed task of its own, which a later order for the same instance does not cancel, then tells it the commit of the desired value it brought the instance to, when `reached` names one; a restart or rebuild of an instance the runner refused to create has it try again.
-fn carry_out(
+/// Brings the instance `moniker` to the commit `commit` of its configuration record from a keyed task of its own: the runner rebuilds its Env, unless it follows that record itself, or creates it when it knows none of the moniker, then learns the commit it was brought to.
+fn reconfigure(
     mut cx: sys::Cx[Supervisor],
     control: os::Control,
     tree: Option[store::service::View],
     take moniker: ident::Moniker,
-    order: Carried,
-    reached: Option[u64],
+    commit: u64,
     alloc: mem::Alloc,
     ) {
     mut cx.spawn(key: keyed(moniker), run: fn[take moniker](out: sys::Outbox[Supervisor]) fails task::Cancelled uses wait limits stack 32_768 {
-        let missing = match order {
-            Carried.Stop => try uncreated(attempt await control.stop(ident::Moniker(text: moniker.text), alloc))
-            Carried.Restart => try uncreated(attempt await control.restart(ident::Moniker(text: moniker.text), alloc))
-            Carried.Rebuild => try uncreated(attempt await control.rebuild(ident::Moniker(text: moniker.text), alloc))
-            Carried.Wake => try uncreated(attempt await control.wake(ident::Moniker(text: moniker.text), alloc))
-            Carried.Follow => false
+        let missing = match os::follows_config(moniker) {
+            true => false
+            false => try uncreated(attempt await control.rebuild(ident::Moniker(text: moniker.text), alloc))
         }
         match first tree {
-            Some(view) if missing and (order == Carried.Restart or order == Carried.Rebuild) and not os::is_of_devices(moniker) => {
-                try await create(control, view, moniker, reached, alloc)
+            Some(view) if missing and not os::is_of_devices(moniker) => {
+                discard try await create(control, view, moniker, reached: Some(commit), alloc)
                 return
             }
             else => {
             }
         }
-        let Some(commit) = reached else {
-            return
-        }
         try settled(attempt await control.converge(take moniker, stopped: None, desired: commit, alloc))
     })
-} carry_out
+} reconfigure
 
 /// Subscribes the supervisor's own port to the commits changing `/instances`, `/config` and `/code` of its View since genesis, and `/policy` and `/principals` from now.
 fn subscribe(control: os::Control, view: store::service::View, alloc: mem::Alloc) fails task::Cancelled uses wait {
@@ -759,7 +703,7 @@ fn answered(mut orders: task::Receiver[os::Order], count: usize, alloc: mem::All
 /// Ends the next call of `calls`, and those after it, as a store that stopped.
 fn refuse_next(take calls: task::Receiver[os::Call]) fails task::Cancelled uses wait {
     var receiver = calls
-    let Some(os::Call(hash: _, encoded: _, reply: asked, lease: lease, header: _)) = try await mut receiver.receive() else {
+    let Some(os::Call(encoded: _, reply: asked, lease: lease, header: _)) = try await mut receiver.receive() else {
         return
     }
     discard receiver

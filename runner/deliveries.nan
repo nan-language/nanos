@@ -1,0 +1,171 @@
+//! The calls orders have an instance handle, which its driver queues beside those its ports bring: the calls of sessions' plans, the messages of dead letters delivered again, and the deliveries of plans, each handled at most once, by the bundle its ticket names alone.
+
+/// The keys a driver keeps, those of the last deliveries of plans its instance handled.
+const KEPT_KEYS: usize = 64
+
+/// A call an order has an instance handle: its encoding, a request when `request`, its header, the dead letter it delivers again, whether the instance sent it itself, and the ticket of the plan's delivery it makes.
+struct Ordered {
+    encoded: sys::Encoded
+    request: bool
+    header: os::Header
+    redelivery: Option[u64]
+    own: bool
+    ticket: Option[os::Ticket]
+} Ordered
+
+/// Queues `ordered`, reaching the instance at `now_ns`, and tells `done` what it gives: the reply to a request, an empty one to the delivery of a plan once its handler returned, and to any other one-way call at once; `port.stopped` when the instance takes no calls.
+fn Shared.call(
+    self,
+    mut driver: Driver,
+    take ordered: Ordered,
+    take done: task::Sender[Result[os::Outcome, os::ControlError]],
+    s: task::Scope,
+    now_ns: u64,
+    ) fails task::Cancelled uses wait {
+    if not driver.takes_calls() {
+        discard attempt await done.send(Err(os::ControlError.Stopped))
+        return
+    }
+    let Ordered(encoded: encoded, request: request, header: header, redelivery: redelivery, own: own, ticket: ticket) = ordered
+    var reply: Option[os::Asker] = None
+    if request or ticket.is_some() {
+        reply = Some(self.asking(take done, s))
+    } else {
+        discard attempt await done.send(Ok(os::Outcome.Replied(sys::Encoded.empty(self.config.alloc))))
+    }
+    mut driver.enqueue(Queued(call: os::Call(encoded: take encoded, reply: take reply, lease: os::Lease.free(), header: header), since_ns: now_ns, request: request, redelivery: redelivery, own: own, ticket: ticket))
+} Shared.call
+
+/// Where the instance's answer to a call goes, a task of `s` then telling `done` of it.
+fn Shared.asking(self, take done: task::Sender[Result[os::Outcome, os::ControlError]], s: task::Scope) -> os::Asker {
+    let alloc = self.config.alloc
+    let task::Channel(sender: answers, receiver: given) = task::Channel[os::Answer].bounded(1, alloc)
+    discard s.spawn(fn[take done, take given]() fails task::Cancelled uses wait limits stack 8_192 {
+        var receiver = given
+        let answer = try await mut receiver.receive()
+        discard attempt await done.send(match attempt os::Answer.reply(take answer) {
+            Ok(reply) => Ok(os::Outcome.Replied(take reply))
+            Err(failure) => Err(os::ControlError.Unanswered(take failure))
+        })
+    })
+    return os::Asker.of(take answers, alloc)
+} Shared.asking
+
+/// Puts `queued` in the instance's intake.
+fn Driver.enqueue(mut self, take queued: Queued) {
+    self.messaged_ns = queued.since_ns
+    mut self.queue.push(take queued)
+    self.counted()
+} Driver.enqueue
+
+/// Has the instance handle the calls its intake holds: revives it when it hibernates, then hands its domain the first of them once that is free.
+fn Shared.serve_intake[J: Journal](
+    self,
+    mut driver: Driver,
+    sender: task::Sender[Input],
+    journal: J,
+    s: task::Scope,
+    ) fails task::Cancelled uses wait {
+    if driver.lifecycle == Some(os::Lifecycle.Hibernated) and driver.queue.len() > 0 {
+        driver.changed_by = driver.queue[0].call.header.cause
+        try await self.start(mut driver, sender, journal, s)
+    }
+    try await mut driver.deliver(now(self.config.clock))
+} Shared.serve_intake
+
+/// Makes the delivery of a plan that `ticket` tells of, of the message of BLAKE3 `blake3` the instance sent itself: queues the one its replays keep, one of the cause of `sent` before any other, or `sent` when they keep it no more, telling `done` once it is handled, or at once when it waits for its delay.
+fn Shared.deliver_own(
+    self,
+    mut driver: Driver,
+    blake3: ident::HashValue,
+    take sent: Delayed,
+    ticket: os::Ticket,
+    take done: task::Sender[Result[os::Outcome, os::ControlError]],
+    sender: task::Sender[Input],
+    s: task::Scope,
+    now_ns: u64,
+    ) fails task::Cancelled uses wait {
+    if driver.delays(ticket.key) {
+        discard attempt await done.send(Ok(os::Outcome.Done))
+        return
+    }
+    let kept: Option[Delayed] = match driver.ending_of(ticket) {
+        Some(_) => None
+        None => mut driver.take_kept(blake3, cause: sent.header.cause)
+    }
+    let Delayed(encoded: encoded, header: header, due_ns: due_ns, ticket: _) = match kept {
+        Some(found) => found
+        None => sent
+    }
+    if due_ns > now_ns and driver.takes_calls() {
+        delay(mut driver.delayed, message: Delayed(encoded: take encoded, header: header, due_ns: due_ns, ticket: Some(ticket)))
+        self.arm_due(mut driver, s, inputs: sender.split())
+        discard attempt await done.send(Ok(os::Outcome.Done))
+        return
+    }
+    try await self.call(mut driver, ordered: Ordered(encoded: take encoded, request: false, header: header, redelivery: None, own: true, ticket: Some(ticket)), take done, s, now_ns)
+} Shared.deliver_own
+
+/// The first message of BLAKE3 `blake3` the instance's replays keep, one of the cause `cause` before any other, which they keep no more.
+fn Driver.take_kept(mut self, blake3: ident::HashValue, cause: u64) -> Option[Delayed] {
+    let own = self.kept.position(fn(each: KeptSent) => each.blake3 == blake3 and each.message.header.cause == cause)
+    let any = self.kept.position(fn(each: KeptSent) => each.blake3 == blake3)
+    let found = match own {
+        Some(at) => Some(at)
+        None => any
+    }
+    let Some(at) = found else {
+        return None
+    }
+    let KeptSent(message: message, blake3: _) = mut self.kept.remove(at)
+    return Some(take message)
+} Driver.take_kept
+
+/// Whether the message of the plan's delivery of key `key` waits for its delay.
+fn Driver.delays(self, key: ident::HashValue) -> bool {
+    return self.delayed.position(fn(each: Delayed) => match each.ticket {
+        Some(ticket) => ticket.key == key
+        None => false
+    }).is_some()
+} Driver.delays
+
+/// Takes the next call the instance may handle out of its intake, ending each delivery of a plan before it that it may not.
+fn Driver.next_queued(mut self) -> Option[Queued] {
+    while self.queue.len() > 0 {
+        let queued = mut self.queue.remove(0)
+        let ending = match queued.ticket {
+            Some(ticket) => self.ending_of(ticket)
+            None => None
+        }
+        let Some(answer) = ending else {
+            return Some(take queued)
+        }
+        refuse(take queued, take answer)
+    }
+    return None
+} Driver.next_queued
+
+/// How the plan's delivery that `ticket` tells of ends without the instance handling it, which handled it already or runs another bundle than the one that handles it; `None` when it may.
+fn Driver.ending_of(self, ticket: os::Ticket) -> Option[os::Answer] {
+    if self.handled_keys.position(fn(each: ident::HashValue) => each == ticket.key).is_some() {
+        return Some(os::Answer.Replied(sys::Encoded.empty(self.alloc)))
+    }
+    if self.spec.bundle != ticket.bundle {
+        return Some(os::Answer.ServerStopped)
+    }
+    return None
+} Driver.ending_of
+
+/// Notes the key of the plan's delivery `handled` made, when the instance handled one, forgetting the oldest past `KEPT_KEYS`.
+fn Driver.note_handled(mut self, handled: Option[Outstanding]) {
+    let Some(outstanding) = handled else {
+        return
+    }
+    let Some(ticket) = outstanding.ticket else {
+        return
+    }
+    if self.handled_keys.len() >= KEPT_KEYS {
+        discard mut self.handled_keys.remove(0)
+    }
+    mut self.handled_keys.push(ticket.key)
+} Driver.note_handled

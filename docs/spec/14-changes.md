@@ -74,6 +74,7 @@ A **plan** is a list of steps with options, previewed together and applied by it
 - A [short form](02-identifiers.md#text-forms-of-binary-values) in a step denotes a hash that the preview reads: the plan and its hash hold the full one.
 - In `write <path>.<field>`, the last path segment splits at the end of its longest prefix ending before a `.` that names a record node at the base; the rest is a field path (`limits.max`). When that record has no such field, the whole path names a new node, as `/sys/instances/app.mail` beside `/sys/instances/app`.
 - `write` and `delete` take `--expect <commit or hash>`: the node's last writing commit or its content hash at the base must equal it (`plan.stale`); the node then joins the read set.
+- `call`, `redeliver` and `restore-checkpoint` are read by the specification their instance has after the steps before them, so a plan may call an instance that it creates, or an operation that it updates the instance to. The protocol is that of the component the specification names, as the [admission](10-code.md#admission-record) of its bundle recorded it.
 - The arguments of `call` follow NaN's call form, the first unlabelled and the others labelled, and decode against the operation's parameter types (requires [N20](22-nan.md#n20)).
 - A `generation` step is the last step of its plan, and a plan for a [branch](11-store.md#branches) other than the running branch holds only `write`, `delete`, `install`, `grant`, `revoke` and `revert` steps (`plan.step-misplaced`).
 
@@ -379,8 +380,12 @@ pub closed struct OutboxEntry derives Encode {
     pub span: u32
     pub delivery: Delivery
     pub key: text::String
+    /// The numbers of the grants of its issuer it is made under, none for a held output or spawn of an instance's handler.
+    pub grants: mem::List[u64]
     /// The encoded message or capability arguments; empty for a spawn.
     pub payload: mem::Bytes
+    /// The delay of the `Cx.after` that sent the message; 0 without one.
+    pub delay_ns: u64
     pub status: DeliveryStatus
     pub attempts: u32
     pub reply: Option[mem::Bytes]
@@ -400,12 +405,13 @@ pub closed enum DeliveryStatus derives Copy, Eq, Encode {
 | — | its span commits ([procedure](#procedure) step 5) | `Held` | — |
 | `Held` | [procedure](#procedure) step 8 reaches its span | `Delivering` | the delivery is sent once the span's earlier entries are `Delivered` |
 | `Held` | its span's commit is reverted ([health windows](#health-windows), [provisional commits](#provisional-commits)), or `link` starts again ([procedure](#procedure)) | `Cancelled` | — |
-| `Delivering` | its issuer or `link` restarts, for a `Message` or `Capability` | `Delivering` | it is delivered again; the receiving runner drops a delivery whose key it has handled since its start |
+| `Delivering` | its issuer or `link` restarts, for a `Message` or `Capability` | `Delivering` | it is delivered again, once the runner knows its target; the runner drops a delivery whose key is among the last 64 the target has handled since the machine's start |
 | `Delivering` | its target is restarting | `Delivering` | it is retried after the [restart](06-execution.md#restarts) backoff, at most 5 attempts in all |
 | `Delivering` | it completes | `Delivered` | `reply` holds its reply, when it has one; `plan.delivered` |
-| `Delivering` | it fails, its attempts run out, its issuer no longer holds the capability, or, for a `Spawn`, its issuer or `link` restarts | `Failed` | `plan.delivered`; the span's entries after it become `Cancelled`, and the plan fails with `plan.delivery-failed` ([plan lifecycle](#plan-lifecycle)) and keeps its commits |
+| `Delivering` | it fails, its attempts run out, its issuer no longer holds one of its `grants`, or, for a `Spawn`, its issuer or `link` restarts | `Failed` | `plan.delivered`; the span's entries after it become `Cancelled`, and the plan fails with `plan.delivery-failed` ([plan lifecycle](#plan-lifecycle)) and keeps its commits |
 
-- A `Message` delivery sends the payload to the target operation through the issuer's port, or, when the target is the issuer itself, appends it to the issuer's intake once the delay of its `Cx.after`, if any, has passed; a `Capability` delivery performs the operation on the issuer's capability; a `Spawn` delivery starts the held spawn in the issuer. After a restart the issuer's Env is rebuilt from its grants.
+- A `Message` delivery sends the payload to the target operation through the issuer's port, or, when the target is the issuer itself, appends it to the issuer's intake once the delay of its `Cx.after`, if any, has passed, counted anew when a restart made the issuer lose the message; a `Capability` delivery performs the operation on the issuer's capability; a `Spawn` delivery starts the held spawn in the issuer. After a restart the issuer's Env is rebuilt from its grants.
+- A `Message` delivery completes when the target's handler call returns or replies, or, before its delay has passed, once the issuer's runner holds it; it fails with `port.server-stopped` when that call traps.
 - A `Message` delivery fails when its target's bundle is not its `code`, and a `Spawn` delivery when its issuer's is not; a `Message` delivery still in its target's intake when the target changes bundle fails instead of passing to the new bundle ([transfer](07-communication.md#transfer)).
 - The audit entry of an irreversible step is durable before any of its deliveries ([audit chain](17-observability.md#audit-chain)).
 - A delivery is released only when the BLAKE3 of its payload equals the previewed one.

@@ -104,28 +104,31 @@ It states that `builder` checked the closure of code hash `code` with `toolchain
 6. **Seals.** Every trust escape of the closure outside the std packages of the toolchain of step 4 and the kernel's own packages carries an accepted seal by one of the policy's `sealers` ([policy](19-oversight.md#policy)) (`code.seal-missing`). A `device` or `priv` grant needs one by a `vendor.*`, `human.*` or `owner` principal, except a `device` grant confined to IOMMU domains on a machine with `iommu` (`code.seal-rejected`). No accepted seal is by an author of the sealed item's package or of a package holding an item of its closure entries (`code.seal-same-author`).
 7. **Authority.** Admission computes the closure summary ([NaN 14 §Authority summaries](https://github.com/nan-language/nan/blob/main/docs/spec/14-authority.md#authority-summaries)), whose entries include the OS capability kinds (requires [N27](22-nan.md#n27)). The [effect set](14-changes.md#the-effect-set) lists it, and for an `update`, as widenings, the entries the running bundle's summary lacks; the [policy](19-oversight.md#policy) decides the approvals they need.
 8. **Schemas.** For each instance an `update` step activates, the new component's state schema equals the running one, or the new bundle's code roots record its state reading the running schema hash as an earlier schema, as its tree accepts it ([NaN 29 §Encode class](https://github.com/nan-language/nan/blob/main/docs/spec/29-identity-versioning.md#encode-class)) or through a `migrate` (requires [N5](22-nan.md#n5), [N20](22-nan.md#n20)); otherwise `code.schema-incompatible`. The step's **migration class** is `identical`, `additive` or `migrated` accordingly.
-9. **Protocols.** Every port wired to or from an activated instance joins compatible protocols ([protocols](07-communication.md#protocols); `port.incompatible`). A component's protocol has at most 256 operations (`port.too-many-operations`), and the names a component declares, of its operations and Env fields, and its earlier schemas take at most 32 KiB together (`code.component-too-large`).
+9. **Protocols.** Every port wired to or from an activated instance joins compatible protocols ([protocols](07-communication.md#protocols); `port.incompatible`). A component's protocol has at most 256 operations (`port.too-many-operations`), and the names a component declares, of its operations, of its Env fields and of the operations of their protocols, and its earlier schemas take at most 32 KiB together (`code.component-too-large`).
 10. **Reversibility.** Admission records the declared reversibility bound of each operation each component serves, the bundle's **reversibility profile**. Its checked digest respects each bound, except a bound lower than the class of the operations it calls, which only a sealed premise declares, a trust escape that step 6 checks ([declared classes](14-changes.md#declared-classes); requires [N16](22-nan.md#n16)).
 11. **Contributions.** Each contribution to a registry of the kernel image is admitted as [registries](#registries) states (requires [N48](22-nan.md#n48), [N49](22-nan.md#n49)).
 12. **Provenance and placement.** Admission computes the provenance class and the `shared` field ([provenance](09-authority.md#provenance), [placement](09-authority.md#placement)); a step starting an instance whose placement the machine cannot give is refused with its `place` code.
-13. **Lowering.** Admission takes a trusted image of the machine's level whose `support` is the running kernel's; else, with the `nan` job, the image the bundle build of step 4 lowered against the running kernel (requires [N6](22-nan.md#n6), [N52](22-nan.md#n52)); else such a trusted image of the highest lower level; else it fails with `code.no-image`, whose `expected:` line gives `Machine.level` and `LiveBoot.support`.
-14. **Record.** The apply writes the [admission record](#admission-record), the bundle's types and interfaces, the bundle blob and the image in the plan's commit, and emits `code.admitted`.
+13. **Lowering.** Admission takes a trusted image of the machine's level whose `support` is the running kernel's; else, with the `nan` job, the image the bundle build of step 4 lowered against the running kernel (requires [N6](22-nan.md#n6), [N52](22-nan.md#n52)); else such a trusted image of the highest lower level; else it fails with `code.no-image`, whose `expected:` line gives `Machine.level` and `LiveBoot.support`. The image tells the messages of the protocol each component serves, whose hash must be the one its code root records (`code.malformed`).
+14. **Record.** The apply writes the [admission record](#admission-record), the bundle's types, interfaces and messages, the bundle blob and the image in the plan's commit, and emits `code.admitted`.
 
 Admitting a code hash already admitted runs steps 7 to 12 only. Admission is charged to the session's [account](08-scheduling.md#accounting), and results of verify mode and lowering are reused across previews of one bundle.
 
 ## Admission record
 
-`/sys/code/<hash>` is a dir holding `admission`, the admission record, `types`, the bundle's types, `api`, the interfaces of its packages, `bundle`, the bundle blob, and `image`, the image the machine loads. Only admission writes it; the base bundle's record, types and interfaces come from the genesis record ([genesis](13-tree.md#genesis)).
+`/sys/code/<hash>` is a dir holding `admission`, the admission record, `types`, the bundle's types, `api`, the interfaces of its packages, `protocols`, the messages of the protocols its components serve, `bundle`, the bundle blob, and `image`, the image the machine loads. Only admission writes it; the base bundle's record, types, interfaces and messages come from the genesis record ([genesis](13-tree.md#genesis)).
 
 `types` is the record `store::BundleTypes { types: mem::List[BundleType] }`, `BundleType { name: text::String, tree: mem::Bytes, nodes: mem::List[NodeName] }`, `NodeName { node: u64, path: text::String }`: the canonical path, the wire encoding of the schema tree, and the canonical path of the struct or enum each of the tree's nodes was made for, by the node's place in the tree, of each type the code roots of the closure's packages outside std record ([NaN 29 §Encode class](https://github.com/nan-language/nan/blob/main/docs/spec/29-identity-versioning.md#encode-class)), component states included. Admission finds the paths of a type's nodes by walking its declaration in the interfaces of the closure along its tree. The store learns the bundle's types from it ([11-store.md](11-store.md#declared-types-and-validity)), and admission and the [generation switch](#generation-switch) compare state schemas by it.
 
 `api` is a dir holding, by the name of each package of the closure that is neither std's nor the kernel's own, its **interface**: the record `code::Api { items: mem::List[Snapshot] }`, one `Snapshot` per item of the API snapshots of its code root ([NaN 31 §API snapshots](https://github.com/nan-language/nan/blob/main/docs/spec/31-trust.md#api-snapshots)). A `Snapshot` is `{ path: text::String, hash: Option[HashValue], doc: Option[text::String], text: mem::List[text::String], members: mem::Map[text::String, text::String], promises: Option[text::String], digest: Option[text::String] }`: the item's canonical path, its interface hash, its documentation, the lines of its declaration, the documentation of its members by their names, the marker interfaces it has and its digest line. The base bundle's `api` holds the interface of every package of the kernel image and of the `keyring` bundle. [`describe`](18-link.md#reading-verbs) prints them.
+
+`protocols` is a dir holding, by the canonical path of each protocol a component of the bundle serves, its **messages**: the record `code::Messages { schema: mem::Bytes }`, the wire encoding of the protocol's `sys::ProtocolSchema` ([NaN 26 §Protocol schemas](https://github.com/nan-language/nan/blob/main/docs/spec/26-components.md#protocol-schemas)). The steps of plans that call an instance are read by it ([steps](14-changes.md#steps)).
 
 ```nan
 pub closed struct Admission derives Encode {
     pub root: text::String
     pub packages: mem::List[Package]
     pub components: mem::List[Component]
+    pub protocols: mem::List[Protocol] // those its components serve and the ports of their Envs call; a base bundle's, every one of its packages
     pub program: Option[Program]
     pub authority: mem::List[text::String] // closure summary entries
     pub escapes: mem::List[Escape]
@@ -155,6 +158,17 @@ pub closed struct Component derives Encode {
     pub earlier: mem::List[Earlier] // the earlier schemas its state decodes
     pub flexible: bool // its state type is a flexible struct
 } Component
+
+pub closed struct Protocol derives Encode {
+    pub path: text::String // canonical path
+    pub hash: HashValue
+    pub operations: mem::List[ProtocolOperation] // those that are not internal
+} Protocol
+
+pub closed struct ProtocolOperation derives Encode {
+    pub name: text::String
+    pub hash: HashValue // operation hash
+} ProtocolOperation
 
 pub closed struct Earlier derives Encode {
     pub schema: HashValue
@@ -239,13 +253,13 @@ The registries of the kernel image are **load-time registries**: their tables at
 
 ## Live update
 
-The plan step `update <moniker> <hash>` writes the spec's `bundle` ([instance specifications](06-execution.md#instance-specifications)); its preview admits the bundle when needed and runs admission steps 8 and 9. A step updating an instance whose previous update is in probation is refused (`update.in-probation`). A step updating a checkpointed base instance is refused (`code.schema-incompatible`) unless the new state schema is accepted by the base bundle of the running generation, of the recovery generation and of the other slot's generation when that slot is `good`. Reconciliation then updates the running instance:
+The plan step `update <moniker> <hash>` writes the spec's `bundle` ([instance specifications](06-execution.md#instance-specifications)), which names an admitted bundle or one that an earlier step of the plan installs; its preview runs admission steps 8 and 9. A step updating an instance whose previous update is in probation is refused (`update.in-probation`). A step updating a checkpointed base instance is refused (`code.schema-incompatible`) unless the new state schema is accepted by the base bundle of the running generation, of the recovery generation and of the other slot's generation when that slot is `good`. Reconciliation then updates the running instance:
 
 1. The runner loads the new bundle into the instance's space, or into the space its new placement gives; a loading failure aborts the update with its code.
 2. It pauses the intake, so messages queue, waits for the running handler call to return and cancels the keyed tasks with acknowledgement. Exceeding the plan's activation timeout ([concurrency](14-changes.md#concurrency)) aborts the update (`plan.activation-timeout`).
 3. It encodes the state with the old bundle into memory, the **pre-update encoding**; a dirty checkpointed instance also checkpoints ([checkpoints](06-execution.md#checkpoints)).
 4. It decodes the encoding with the new bundle, through its `migrate` for class `migrated` (requires [N5](22-nan.md#n5)). The state is re-encoded and decoded even when the schema is unchanged. A decoding failure aborts the update (`update.decode-failed`).
-5. It builds the new Env ([Env construction](09-authority.md#env-construction)); a failure aborts the update with its code.
+5. It builds the new Env ([Env construction](09-authority.md#env-construction)); a failure aborts the update with its code. While a wire fails the [compatibility check](07-communication.md#wiring), it tries again for up to 5 s, as the same commit may be moving the target to another bundle.
 6. It swaps the bundle; the runner tables follow [runner tables](06-execution.md#runner-tables), and the queued messages [transfer](07-communication.md#transfer).
 7. It calls `resume` with reason `Updated`, reopens the intake, emits `update.started`, and starts probation.
 

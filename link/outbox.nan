@@ -6,10 +6,12 @@ const DELIVERY_ATTEMPTS: u32 = 5
 /// How long an outbox delivery waits before its next attempt.
 const RETRY_MS: u64 = 1_000
 
-/// An irreversible delivery of a span, which the outbox holds: its record and payload, the step whose command it carries out, and the message or keyed task the replay of that step keeps for it, `None` for the command itself.
+/// An irreversible delivery of a span, which the outbox holds: its record and payload, the delay its message was sent after, the key its receiver knows it by, the step whose command it carries out, and the message or keyed task the replay of that step keeps for it, `None` for the command itself.
 struct Outgoing {
     delivery: Delivery
     payload: mem::Bytes
+    delay_ns: u64
+    key: text::String
     commanded: InstanceStep
     kept: Option[os::Kept]
 } Outgoing
@@ -27,8 +29,9 @@ fn outbox_of(applying: Applying, span: SpanWork, alloc: mem::Alloc) -> mem::List
                     continue
                 }
                 let item = os::Kept(task: held.delivery.kind == DeliveryKind.Spawn, blake3: held.delivery.blake3)
-                let HeldDelivery(delivery: delivery, payload: payload) = held
-                mut entries.push(Outgoing(delivery: take delivery, payload: take payload, commanded: take copy, kept: Some(item)))
+                let HeldDelivery(delivery: delivery, payload: payload, delay_ns: delay_ns) = held
+                let key = delivery_key(applying, span: span.span, n: entries.len() + 1, alloc)
+                mut entries.push(Outgoing(delivery: take delivery, payload: take payload, delay_ns: delay_ns, key: take key, commanded: take copy, kept: Some(item)))
             }
             continue
         }
@@ -41,10 +44,29 @@ fn outbox_of(applying: Applying, span: SpanWork, alloc: mem::Alloc) -> mem::List
         let Some(copy) = duplicate(commanded, alloc) else {
             continue
         }
-        mut entries.push(Outgoing(delivery: take delivery, payload: copied_bytes(commanded.message, alloc), commanded: take copy, kept: None))
+        let key = delivery_key(applying, span: span.span, n: entries.len() + 1, alloc)
+        mut entries.push(Outgoing(delivery: take delivery, payload: copied_bytes(commanded.message, alloc), delay_ns: 0, key: take key, commanded: take copy, kept: None))
     }
     return entries
 } outbox_of
+
+/// `<key>.<span>.<n>`, the key of the n-th irreversible delivery of span `span` of `applying`, `<key>` being the request key of its apply.
+fn delivery_key(applying: Applying, span: u32, n: usize, alloc: mem::Alloc) -> text::String {
+    var key = applying.kept.request_key(alloc)
+    mut key.push('.')
+    mut key.write(Dyn[Render].view(span), budget: 12)
+    mut key.push('.')
+    mut key.write(Dyn[Render].view(n), budget: 12)
+    return key
+} delivery_key
+
+/// What tells the receiver of `delivery` which bundle handles it and by which key, `key`, it knows it; `None` when no bundle does.
+fn ticket_of(delivery: Delivery, key: Str) -> Option[os::Ticket] {
+    return match delivery.code {
+        Some(code) => Some(os::Ticket(bundle: code, key: ident::HashValue.of_content(key.as_bytes())))
+        None => None
+    }
+} ticket_of
 
 /// `<plan short hash>-<span>-<n>`, the id of the outbox entry of the n-th irreversible delivery of span `span`.
 pub fn entry_id(hash: ident::HashValue, span: u32, n: usize, alloc: mem::Alloc) -> text::String {
@@ -70,12 +92,12 @@ fn entry_write(
     let Some(delivery) = duplicate(outgoing.delivery, alloc) else {
         return None
     }
-    var key = applying.kept.request_key(alloc)
-    mut key.push('.')
-    mut key.write(Dyn[Render].view(span), budget: 12)
-    mut key.push('.')
-    mut key.write(Dyn[Render].view(n), budget: 12)
-    let payload = copied_bytes(outgoing.payload, alloc)
+    var grants = mem::List[u64].empty(alloc)
+    if outgoing.kept.is_none() {
+        for used in outgoing.commanded.grants {
+            mut grants.push(used.grant)
+        }
+    }
     var held: Option[mem::Bytes] = None
     match reply {
         Some(bytes) => {
@@ -86,7 +108,7 @@ fn entry_write(
         None => {
         }
     }
-    let entry = OutboxEntry(plan: applying.kept.hash, span: span, delivery: take delivery, key: take key, payload: take payload, status: status, attempts: attempts, reply: take held)
+    let entry = OutboxEntry(plan: applying.kept.hash, span: span, delivery: take delivery, key: text::String.of(outgoing.key.as_str(), alloc), grants: take grants, payload: copied_bytes(outgoing.payload, alloc), delay_ns: outgoing.delay_ns, status: status, attempts: attempts, reply: take held)
     return Some(outbox_write(id: entry_id(applying.kept.hash, span, n, alloc).as_str(), entry, alloc))
 } entry_write
 
@@ -148,7 +170,7 @@ fn deliver_outbox(
         }
         var attempts: u32 = 0
         let since = clocks.wall.now(clocks.clock)
-        let outcome = try await attempted(outgoing: entries[at], acting, control, clocks, mut attempts, alloc)
+        let outcome = try await attempted(held.grants, outgoing: entries[at], acting, control, clocks, mut attempts, alloc)
         let hindered: Option[text::Fixed[32]] = match outcome {
             Ok(_) => None
             Err(code) => Some(code)
@@ -201,8 +223,9 @@ fn deliver_outbox(
     return None
 } deliver_outbox
 
-/// Makes the delivery `outgoing` through `control`, `acting` being the View of its principal: releases what a replay keeps for it, or carries out its command; again after `RETRY_MS` while its target is restarting, at most `DELIVERY_ATTEMPTS` attempts in all, counted in `attempts`: the encoding of the reply to a request when it is one, or the code of its failure.
+/// Makes the delivery `outgoing` through `control`, `acting` being the View of its principal: releases what a replay keeps for it, or carries out its command; again after `RETRY_MS` while its target is restarting, at most `DELIVERY_ATTEMPTS` attempts in all, counted in `attempts`: the encoding of the reply to its command's request when it is one, or the code of the failure of the last, `auth.denied` once a grant its command uses, one of the grants `held` of the plan, no longer covers what it did.
 fn attempted(
+    held: mem::List[Held],
     outgoing: Outgoing,
     acting: store::service::View,
     control: os::Control,
@@ -211,30 +234,58 @@ fn attempted(
     alloc: mem::Alloc,
     ) -> Result[Option[mem::Bytes], text::Fixed[32]] fails task::Cancelled uses wait {
     loop {
+        let now_utc = clocks.wall.now(clocks.clock).utc_ns
+        for each in held {
+            let used = outgoing.kept.is_none() and outgoing.commanded.grants.position(fn(asked: Used) => asked.grant == each.number).is_some()
+            if used and (try await each.lost(now_utc, tree: acting, alloc)).is_some() {
+                return Err(text::Fixed[32].of("auth.denied"))
+            }
+        }
         attempts += 1
         let outcome = try await delivered_once(outgoing, acting, control, alloc)
-        let restarting = match outcome {
-            Err(code) => code.as_str() == "port.stopped"
-            Ok(_) => false
-        }
-        if not restarting or attempts >= DELIVERY_ATTEMPTS {
+        if not retried(outcome, attempts) {
             return outcome
         }
         try await clocks.clock.sleep(RETRY_MS)
     }
 } attempted
 
+/// Whether a delivery whose attempt numbered `attempts` gave `outcome` is attempted again: its target was restarting, and it has attempts left.
+fn retried(outcome: Result[Option[mem::Bytes], text::Fixed[32]], attempts: u32) -> bool {
+    return match outcome {
+        Ok(_) => false
+        Err(code) => code.as_str() == "port.stopped" and attempts < DELIVERY_ATTEMPTS
+    }
+} retried
+
 /// Makes the delivery `outgoing` once through `control`, `acting` being the View of its principal: the encoding of the reply to its command's request when it is one, or the code of its failure.
 fn delivered_once(outgoing: Outgoing, acting: store::service::View, control: os::Control, alloc: mem::Alloc) -> Result[Option[mem::Bytes], text::Fixed[32]] fails task::Cancelled uses wait {
+    let ticket = ticket_of(outgoing.delivery, key: outgoing.key.as_str())
     let Some(item) = outgoing.kept else {
-        return try await carried_out(outgoing.commanded, acting, control, alloc)
+        return try await carried_out(outgoing.commanded, acting, control, ticket, alloc)
     }
-    return match first attempt await control.deliver(ident::Moniker(text: outgoing.commanded.moniker.text), kept: item, alloc) {
+    let Some(given) = ticket else {
+        return Err(text::Fixed[32].of("store.corrupt"))
+    }
+    return try await release_kept(outgoing.commanded.moniker, item, payload: outgoing.payload, delay_ns: outgoing.delay_ns, ticket: given, control, alloc)
+} delivered_once
+
+/// Has the runner release through `control`, as the delivery `ticket` tells of, the message or keyed task `item` the instance `moniker` keeps, or the message `payload` encodes, sent after `delay_ns`, when it keeps it no more: the code of the failure otherwise.
+fn release_kept(
+    moniker: ident::Moniker,
+    item: os::Kept,
+    payload: mem::Bytes,
+    delay_ns: u64,
+    ticket: os::Ticket,
+    control: os::Control,
+    alloc: mem::Alloc,
+    ) -> Result[Option[mem::Bytes], text::Fixed[32]] fails task::Cancelled uses wait {
+    return match first attempt await control.deliver(ident::Moniker(text: moniker.text), kept: item, message: copied_bytes(payload, alloc), delay_ns, ticket, alloc) {
         Ok(_) => Ok(None)
         Err(os::ControlError.Cancelled(cancelled)) => fail cancelled
         Err(failed) => Err(failed.code())
     }
-} delivered_once
+} release_kept
 
 /// Tells `out` that the outbox entries `from` to `through` of span `span` of `applying` ended `Cancelled`.
 fn told_cancelled(
@@ -260,7 +311,13 @@ struct StoredEntry {
 } StoredEntry
 
 /// Settles, through `tree` and `control`, the outbox entries a restart of `link` left: those of a span all still `Held` become `Cancelled`; those `Delivering` are delivered again in order, and the first that fails sets the later ones of its span `Cancelled`; then the instances that issued them drop what they keep. Gives the failure with `plan.interrupted` of each plan with such entries that `interrupted` does not name, and the event of each entry delivered again or failed.
-pub fn recover_outbox(tree: store::service::View, control: os::Control, interrupted: mem::List[PlanEvent], alloc: mem::Alloc) -> mem::List[PlanEvent] fails task::Cancelled uses wait {
+pub fn recover_outbox(
+    tree: store::service::View,
+    control: os::Control,
+    clocks: Clocks,
+    interrupted: mem::List[ident::HashValue],
+    alloc: mem::Alloc,
+    ) -> mem::List[PlanEvent] fails task::Cancelled uses wait {
     var events = mem::List[PlanEvent].empty(alloc)
     let entries_left = try await stored_entries(tree, alloc)
     var from: usize = 0
@@ -271,10 +328,10 @@ pub fn recover_outbox(tree: store::service::View, control: os::Control, interrup
         }
         if open_between(entries_left, from, through, status: DeliveryStatus.Held) or open_between(entries_left, from, through, status: DeliveryStatus.Delivering) {
             let plan = entries_left[from].entry.plan
-            if interrupted.position(fn(event: PlanEvent) => event.plan == plan).is_none() and events.position(fn(event: PlanEvent) => event.plan == plan).is_none() {
+            if interrupted.position(fn(each: ident::HashValue) => each == plan).is_none() and events.position(fn(event: PlanEvent) => event.plan == plan).is_none() {
                 mut events.push(PlanEvent(plan: plan, state: PlanState.Failed, span: entries_left[from].entry.span, commit: None, entry: None, code: Some(text::String.of("plan.interrupted", alloc))))
             }
-            try await settled(entries_left, from, through, tree, control, mut events, alloc)
+            try await settled(entries_left, from, through, tree, control, clocks, mut events, alloc)
         }
         from = through
     }
@@ -305,6 +362,7 @@ fn settled(
     through: usize,
     tree: store::service::View,
     control: os::Control,
+    clocks: Clocks,
     mut events: mem::List[PlanEvent],
     alloc: mem::Alloc,
     ) fails task::Cancelled uses wait {
@@ -315,10 +373,11 @@ fn settled(
             continue
         }
         if cancelling {
-            try await rewritten(entries_left[at], status: DeliveryStatus.Cancelled, reply: None, tree, alloc)
+            try await rewritten(entries_left[at], status: DeliveryStatus.Cancelled, attempts: entry.attempts, reply: None, tree, alloc)
             continue
         }
-        let outcome = try await delivered_again(entry, control, alloc)
+        var attempts = entry.attempts
+        let outcome = try await delivered_again(entry, tree, control, clocks, mut attempts, alloc)
         cancelling = outcome.is_err()
         let status = match cancelling {
             true => DeliveryStatus.Failed
@@ -328,15 +387,16 @@ fn settled(
             Ok(found) => found
             Err(_) => None
         }
-        try await rewritten(entries_left[at], status, take reply, tree, alloc)
+        try await rewritten(entries_left[at], status, attempts, take reply, tree, alloc)
         mut events.push(PlanEvent(plan: entry.plan, state: PlanState.Failed, span: entry.span, commit: None, entry: Some(text::String.of(entries_left[at].id.as_str(), alloc)), code: None))
     }
 } settled
 
-/// Commits through `tree` the outbox entry `entries_left` in `status`, after one more attempt unless cancelled, holding the encoding of its reply `reply`.
+/// Commits through `tree` the outbox entry `entries_left` in `status` after `attempts` attempts, holding the encoding of its reply `reply`.
 fn rewritten(
     entries_left: StoredEntry,
     status: DeliveryStatus,
+    attempts: u32,
     take reply: Option[mem::Bytes],
     tree: store::service::View,
     alloc: mem::Alloc,
@@ -346,9 +406,7 @@ fn rewritten(
     }
     var entry = copy
     entry.status = status
-    if status != DeliveryStatus.Cancelled {
-        entry.attempts += 1
-    }
+    entry.attempts = attempts
     entry.reply = reply
     var writes = mem::List[store::Write].empty(alloc)
     mut writes.push(outbox_write(id: entries_left.id.as_str(), entry, alloc))
@@ -360,56 +418,100 @@ fn rewritten(
     }
 } rewritten
 
-/// Delivers `entry` again through `control`: a message an instance kept is released while it still keeps it, a command is carried out again on the instance and operation its target names, and a keyed task fails, as no holder keeps one past a restart of `link`. The encoding of the reply to a request, or the code of the failure.
-fn delivered_again(entry: OutboxEntry, control: os::Control, alloc: mem::Alloc) -> Result[Option[mem::Bytes], text::Fixed[32]] fails task::Cancelled uses wait {
+/// Delivers `entry` again through `control`, once the runner knows the instance it reaches, as `attempted` does, its attempts counted in `attempts`: a command is carried out again and an instance's own message handled, unless the instance handled it before; a keyed task fails, as no holder keeps one past a restart of `link`. The encoding of the reply to a request, or the code of the failure.
+fn delivered_again(
+    entry: OutboxEntry,
+    tree: store::service::View,
+    control: os::Control,
+    clocks: Clocks,
+    mut attempts: u32,
+    alloc: mem::Alloc,
+    ) -> Result[Option[mem::Bytes], text::Fixed[32]] fails task::Cancelled uses wait {
     if entry.delivery.kind == DeliveryKind.Spawn {
         return Err(text::Fixed[32].of("port.no-target"))
     }
-    match issuing_instance(entry.delivery.issuer.text.as_str()) {
-        Some(moniker) => return match first attempt await control.deliver(take moniker, kept: os::Kept(task: false, blake3: entry.delivery.blake3), alloc) {
-            Ok(_) => Ok(None)
-            Err(os::ControlError.Cancelled(cancelled)) => fail cancelled
-            Err(failed) => Err(failed.code())
-        }
+    let target = entry.delivery.target.as_str()
+    let cut = last_dot(target).value_or(0)
+    let Ok(name) = attempt text::Fixed[59].try_of(part_of(target, start: 0, end: cut, alloc).as_str()) else {
+        return Err(text::Fixed[32].of("store.corrupt"))
+    }
+    let Some(ticket) = ticket_of(entry.delivery, key: entry.key.as_str()) else {
+        return Err(text::Fixed[32].of("store.corrupt"))
+    }
+    let moniker = ident::Moniker(text: name)
+    match try await known_there(moniker, tree, control, clocks, alloc) {
+        Some(code) => return Err(code)
         None => {
         }
     }
-    let target = entry.delivery.target.as_str()
-    var cut: usize = 0
-    for at in 0..<target.byte_len() {
-        if target.as_bytes()[at] == b'.' {
-            cut = at
-        }
-    }
-    let Some(name) = target.slice_bytes(0, end: cut) else {
-        return Err(text::Fixed[32].of("request.invalid-operand"))
-    }
-    let Some(operation) = target.slice_bytes(cut + 1, end: target.byte_len()) else {
-        return Err(text::Fixed[32].of("request.invalid-operand"))
-    }
-    let Ok(moniker) = attempt text::Fixed[59].try_of(name) else {
-        return Err(text::Fixed[32].of("request.invalid-operand"))
-    }
-    let described = match first attempt await control.describe(ident::Moniker(text: moniker), alloc) {
+    let served = match try await served_by(moniker, view: tree, control, alloc) {
         Ok(found) => found
-        Err(os::ControlError.Cancelled(cancelled)) => fail cancelled
-        Err(failed) => return Err(failed.code())
+        Err(failure) => return Err(text::Fixed[32].of(failure.code.as_str()))
     }
-    let Some(at) = described.schema.operations.position(fn(each: sys::OperationSchema) => each.name.as_str() == operation) else {
-        return Err(text::Fixed[32].of("request.unknown-name"))
+    let schema = match try await served.protocol(moniker, view: tree, alloc) {
+        Ok(found) => found
+        Err(failure) => return Err(text::Fixed[32].of(failure.code.as_str()))
     }
-    let request = reply_schema(described.schema.operations[at], alloc).is_some()
-    var encoded = sys::Encoded.empty(alloc)
-    mut encoded.bytes.append(entry.payload.view())
-    return match first attempt await control.call(ident::Moniker(text: moniker), hash: described.schema.hash, take encoded, request, alloc) {
-        Ok(replied) => match request {
-            true => Ok(Some(take replied.bytes))
-            false => Ok(None)
+    let operation = part_of(target, start: cut + 1, end: target.byte_len(), alloc)
+    let called_at = schema.operations.position(fn(each: sys::OperationSchema) => each.name.as_str() == operation.as_str())
+    let request = match called_at {
+        Some(at) => reply_schema(schema.operations[at], alloc).is_some()
+        None => false
+    }
+    let own = entry.delivery.issuer.text.as_str().starts_with("inst.")
+    loop {
+        if not try await still_held(entry, tree, clocks, alloc) {
+            return Err(text::Fixed[32].of("auth.denied"))
         }
-        Err(os::ControlError.Cancelled(cancelled)) => fail cancelled
-        Err(failed) => Err(failed.code())
+        attempts += 1
+        let outcome = match own {
+            true => try await release_kept(moniker, item: os::Kept(task: false, blake3: entry.delivery.blake3), payload: entry.payload, delay_ns: entry.delay_ns, ticket, control, alloc)
+            false => try await call_instance(moniker, encoded: sys::Encoded(bytes: copied_bytes(entry.payload, alloc), handles: mem::List.empty(alloc)), request, ticket: Some(ticket), control, alloc)
+        }
+        if not retried(outcome, attempts) {
+            return outcome
+        }
+        try await clocks.clock.sleep(RETRY_MS)
     }
 } delivered_again
+
+/// The code of the failure to find the instance `moniker` behind `control`, awaited at most `CONVERGE_MS` while `tree` holds a specification of an instance the runner does not know yet; `None` once it knows it.
+fn known_there(
+    moniker: ident::Moniker,
+    tree: store::service::View,
+    control: os::Control,
+    clocks: Clocks,
+    alloc: mem::Alloc,
+    ) -> Option[text::Fixed[32]] fails task::Cancelled uses wait {
+    var waited: u64 = 0
+    loop {
+        let failed = match first attempt await control.describe(ident::Moniker(text: moniker.text), alloc) {
+            Ok(_) => return None
+            Err(os::ControlError.Cancelled(cancelled)) => fail cancelled
+            Err(os::ControlError.Missing) if waited < CONVERGE_MS => os::ControlError.Missing.code()
+            Err(failure) => return Some(failure.code())
+        }
+        if (try await Records[os::InstanceSpec].at(tree, path: specification_path(moniker, alloc).as_str(), alloc)).is_none() {
+            return Some(failed)
+        }
+        try await clocks.clock.sleep(POLL_MS)
+        waited += POLL_MS
+    }
+} known_there
+
+/// Whether the issuer of `entry` still holds each grant the delivery is made under, live, as `tree` shows them now.
+fn still_held(entry: OutboxEntry, tree: store::service::View, clocks: Clocks, alloc: mem::Alloc) -> bool fails task::Cancelled uses wait {
+    let now_utc = clocks.wall.now(clocks.clock).utc_ns
+    for number in entry.grants {
+        let Some(grant) = try await Records[os::Grant].at(tree, path: grant_path(number, alloc).as_str(), alloc) else {
+            return false
+        }
+        if grant.holder != entry.delivery.issuer or not Held(number: number, grant: take grant).live(now_utc) {
+            return false
+        }
+    }
+    return true
+} still_held
 
 /// The instance an issuer `inst.<moniker>` names, `None` for a principal.
 fn issuing_instance(issuer: Str) -> Option[ident::Moniker] {

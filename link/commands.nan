@@ -5,10 +5,10 @@ const COMMANDING: Str = "a call, redeliver, restore-checkpoint or generation ste
 
 /// What a step has the runner do to an instance once its span commits.
 pub closed enum Command derives Encode {
-    /// Calls an operation with the call the step's message encodes, through the protocol of hash `hash`: a request whose replies `reply` reads, or a one-way call when `None`.
-    Call(hash: sys::ProtocolHash, reply: Option[mem::wire::NamedSchema])
-    /// Delivers the instance's dead letter `seq` again, a call of the protocol of hash `hash`.
-    Redeliver(seq: u64, hash: sys::ProtocolHash)
+    /// Calls an operation with the call the step's message encodes: a request whose replies `reply` reads, or a one-way call when `None`.
+    Call(reply: Option[mem::wire::NamedSchema])
+    /// Delivers the instance's dead letter `seq` again.
+    Redeliver(seq: u64)
     /// Restarts the instance from a copy of its checkpoint `number`, under the bundle `bundle` when given: the one its span moves its specification to, before the span commits.
     Restore(number: u64, bundle: Option[ident::HashValue])
     /// Starts the job the step's message encodes the `JobSpec` of, acting for `principal`, its memory limit falling to the budget `claim` names.
@@ -44,17 +44,19 @@ pub closed struct Foreseen derives Encode {
     pub recorded: os::Recorded
 } Foreseen
 
-/// A message or keyed task a forked run foresaw a handler holding: its delivery, and the encoding of the message, empty for a keyed task.
+/// A message or keyed task a forked run foresaw a handler holding: its delivery, the encoding of the message, empty for a keyed task, and the delay of the `Cx.after` that sent it.
 pub closed struct HeldDelivery derives Encode {
     pub delivery: Delivery
     pub payload: mem::Bytes
+    pub delay_ns: u64
 } HeldDelivery
 
-/// The command the step `written`, numbered `step`, makes, the instance it names described through `control` and its `/state` read through `view`; `request.unknown-name` for an instance `control` does not know.
+/// The command the step `written`, numbered `step`, makes to the instance it names, which runs what its specification through `forked`, a View of the preview branch, says, its `/state` read through `view`; `request.unknown-name` for an instance neither `forked` nor the runner behind `control` knows.
 pub fn command_of(
     written: Written,
     step: u32,
     view: store::service::View,
+    forked: store::service::View,
     control: os::Control,
     holding: Holding,
     now_utc: i64,
@@ -65,14 +67,11 @@ pub fn command_of(
         Step.Generation(manifest: _) => ident::Moniker(text: text::Fixed[59].of(BOOT_INSTANCE))
         else => return Err(operand_failure(written.text.as_str(), expected: COMMANDING, alloc))
     }
-    let described = match first attempt await control.describe(ident::Moniker(text: moniker.text), alloc) {
+    let served = match try await served_by(moniker, view: forked, control, alloc) {
         Ok(found) => found
-        Err(os::ControlError.Cancelled(cancelled)) => fail cancelled
-        Err(os::ControlError.Missing) => return Err(Failure.of("request.unknown-name", subject: moniker.text.as_str(), alloc).expecting("an instance's moniker", found: moniker.text.as_str(), alloc))
-        Err(failed) => return Err(Failure.of(failed.code().as_str(), subject: moniker.text.as_str(), alloc))
+        Err(failure) => return Err(take failure)
     }
-    let os::Described(schema: schema, protocols: _, bundle: bundle) = described
-    let named = Named(step: step, text: text::String.of(written.text.as_str(), alloc), moniker: take moniker, code: bundle)
+    let named = Named(step: step, text: text::String.of(written.text.as_str(), alloc), moniker: take moniker, code: served.bundle)
     match try await recovery_refusal(named, holding, view, alloc) {
         Some(blocked) => return Err(take blocked)
         None => {
@@ -93,16 +92,28 @@ pub fn command_of(
         else => {
         }
     }
-    return match written.step {
-        Step.Call(moniker: _, operation: operation, arguments: arguments) => match named.moniker.text.as_str() == "store" {
-            true => store_command(take named, schema, operation: operation.as_str(), arguments: arguments.as_str(), holding, now_utc, alloc)
-            false => call_command(take named, schema, operation: operation.as_str(), arguments: arguments.as_str(), holding, now_utc, alloc)
+    let made = match written.step {
+        Step.Call(moniker: _, operation: operation, arguments: arguments) => match try await served.protocol(named.moniker, view: forked, alloc) {
+            Ok(schema) => match named.moniker.text.as_str() == "store" {
+                true => store_command(take named, schema, operation: operation.as_str(), arguments: arguments.as_str(), holding, now_utc, alloc)
+                false => call_command(take named, schema, operation: operation.as_str(), arguments: arguments.as_str(), holding, now_utc, alloc)
+            }
+            Err(failure) => Err(take failure)
         }
-        Step.Redeliver(moniker: _, seq: seq) => try await redeliver_command(take named, schema, seq, view, holding, now_utc, alloc)
+        Step.Redeliver(moniker: _, seq: seq) => match try await served.protocol(named.moniker, view: forked, alloc) {
+            Ok(schema) => try await redeliver_command(take named, schema, seq, view, holding, now_utc, alloc)
+            Err(failure) => Err(take failure)
+        }
         Step.RestoreCheckpoint(moniker: _, number: number) => try await restore_command(take named, number, view, holding, now_utc, alloc)
         Step.Generation(manifest: manifest) => try await generation_command(take named, manifest, view, holding, now_utc, alloc)
         else => Err(operand_failure(written.text.as_str(), expected: COMMANDING, alloc))
     }
+    var commanded = match made {
+        Ok(found) => found
+        Err(failure) => return Err(take failure)
+    }
+    commanded.destination = served.destination
+    return Ok(take commanded)
 } command_of
 
 /// The emergency control a call of `operation` of `moniker` invokes: `boot`'s `rollback` or `recovery`.
@@ -213,7 +224,7 @@ fn call_command(
         return Err(denied(target.as_str(), right: "port", alloc))
     }
     let Named(step: step, text: _, moniker: moniker, code: code) = named
-    return Ok(InstanceStep(step: step, moniker: take moniker, code: code, command: Command.Call(hash: schema.hash, reply: reply_schema(declared, alloc)), operation: text::String.of(operation, alloc), message: take message, class: declared_class(declared.class), foreseen: None, grants: take grants, destination: text::String.empty(alloc), lending: None))
+    return Ok(InstanceStep(step: step, moniker: take moniker, code: code, command: Command.Call(reply: reply_schema(declared, alloc)), operation: text::String.of(operation, alloc), message: take message, class: declared_class(declared.class), foreseen: None, grants: take grants, destination: text::String.empty(alloc), lending: None))
 } call_command
 
 /// What lets a session call an operation of a base instance without a right on its port: enrolling a principal a `Principals` grant covers, or explaining what the policy decides of its own principal.
@@ -339,7 +350,7 @@ fn redeliver_command(
     }
     let class = declared_class(schema.operations[declared].class)
     let Named(step: step, text: _, moniker: moniker, code: code) = named
-    return Ok(InstanceStep(step: step, moniker: take moniker, code: code, command: Command.Redeliver(seq: seq, hash: schema.hash), operation: take operation, message: take sent, class: class, foreseen: None, grants: one_used(used, alloc), destination: text::String.empty(alloc), lending: None))
+    return Ok(InstanceStep(step: step, moniker: take moniker, code: code, command: Command.Redeliver(seq: seq), operation: take operation, message: take sent, class: class, foreseen: None, grants: one_used(used, alloc), destination: text::String.empty(alloc), lending: None))
 } redeliver_command
 
 /// The restore of the checkpoint `number` the step `named` makes: `auth.denied` unless `holding` lets its principal restart the instance at the UTC time `now_utc`, `instance.no-checkpoint` for a checkpoint the instance does not keep.
@@ -490,14 +501,14 @@ pub fn InstanceStep.held_deliveries(self, alloc: mem::Alloc) -> mem::List[HeldDe
         }
         var payload = mem::Bytes.empty(alloc)
         mut payload.append(output.encoded.view())
-        mut deliveries.push(HeldDelivery(delivery: Delivery(step: self.step, kind: DeliveryKind.Message, issuer: ident::Principal(text: issuer.text), target: target_of(self.moniker, operation: output.operation.as_str(), alloc), code: Some(self.code), destination: text::String.of(self.destination.as_str(), alloc), size_bytes: u64.widen(output.encoded.len()), blake3: ident::HashValue.of_content(output.encoded.view()), class: class), payload: take payload))
+        mut deliveries.push(HeldDelivery(delivery: Delivery(step: self.step, kind: DeliveryKind.Message, issuer: ident::Principal(text: issuer.text), target: target_of(self.moniker, operation: output.operation.as_str(), alloc), code: Some(self.code), destination: text::String.of(self.destination.as_str(), alloc), size_bytes: u64.widen(output.encoded.len()), blake3: ident::HashValue.of_content(output.encoded.view()), class: class), payload: take payload, delay_ns: output.delay_ns))
     }
     for spawned in foreseen.spawns {
         let class = self.spawned_class(spawned)
         if class == Reversibility.None {
             continue
         }
-        mut deliveries.push(HeldDelivery(delivery: Delivery(step: self.step, kind: DeliveryKind.Spawn, issuer: ident::Principal(text: issuer.text), target: target_of(self.moniker, operation: self.operation.as_str(), alloc), code: Some(self.code), destination: text::String.of(self.destination.as_str(), alloc), size_bytes: 0, blake3: ident::HashValue.of_content(b""), class: class), payload: mem::Bytes.empty(alloc)))
+        mut deliveries.push(HeldDelivery(delivery: Delivery(step: self.step, kind: DeliveryKind.Spawn, issuer: ident::Principal(text: issuer.text), target: target_of(self.moniker, operation: self.operation.as_str(), alloc), code: Some(self.code), destination: text::String.of(self.destination.as_str(), alloc), size_bytes: 0, blake3: ident::HashValue.of_content(b""), class: class), payload: mem::Bytes.empty(alloc), delay_ns: 0))
     }
     return deliveries
 } InstanceStep.held_deliveries
@@ -505,38 +516,60 @@ pub fn InstanceStep.held_deliveries(self, alloc: mem::Alloc) -> mem::List[HeldDe
 /// Whether the step calls an operation that gives a reply.
 pub fn InstanceStep.awaits_reply(self) -> bool {
     return match self.command {
-        Command.Call(hash: _, reply: reply) => reply.is_some()
+        Command.Call(reply: reply) => reply.is_some()
         else => false
     }
 } InstanceStep.awaits_reply
 
-/// The call a fork of the instance handles for the message of a call or a redelivery; `None` for a restore, a run or a call of the store.
-pub fn InstanceStep.fork_call(self, alloc: mem::Alloc) -> Option[os::ForkCall] {
+/// The encoding of the call a fork of the instance handles for the message of a call or a redelivery; `None` for a restore, a run or a call of the store.
+pub fn InstanceStep.fork_call(self, alloc: mem::Alloc) -> Option[mem::Bytes] {
     if self.lending.is_some() {
         return None
     }
-    let hash = match self.command {
-        Command.Call(hash: hash, reply: _) or Command.Redeliver(seq: _, hash: hash) => hash
-        Command.Restore(number: _, bundle: _) or Command.Run(principal: _, claim: _) or Command.Generation(reply: _) => return None
+    return match self.command {
+        Command.Call(reply: _) or Command.Redeliver(seq: _) => Some(copied_bytes(self.message, alloc))
+        Command.Restore(number: _, bundle: _) or Command.Run(principal: _, claim: _) or Command.Generation(reply: _) => None
     }
-    var encoded = mem::Bytes.empty(alloc)
-    mut encoded.append(self.message.view())
-    return Some(os::ForkCall(hash: hash, encoded: take encoded))
 } InstanceStep.fork_call
 
 /// The canonical rendering of `raw`, the reply to the request a call step makes; `None` for any other step.
 pub fn InstanceStep.reply_text(self, raw: Untrusted[Slice[u8]], alloc: mem::Alloc) -> Option[text::String] {
     return match self.command {
-        Command.Call(hash: _, reply: Some(reply)) or Command.Generation(reply: reply) => Some(reply_text(reply, raw, alloc))
+        Command.Call(reply: Some(reply)) or Command.Generation(reply: reply) => Some(reply_text(reply, raw, alloc))
         else => None
     }
 } InstanceStep.reply_text
 
-/// Has the runner carry out the command of `commanded` through `control`, a call of the store with the Views of `acting`, the View of its principal, that it lends: the encoding of the reply to a request; none once a one-way call or a dead letter is in the instance's intake or the restored instance runs; the code of its failure.
-pub fn carried_out(commanded: InstanceStep, acting: store::service::View, control: os::Control, alloc: mem::Alloc) -> Result[Option[mem::Bytes], text::Fixed[32]] fails task::Cancelled uses wait {
+/// Has the instance `moniker` handle the call `encoded` through `control`, a request when `request`, as the delivery of a plan when `ticket` tells of one: the encoding of its reply, `None` for a one-way call and for a delivery the instance handled before, or the code of its failure.
+fn call_instance(
+    moniker: ident::Moniker,
+    take encoded: sys::Encoded,
+    request: bool,
+    ticket: Option[os::Ticket],
+    control: os::Control,
+    alloc: mem::Alloc,
+    ) -> Result[Option[mem::Bytes], text::Fixed[32]] fails task::Cancelled uses wait {
+    return match first attempt await control.call(ident::Moniker(text: moniker.text), take encoded, request, ticket, alloc) {
+        Ok(replied) => match request and replied.bytes.len() > 0 {
+            true => Ok(Some(take replied.bytes))
+            false => Ok(None)
+        }
+        Err(os::ControlError.Cancelled(cancelled)) => fail cancelled
+        Err(failed) => Err(failed.code())
+    }
+} call_instance
+
+/// Has the runner carry out the command of `commanded` through `control`, as the delivery of a plan when `ticket` tells of one, a call of the store with the Views of `acting`, the View of its principal, that it lends: the encoding of the reply to a request; none once a one-way call or a dead letter is in the instance's intake or the restored instance runs; the code of its failure.
+pub fn carried_out(
+    commanded: InstanceStep,
+    acting: store::service::View,
+    control: os::Control,
+    ticket: Option[os::Ticket],
+    alloc: mem::Alloc,
+    ) -> Result[Option[mem::Bytes], text::Fixed[32]] fails task::Cancelled uses wait {
     let moniker = ident::Moniker(text: commanded.moniker.text)
     match commanded.command {
-        Command.Call(hash: hash, reply: reply) => {
+        Command.Call(reply: reply) => {
             var encoded = sys::Encoded.empty(alloc)
             mut encoded.bytes.append(commanded.message.view())
             match commanded.lending {
@@ -552,16 +585,9 @@ pub fn carried_out(commanded: InstanceStep, acting: store::service::View, contro
                 None => {
                 }
             }
-            return match first attempt await control.call(take moniker, hash, take encoded, request: reply.is_some(), alloc) {
-                Ok(replied) => match reply.is_some() {
-                    true => Ok(Some(take replied.bytes))
-                    false => Ok(None)
-                }
-                Err(os::ControlError.Cancelled(cancelled)) => fail cancelled
-                Err(failed) => Err(failed.code())
-            }
+            return try await call_instance(moniker, take encoded, request: reply.is_some(), ticket, control, alloc)
         }
-        Command.Redeliver(seq: seq, hash: _) => return match first attempt await control.redeliver(take moniker, seq, alloc) {
+        Command.Redeliver(seq: seq) => return match first attempt await control.redeliver(take moniker, seq, ticket, alloc) {
             Ok(_) => Ok(None)
             Err(os::ControlError.Cancelled(cancelled)) => fail cancelled
             Err(failed) => Err(failed.code())
@@ -575,22 +601,20 @@ pub fn carried_out(commanded: InstanceStep, acting: store::service::View, contro
         Command.Generation(reply: _) => {
             var encoded = sys::Encoded.empty(alloc)
             mut encoded.bytes.append(commanded.message.view())
-            let replied = match first attempt await control.call(take moniker, hash: sys::Wire[generations::Generations].hash(), take encoded, request: true, alloc) {
-                Ok(given) => given
-                Err(os::ControlError.Cancelled(cancelled)) => fail cancelled
-                Err(failed) => return Err(failed.code())
+            let outcome = try await call_instance(moniker, take encoded, request: true, ticket, control, alloc)
+            let Ok(Some(reply)) = outcome else {
+                return outcome
             }
-            match generation_refused(Untrusted.of(replied.bytes.view()), alloc) {
+            match generation_refused(Untrusted.of(reply.view()), alloc) {
                 Some(code) => return Err(code)
                 None => {
                 }
             }
             var rebooting = sys::Encoded.empty(alloc)
             discard sys::Wire[power::Power].reboot(mut rebooting)
-            return match first attempt await control.call(ident::Moniker(text: text::Fixed[59].of(POWER)), hash: sys::Wire[power::Power].hash(), encoded: take rebooting, request: false, alloc) {
-                Ok(_) => Ok(Some(take replied.bytes))
-                Err(os::ControlError.Cancelled(cancelled)) => fail cancelled
-                Err(failed) => Err(failed.code())
+            return match try await call_instance(ident::Moniker(text: text::Fixed[59].of(POWER)), encoded: take rebooting, request: false, ticket: None, control, alloc) {
+                Ok(_) => Ok(Some(take reply))
+                Err(code) => Err(code)
             }
         }
         Command.Run(principal: principal, claim: claim) => {

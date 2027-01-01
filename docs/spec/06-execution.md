@@ -222,7 +222,7 @@ An instance that ends by an abandonment and is not restarted enters `failed`: it
 
 ### Checkpoints
 
-A **checkpoint** is the state's `mem::wire` encoding, taken at quiescence and committed to `/state/<moniker>/checkpoint/<n>` as a `Checkpoint` record. An encoding larger than 1 MiB (`Durability.max_bytes`) fails the checkpoint with `instance.checkpoint-too-large`, and a failed commit fails it with the commit's failure: the runner emits `instance.checkpoint-failed`, the instance is dirty, and the previous checkpoint stays the latest. A state whose encoding is that of its incarnation's last checkpoint is not committed again. A crash loses at most the state changes of one epoch. The store keeps the last 3 checkpoints of each instance.
+A **checkpoint** is the state's `mem::wire` encoding, taken at quiescence and committed to `/state/<moniker>/checkpoint/<n>` as a `Checkpoint` record. An encoding larger than 1 MiB (`Durability.max_bytes`) fails the checkpoint with `instance.checkpoint-too-large`, and a failed commit fails it with the commit's failure: the runner emits `instance.checkpoint-failed`, the instance is dirty, and the previous checkpoint stays the latest. A state whose encoding is that of its incarnation's last checkpoint is not committed again. The checkpoints of a component of the kernel image may hold only what a restart goes on from, as those of `net` do ([network stack](16-network.md#the-network-stack)). A crash loses at most the state changes of one epoch. The store keeps the last 3 checkpoints of each instance.
 
 | Field | Type | Meaning |
 | --- | --- | --- |

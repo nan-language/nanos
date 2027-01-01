@@ -20,7 +20,7 @@ This chapter defines the network stack and its protocol suite, the network confi
 - Every frame arrives `Untrusted` from its driver ([NaN 15 §Sources](https://github.com/nan-language/nan/blob/main/docs/spec/15-untrusted.md#sources)), and every parser of `net` is a validator over `Untrusted` views ([NaN 15 §Validators](https://github.com/nan-language/nan/blob/main/docs/spec/15-untrusted.md#validators)).
 - `net` runs one keyed task per `Nic` queue, on the CPU the queue's vector targets (requires [N8](22-nan.md#n8)); a TCP connection is processed on the queue its flow hashes to. Received buffers pass from the driver to their consumer without a copy inside the kernel image's bundle, and as encodings to other bundles ([transfer](07-communication.md#transfer)). Polling under load is the `Nic` driver rule ([Nic](15-devices.md#nic)).
 - TLS 1.3 and Noise are libraries their clients link; `net` carries their bytes.
-- `net` is `checkpointed` ([durability and checkpoints](06-execution.md#durability)). Its flows are part of its state and its keyed tasks only move frames, so an Env rebuild keeps every flow; a restart keeps its leases and identifier secret and resets every flow.
+- `net` is `checkpointed` ([durability and checkpoints](06-execution.md#durability)). Its flows are part of its state and its keyed tasks only move frames, so an Env rebuild keeps every flow. Its checkpoints hold its settings, its leases, its identifier secret, the accounts of the sessions and the bytes they and each grant sent, but no flow: a restart resets every flow.
 - Without a flow, a lease or an address probe in progress, `net` arms no timer.
 
 ## Configuration

@@ -53,16 +53,17 @@ The lazy base instances have `lazy` set, start at their first message ([lazy sta
 
 | Operation | Arguments | Result | Failures | Reversibility |
 | --- | --- | --- | --- | --- |
-| `start` | `moniker` | — | `instance.supervisor-missing`, `place.unavailable` | `restorable` |
-| `stop` | `moniker` | — | — | `restorable` |
-| `restart` | `moniker` | — | — | `restorable` |
-| `hibernate` | `moniker` | — | `instance.volatile`, `instance.not-running` | `restorable` |
-| `wake` | `moniker` | — | — | `restorable` |
-| `redeliver` | `moniker`, `seq: u64` | — | `instance.no-dead-letter`, `instance.dead-letter-empty` | the class of the redelivered operation |
-| `freeze` | `frozen: bool` | — | — | `restorable` |
+| `launch` | `moniker` | — | `port.no-target`, the code the instance failed with | `restorable` |
+| `stop` | `moniker` | — | `port.no-target`, the code the instance failed with | `restorable` |
+| `restart` | `moniker` | — | `port.no-target`, the code the instance failed with | `restorable` |
+| `hibernate` | `moniker` | — | `port.no-target`, `instance.volatile`, `instance.not-running` | `restorable` |
+| `wake` | `moniker` | — | `port.no-target`, the code the instance failed with | `restorable` |
+| `freeze_jobs` | — | the number of jobs cancelled | — | `restorable` |
 
-- `start` and `stop` write `InstanceSpec.stopped`; they and `redeliver` are also plan steps ([steps](14-changes.md#steps)).
-- `freeze` writes `SupervisorConfig { frozen: bool, probation: Probation }` at `/sys/config/supervisor`, `frozen` being `false` by default and `probation` holding the [probation](10-code.md#probation) defaults. While `frozen`, every instance but the base instances and those below `devices` stays [paused](06-execution.md#pauses). Only `console` holds `freeze` ([emergency controls](19-oversight.md#emergency-controls)).
+- `launch` and `stop` write `InstanceSpec.stopped`, as the plan steps `start` and `stop` do ([steps](14-changes.md#steps)). They only order the runner when the tree specifies no such instance.
+- An operation on an instance answers once the instance is where the operation brings it, or has failed. Only the restart of `supervisor` itself is answered before.
+- `freeze_jobs` cancels the running jobs of agents' principals. Only `console` holds it, and calls it after the commit of a `freeze agents` or `freeze all` ([emergency controls](19-oversight.md#emergency-controls)).
+- `/sys/config/supervisor` holds `SupervisorConfig { frozen: bool, probation: Probation }`, `frozen` being `false` by default and `probation` holding the [probation](10-code.md#probation) defaults. While `frozen`, which `freeze all` sets, every instance but the base instances and those below `devices` stays [paused](06-execution.md#pauses).
 - Wiring: a `Control` grant over every moniker; ports to `store`, `journal`, `admission`, `boot` and `devices`.
 
 ## `devices`
@@ -260,6 +261,7 @@ NaN OS has no executables; link requests ([verbs](18-link.md#verbs)) replace the
 | --- | --- |
 | `ps` | `get /live/instances` |
 | `top` | `find from /live/accounts order cpu_ns desc limit 10` |
+| `systemctl start` | `call supervisor launch(<moniker>)` |
 | `kill`, `systemctl stop` | `call supervisor stop(<moniker>)` |
 | `systemctl restart` | `call supervisor restart(<moniker>)` |
 | `cat`, `ls` | `get <path>` |
