@@ -43,8 +43,8 @@ Memory quotas are NaN cells only ([NaN 12 §Budgets](https://github.com/nan-lang
 node pool              root cell of the pool's store
 ├── lent               all the pool but half its watermark
 │   ├── hibernation    hibernation images, at most a sixteenth of the pool
-│   ├── app            a top-level instance: InstanceSpec.budget.limit, with its intake cell
-│   │   └── app.mail   a nested instance, split from its supervisor's cell
+│   ├── app            an instance: InstanceSpec.budget.limit, with its intake cell
+│   ├── app.mail       an instance that app supervises, whose cell is no part of app's
 │   ├── store          its own cell, with its store cache cell and blob cache cell
 │   └── agent.ops      a principal's sessions: its memory budget
 │       └── s12        one session
@@ -52,7 +52,7 @@ node pool              root cell of the pool's store
 ```
 
 - The half watermark the lent cell leaves is for what the core draws on the pool itself, as the stacks of [the tasks relaying calls](#stacks): instances and sessions cannot take it.
-- An instance's cell has the limit of its specification's `budget` ([`/sys`](13-tree.md#sys)). A top-level instance's cell is split from a pool's lent cell ([Pools](#pools)), a nested instance's from its supervisor's cell.
+- An instance's cell has the limit of its specification's `budget` ([`/sys`](13-tree.md#sys)). It is split from a pool's lent cell ([Pools](#pools)). What bounds the memory of the instances a program creates is the budget of its `Instance` grant ([caveats](09-authority.md#caveats)).
 - The runner draws the intake entries and encodings of an instance's waiting messages ([credits](07-communication.md#credits)) through an intake cell split from the sender's cell, so the sender's limit bounds them.
 - A draw is charged to every cell of its chain, and a draw exceeding any limit of the chain is exhaustion where it is made ([NaN 12 §Budgets](https://github.com/nan-language/nan/blob/main/docs/spec/12-memory.md#budgets)).
 - The limits of the cells of one pool may sum to more than the pool's memory.

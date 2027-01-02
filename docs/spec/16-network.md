@@ -102,7 +102,7 @@ A static address is probed as DHCP and SLAAC addresses are; a conflict gives the
 
 The **egress gate** is the part of `net` that every transmitted packet passes. Packets of `net`'s own protocols (ARP, neighbour discovery, MLD, DHCP, DNS queries, ICMP errors and echo replies, TCP segments without data) are charged to `net`'s account, DNS queries to the account of the call that caused them. Every other packet belongs to a **flow**: a TCP connection, a vsock stream connection, or a UDP association with one peer. An outbound flow, TCP or UDP, is opened through an `Egress` capability; an inbound one through a `Listen` capability ([ingress](#ingress)).
 
-An `Egress` capability ([capability kinds](09-authority.md#capability-kinds)), minted from an `Egress` grant ([objects and rights](09-authority.md#objects-and-rights)), allows TCP and UDP flows to one destination: a host pattern and a port range (requires [N27](22-nan.md#n27)). It attenuates to a narrower pattern; `sys::Net.only_host(h)` narrows it to the name `h`.
+An `Egress` capability ([capability kinds](09-authority.md#capability-kinds)), minted from an `Egress` grant ([objects and rights](09-authority.md#objects-and-rights)), allows TCP and UDP flows to one destination: a host pattern and a port range (requires [N27](22-nan.md#n27)). It attenuates to a narrower pattern, and then opens and uses only the flows of its grant that go there; `sys::Net.only_host(h)` narrows it to the name `h`.
 
 ```ebnf
 HOST_PATTERN = DNS_NAME | "*." DNS_NAME | ( IPV4 | IPV6 ) "/" NUMBER ;

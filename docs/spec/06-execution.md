@@ -54,6 +54,14 @@ A plan that writes a `bundle` that is not admitted is refused with `store.not-fo
 
 An **Env rebuild** pauses the intake at quiescence, cancels the keyed tasks with acknowledgement ([NaN 17 §Acknowledged cancellation](https://github.com/nan-language/nan/blob/main/docs/spec/17-suspension-io.md#acknowledged-cancellation)), builds a new Env, calls `Resume` with reason `Rewired`, and resumes the intake. An instance holding a device restarts instead, as do the base instances whose keyed tasks do work their state does not describe ([common rules](20-base.md#common-rules)); `net` and `supervisor` apply a change of their configuration record themselves, without an Env rebuild. A **paused** intake receives messages and delivers none.
 
+### Supervising instances
+
+A component of a bundle supervises other instances through an `Instances` capability, which a `Machine` or `Instance` grant filling a field of its Env mints ([capability kinds](09-authority.md#capability-kinds)). `supervisor` serves it, judging each request by that grant ([its operations](20-base.md#supervisor)): the program reads the specifications of the instances the grant covers and what they are doing, orders their [lifecycle](#lifecycle), and writes or removes their specifications.
+
+- `supervisor` writes what a program specifies into the tree as that program's work ([principals](09-authority.md#principals)), in one commit: the specification, the instance's configuration record when the program gives one, and a grant for each Env field on which it confers authority. It stands there as what a plan writes: it outlives the program and a reboot, and a plan may change it.
+- Each grant is made from a grant that the program's instance holds and lies [within](09-authority.md#validity) it. An Env field keeps its grant when the program confers the same on it again. The grants the program conferred on a field that the specification no longer names, or on an instance it removes, are revoked.
+- The rules on specifications above, on [wiring](07-communication.md#wiring) and on [validity](09-authority.md#validity) hold as for a plan, a wire needing a grant that the program's instance holds.
+
 ## Runner
 
 The **runner** is the part of the core that runs instances (requires [N3](22-nan.md#n3)). It owns each instance's state, Env and intake, and takes checkpoints, hibernation images and forks. For an instance in an isolated space, it calls the handlers in that space, through that space's runtime (requires [N23](22-nan.md#n23)).

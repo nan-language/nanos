@@ -264,7 +264,7 @@ The **audit chain** is the hash-chained sequence of `AuditEntry` records in `/jo
 | `plan` | `link`, at each span commit and at the plan's end | the commit record, or the final `PlanEvent` |
 | `delivery` | `link`, before the delivery | the [outbox](14-changes.md#the-outbox) entry |
 | `extract` | `link`, before an [extraction](19-oversight.md#extraction) through a model whose `extract` operation is irreversible | the input node's hash |
-| `grant`, `revoke`, `delegate` | `link` | the grant records ([grants](09-authority.md#grants)) |
+| `grant`, `revoke`, `delegate` | `link`, and `supervisor` for the grants an instance [confers on another](06-execution.md#supervising-instances) and takes back | the grant records ([grants](09-authority.md#grants)) |
 | `approval` | `policy` | the signed decision ([approvals](19-oversight.md#approvals)) |
 | `admission` | `admission` | the admission record ([admission](10-code.md#admission)) |
 | `policy` | `policy` | the policy record |

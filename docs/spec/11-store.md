@@ -224,7 +224,7 @@ For an instance, each `write_all`, `remove` and release of a writing `File` is o
 | `branch` | name, at: `Option[CommitId]` | its `Branch` record and a View of it | `store.branch-exists`, `store.branch-reserved`, `store.thinned` | `recorded` |
 | `preview` | — | the `Branch` record of a new [preview branch](#job-and-preview-branches) of the View's branch, and a View of it | `store.denied` | `recorded` |
 | `on_branch` | name | the `Branch` record of that branch, no job or preview one, and a View of it | `store.not-found`, `store.branch-reserved` | `none` |
-| `acting` | principal: `Principal`, session: `SessionId`, origins: `mem::List[OriginLabel]` | a View of the same subtree, branch and rights, whose commits are made on that principal's authority in that session with those origin labels | `store.denied` | `none` |
+| `acting` | principal: `Principal`, author: `Author`, origins: `mem::List[OriginLabel]` | a View of the same subtree, branch and rights, whose commits are made on that principal's authority with those origin labels, as the work of `author`: one of its sessions or an instance [acting for](09-authority.md#principals) it | `store.denied` | `none` |
 | `delete_branch` | name | — | `store.not-found`, `store.branch-reserved` | `irreversible{erase}` |
 | `keep_branch` | name, until: `WallTime` | — | `store.not-found`, `store.branch-reserved` | `restorable` |
 | `merge` | source: a View of the source branch, take | `Committed` | `conflict.merge`, `store.denied` | `recorded` |

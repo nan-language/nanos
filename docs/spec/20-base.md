@@ -59,12 +59,22 @@ The lazy base instances have `lazy` set, start at their first message ([lazy sta
 | `hibernate` | `moniker` | — | `port.no-target`, `instance.volatile`, `instance.not-running` | `restorable` |
 | `wake` | `moniker` | — | `port.no-target`, the code the instance failed with | `restorable` |
 | `freeze_jobs` | — | the number of jobs cancelled | — | `restorable` |
+| `covered` | `by: Instances` | the monikers of the covered instances that have a specification | `auth.denied`, `port.revoked` | `none` |
+| `specification` | `by: Instances`, `moniker` | its specification, if it has one | `auth.denied`, `port.revoked` | `none` |
+| `observe` | `by: Instances`, `moniker` | its record in `/live/instances`, if the runner knows it | `auth.denied`, `port.revoked` | `none` |
+| `specify` | `by: Instances`, `moniker`, `spec: InstanceSpec`, `grants: mem::Map[text::String, Conferred]`, `config: Option[Published]` | — | those of a plan writing them, `port.revoked`, the code the instance failed with | `restorable` |
+| `remove` | `by: Instances`, `moniker` | — | `auth.denied`, `port.revoked`, `port.no-target`, `instance.supervisor-missing` | `restorable` |
+| `order` | `by: Instances`, `moniker`, `order: LifecycleOrder` | — | `auth.denied`, `port.revoked`, those of the operation it names | `restorable` |
 
+- `covered` to `order` are what programs ask through their `Instances` ([supervising instances](06-execution.md#supervising-instances)). `LifecycleOrder` is one of `Launch`, `Stop`, `Restart`, `Hibernate` and `Wake`, each doing what the operation of its name does.
+- `Conferred { object: Object, rights: mem::Set[Right], caveats: Caveats }` is what the [grant](09-authority.md#grants) filling an Env field says. Its parent is the grant of the asking instance that the field's grant lies within and that an action would use first ([caveats](09-authority.md#caveats)). `Published { type: text::String, schema: mem::wire::SchemaHash, bytes: mem::Bytes }` is a record: its type's name, the hash of its type's schema, and its encoding.
+- A memory limit that `specify` gives or raises falls to the budget of the grant of `by`.
+- 64 requests of programs are served at once; further ones fail with `port.full`.
 - `launch` and `stop` write `InstanceSpec.stopped`, as the plan steps `start` and `stop` do ([steps](14-changes.md#steps)). They only order the runner when the tree specifies no such instance.
 - An operation on an instance answers once the instance is where the operation brings it, or has failed. Only the restart of `supervisor` itself is answered before.
 - `freeze_jobs` cancels the running jobs of agents' principals. Only `console` holds it, and calls it after the commit of a `freeze agents` or `freeze all` ([emergency controls](19-oversight.md#emergency-controls)).
 - `/sys/config/supervisor` holds `SupervisorConfig { frozen: bool, probation: Probation }`, `frozen` being `false` by default and `probation` holding the [probation](10-code.md#probation) defaults. While `frozen`, which `freeze all` sets, every instance but the base instances and those below `devices` stays [paused](06-execution.md#pauses).
-- Wiring: a `Control` grant over every moniker; ports to `store`, `journal`, `admission`, `boot` and `devices`.
+- Wiring: a `Control` grant over every moniker; Views of `/sys`, of `/live/instances` and of `/state`, which tells the number of the next [grant](09-authority.md#grants) and the jobs' monikers; ports to `journal`, `admission` and `devices`.
 
 ## `devices`
 

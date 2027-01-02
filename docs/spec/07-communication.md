@@ -21,7 +21,7 @@ A **port** is a `nanos::Port[P]`: a Copy capability that sends messages of proto
 - The runner mints a port for each wire when it builds an Env, and for each `Port` grant that `grants` names. A wire mints its port only when the instance or the principal it acts for holds a grant covering the wire's target; a plan writing a wire that no grant covers is refused (`auth.denied`) ([Env construction](09-authority.md#env-construction)). Such a port is a **minted port**. A port derived from it by attenuation, or copied from it, shares its minted port. A wire's minted port lasts as long as the wire and its target: an Env rebuilt with the wire unchanged holds the same minted port, which a target moved to another bundle keeps serving while the check of [Wiring](#wiring) holds.
 - The mask of a minted port to a base instance lacks the operations that [base instances](20-base.md#common-rules) gives to other holders than the port's instance.
 - A port names an instance, not a moniker. When the instance is removed, its ports never reach an instance created again under its moniker.
-- `Port.only(operations)` attenuates: it returns a port whose mask holds only the operations it is given that the port's mask holds ([NaN 14 §Attenuation](https://github.com/nan-language/nan/blob/main/docs/spec/14-authority.md#attenuation)). Ports attenuate only by mask; an expiry is a scheduled revocation ([revocation](09-authority.md#revocation)).
+- `Port.only(operations)` attenuates: it returns a port whose mask holds only the operations it is given that the port's mask holds ([NaN 14 §Attenuation](https://github.com/nan-language/nan/blob/main/docs/spec/14-authority.md#attenuation)), whose names take at most 254 bytes in all, counting one more for each. Ports attenuate only by mask; an expiry is a scheduled revocation ([revocation](09-authority.md#revocation)).
 - Changing or removing a wire, or revoking a grant, revokes its minted port, and with it every port derived or copied from that port, in every instance holding one.
 
 ## Wiring
@@ -130,7 +130,7 @@ The base instances form one bundle, so their messages move. A transfer between b
 
 A capability argument travels with its message: sending copies it, and delivery adds an entry naming the same capability to the receiver's received-capability table, whose `CapId[C]` the variant holds ([runner tables](06-execution.md#runner-tables)) (requires [N4](22-nan.md#n4), [N27](22-nan.md#n27)). Revoking the capability revokes the received copy. A capability in a reply reaches the calling instance's table the same way. Between bundles the capability travels beside the encoding; between spaces the core adds the entry, as the [isolated transport](#isolated-transport) states (requires [N54](22-nan.md#n54)).
 
-Only `Port`, `View`, `Control`, `Egress`, `Listen`, `WallClock` and `sys::Clock` capabilities travel ([capability kinds](09-authority.md#capability-kinds)). Admission refuses a protocol with an argument of any other capability type (`port.capability-kind`). No received capability persists: a checkpoint or a dead letter holds only its id, stale after a restart.
+Only `Port`, `View`, `Instances`, `Egress`, `Listen`, `WallClock` and `sys::Clock` capabilities travel ([capability kinds](09-authority.md#capability-kinds)). Admission refuses a protocol with an argument of any other capability type (`port.capability-kind`). No received capability persists: a checkpoint or a dead letter holds only its id, stale after a restart.
 
 ## Isolated transport
 

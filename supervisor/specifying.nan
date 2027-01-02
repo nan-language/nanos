@@ -1,0 +1,718 @@
+//! The specifications programs write: each request is judged by the grant it is made under and by what the tree holds, then written in one commit with the grants it confers, those it takes back and the configuration record it gives.
+
+/// The specification a program gives the instance `moniker`, `None` to remove it, with the authority conferred on its Env fields and its configuration record.
+struct Specifying derives Encode {
+    moniker: ident::Moniker
+    spec: Option[os::InstanceSpec]
+    grants: mem::Map[text::String, os::Conferred]
+    config: Option[os::Published]
+} Specifying
+
+/// Why the tree does not take what a program asks for: another commit changed what it was judged by, it is refused, or the task was cancelled.
+enum Untaken {
+    Conflict(os::SupervisorFailure)
+    Refused(os::SupervisorFailure) from
+    Cancelled(task::Cancelled) from
+} Untaken
+
+/// What a request is judged by and what it does to the grants: the grants of the tree in ascending number, those it gives added and those it takes back, `gone`, left out, the last commits that changed them and the specifications, the numbers of those it gives, and the number of the next one.
+struct Ledger {
+    held: mem::List[os::HeldGrant]
+    granted: ident::CommitId
+    specified: ident::CommitId
+    given: mem::Set[u64]
+    gone: mem::List[os::HeldGrant]
+    next: u64
+} Ledger
+
+/// Writes what `asked` asks for as the work of the program holding `by`, judged again when another commit overtakes it, and returns once the instance follows it or is gone.
+fn Undertaking.specified(self, by: os::Instances, asked: Specifying) -> Result[Unit, os::SupervisorFailure] fails task::Cancelled uses wait {
+    let Some(tree) = self.tree else {
+        return Err(failed_as("store.no-volume"))
+    }
+    var tries: u32 = 1
+    loop {
+        match first attempt await self.written(tree, by, asked) {
+            Ok(commit) => {
+                return match asked.spec.is_some() {
+                    true => try await self.brought(ident::Moniker(text: asked.moniker.text), commit)
+                    false => try await self.removed(ident::Moniker(text: asked.moniker.text))
+                }
+            }
+            Err(Untaken.Conflict(_)) if tries < WRITE_TRIES => {
+                tries += 1
+            }
+            Err(Untaken.Conflict(failure)) => return Err(failure)
+            Err(Untaken.Refused(failure)) => return Err(failure)
+            Err(Untaken.Cancelled(cancelled)) => fail cancelled
+        }
+    }
+} Undertaking.specified
+
+/// Has the runner delete the instance `moniker`, when it has it.
+fn Undertaking.removed(self, take moniker: ident::Moniker) -> Result[Unit, os::SupervisorFailure] fails task::Cancelled uses wait {
+    return match first attempt await self.control.delete(take moniker, alloc: self.alloc) {
+        Ok(_) or Err(os::ControlError.Missing) => Ok(Unit)
+        Err(os::ControlError.Cancelled(cancelled)) => fail cancelled
+        Err(refusal) => Err(refused_by(refusal))
+    }
+} Undertaking.removed
+
+/// Commits what `asked` asks for as far as the program holding `by` may have it over what `tree` holds, and gives the commit the instance then follows, 0 when nothing changes.
+fn Undertaking.written(self, tree: store::service::View, by: os::Instances, asked: Specifying) -> u64 fails Untaken uses wait {
+    let alloc = self.alloc
+    let Some(warrant) = by.warrant(alloc) else {
+        fail Untaken.Refused(failed_as("port.revoked"))
+    }
+    let Some(Specifying(moniker: moniker, spec: spec, grants: conferred, config: config)) = duplicate(asked, alloc) else {
+        fail Untaken.Refused(failed_as("request.invalid-operand"))
+    }
+    var ledger = try await self.ledger_of(tree)
+    let before = match try await spec_of(tree, moniker, alloc) {
+        Some(Specified(spec: held, version: _)) => Some(take held)
+        None => None
+    }
+    let after = try mut ledger.draft(warrant, moniker, before, asked: take spec, take conferred, configured: config.is_some(), alloc)
+    match try await self.misplaced(tree, moniker, before, after) {
+        Some(failure) => fail Untaken.Refused(failure)
+        None => {
+        }
+    }
+    let typed = config.is_none()
+    var writes = mem::List[store::Write].empty(alloc)
+    add_specification(mut writes, moniker, before, after, alloc)
+    ledger.add_writes(mut writes, alloc)
+    match try await configuration_write(tree, moniker, take config, kept: after.is_some(), alloc) {
+        Some(write) => mut writes.push(take write)
+        None => {
+        }
+    }
+    if writes.len() == 0 {
+        return 0
+    }
+    let claims = ledger.claims(warrant, moniker, before, after, alloc)
+    let commit = try await self.committed(warrant, transaction: ledger.transaction(take writes, alloc), typed, take claims)
+    return match try await self.told(warrant.holder, origins: warrant.origins, take ledger) {
+        Some(failure) => fail Untaken.Refused(failure)
+        None => commit
+    }
+} Undertaking.written
+
+/// Adds to `writes` that of the specification of the instance `moniker`, when `after` differs from `before`.
+fn add_specification(
+    mut writes: mem::List[store::Write],
+    moniker: ident::Moniker,
+    before: Option[os::InstanceSpec],
+    after: Option[os::InstanceSpec],
+    alloc: mem::Alloc,
+    ) {
+    if are_one(before, other: after, alloc) {
+        return
+    }
+    let path = node_path("/instances", moniker, alloc)
+    mut writes.push(match after {
+        Some(spec) => store::Write.Put(path: take path, value: store::Value.Record(type: store::service::spec_type(alloc), bytes: encoding_of(spec, alloc), secret: false))
+        None => store::Write.Delete(path: take path)
+    })
+} add_specification
+
+/// The transaction of `writes`, which conflicts with another commit that changed a grant or a specification since this ledger was read.
+fn Ledger.transaction(self, take writes: mem::List[store::Write], alloc: mem::Alloc) -> store::Transaction {
+    var reads = mem::List[store::Read].empty(alloc)
+    mut reads.push(store::Read(path: desired("/grants", alloc), version: store::Version.Commit(self.granted), scope: store::Scope.Subtree))
+    mut reads.push(store::Read(path: desired("/instances", alloc), version: store::Version.Commit(self.specified), scope: store::Scope.Subtree))
+    return store::Transaction(base: None, reads: take reads, expects: mem::List.empty(alloc), writes: take writes, key: None, plan: None, intent: Some(text::String.of("specify", alloc)))
+} Ledger.transaction
+
+/// Commits `transaction` as the work of the program `warrant` tells of, the memory `claims` claims held for it meanwhile: the commit's number.
+fn Undertaking.committed(
+    self,
+    warrant: os::Warrant,
+    take transaction: store::Transaction,
+    typed: bool,
+    take claims: mem::List[os::MemoryClaim],
+    ) -> u64 fails Untaken uses wait {
+    let alloc = self.alloc
+    let acting = match try await self.acting(warrant) {
+        Ok(undertaking) => undertaking
+        Err(failure) => fail Untaken.Refused(failure)
+    }
+    let Some(writing) = acting.tree else {
+        fail Untaken.Refused(failed_as("store.no-volume"))
+    }
+    let Some(held) = duplicate(claims, alloc) else {
+        fail Untaken.Refused(failed_as("request.invalid-operand"))
+    }
+    if held.len() > 0 {
+        match first attempt await self.control.claim(take claims, claiming: os::Claiming.Hold, alloc) {
+            Ok(_) => {
+            }
+            Err(os::ControlError.Cancelled(cancelled)) => fail cancelled
+            Err(refusal) => fail Untaken.Refused(refused_by(refusal))
+        }
+    }
+    match attempt await writing.commit(take transaction, typed, alloc) {
+        Ok(done) => return done.number.number
+        Err(failure) => {
+            if held.len() > 0 {
+                discard attempt await self.control.claim(take held, claiming: os::Claiming.Drop, alloc)
+            }
+            fail untaken(take failure)
+        }
+    }
+} Undertaking.committed
+
+/// Why the tree does not let the instance `moniker`, whose specification was `before`, have the specification `after`, or be removed: a job has its moniker, its supervisor is missing, or it supervises another instance, its bundle is not admitted or lacks its component, or a wire names an instance without a specification.
+fn Undertaking.misplaced(
+    self,
+    tree: store::service::View,
+    moniker: ident::Moniker,
+    before: Option[os::InstanceSpec],
+    after: Option[os::InstanceSpec],
+    ) -> Option[os::SupervisorFailure] fails Untaken uses wait {
+    let alloc = self.alloc
+    let Some(spec) = after else {
+        if before.is_none() {
+            return Some(os::SupervisorFailure.Unknown)
+        }
+        let specified = match attempt await specified_in(tree, alloc) {
+            Ok(found) => found
+            Err(failure) => fail untaken(take failure)
+        }
+        return match specified.position(fn(each: ident::Moniker) => each != moniker and os::supervisor_of(each) == moniker) {
+            Some(_) => Some(failed_as("instance.supervisor-missing"))
+            None => None
+        }
+    }
+    if before.is_none() and try await self.is_job(moniker) {
+        return Some(failed_as("instance.moniker-taken"))
+    }
+    if (try await spec_of(tree, moniker: os::supervisor_of(moniker), alloc)).is_none() {
+        return Some(failed_as("instance.supervisor-missing"))
+    }
+    if os::runs_another(before, spec) {
+        let Some(admitted) = try await manager::admission_of(tree, name: spec.bundle.full_form().as_str(), alloc) else {
+            return Some(failed_as("store.not-found"))
+        }
+        if admitted.component_at(state: spec.component.as_str()).is_none() {
+            return Some(failed_as("request.invalid-operand"))
+        }
+    }
+    for wired in spec.wiring {
+        let target = wired.value().server()
+        if os::wires_already(before, field: wired.key(), wire: wired.value()) or target == moniker {
+            continue
+        }
+        if (try await spec_of(tree, moniker: target, alloc)).is_none() {
+            return Some(failed_as("port.no-target"))
+        }
+    }
+    return None
+} Undertaking.misplaced
+
+/// Whether a job has or had the moniker `moniker`, which stays its own while `/state` keeps its subtree.
+fn Undertaking.is_job(self, moniker: ident::Moniker) -> bool fails Untaken uses wait {
+    let Some(state) = self.state else {
+        return false
+    }
+    var path = text::String.of("/", alloc: self.alloc)
+    mut path.append(moniker.text.as_str())
+    mut path.append("/job")
+    return match first attempt await state.get(ident::Path(text: take path), at: None, alloc: self.alloc) {
+        Ok(_) => true
+        Err(store::service::ViewError.Failed(store::service::Failure.NotFound)) => false
+        Err(failure) => fail untaken(take failure)
+    }
+} Undertaking.is_job
+
+/// Adds to the audit chain each grant `ledger` gives and takes back, as what `giver` did, `origins` read, and tells of those given; why the journal did not take them.
+fn Undertaking.told(self, giver: ident::Principal, origins: mem::List[ident::OriginLabel], take ledger: Ledger) -> Option[os::SupervisorFailure] fails task::Cancelled uses wait {
+    let Some(events) = self.events else {
+        return None
+    }
+    let alloc = self.alloc
+    let Ledger(held: held, granted: _, specified: _, given: given, gone: gone, next: _) = ledger
+    for each in gone {
+        match try await audited(events, giver, origins, operation: "revoke", grant: each.grant, alloc) {
+            Some(failure) => return Some(failure)
+            None => {
+            }
+        }
+    }
+    for each in take held {
+        if not given.contains(each.number) {
+            continue
+        }
+        match try await audited(events, giver, origins, operation: "grant", grant: each.grant, alloc) {
+            Some(failure) => return Some(failure)
+            None => {
+            }
+        }
+        let os::HeldGrant(number: number, grant: grant) = each
+        try await events.emit("auth.granted", severity: journal::Severity.Notice, payload: take grant.given(number), alloc)
+    }
+    return None
+} Undertaking.told
+
+/// Adds the operation `operation` of `giver` on the grant `grant`, `origins` read, to the audit chain; why the journal did not take it.
+fn audited(
+    events: journal::Source,
+    giver: ident::Principal,
+    origins: mem::List[ident::OriginLabel],
+    operation: Str,
+    grant: os::Grant,
+    alloc: mem::Alloc,
+    ) -> Option[os::SupervisorFailure] fails task::Cancelled uses wait {
+    let effect = ident::HashValue.of_object(ident::Kind.Record, bytes: encoding_of(grant, alloc).view())
+    let entry = journal::Audited(principal: ident::Principal(text: giver.text), session: None, taint: labels_of(origins, alloc), operation: text::String.of(operation, alloc), plan: None, rule: None, approval: None, effect: effect, result: journal::AuditResult.Ok)
+    return match try await events.audit(take entry, alloc) {
+        Ok(_) => None
+        Err(journal::AuditFailure.Unwritten(code: code)) => Some(failed_as(code.as_str()))
+        Err(journal::AuditFailure.NotBase) => Some(failed_as("auth.denied"))
+    }
+} audited
+
+fn labels_of(origins: mem::List[ident::OriginLabel], alloc: mem::Alloc) -> mem::List[ident::OriginLabel] {
+    var labels = mem::List[ident::OriginLabel].empty(alloc)
+    for label in origins {
+        mut labels.push(ident::OriginLabel(text: label.text))
+    }
+    return labels
+} labels_of
+
+/// The grants of `tree` with the last commits that changed them and the specifications, read before them, and the number of the next one.
+fn Undertaking.ledger_of(self, tree: store::service::View) -> Ledger fails Untaken uses wait {
+    let alloc = self.alloc
+    let Some(numbers) = self.numbers else {
+        fail Untaken.Refused(failed_as("store.no-volume"))
+    }
+    let granted = try await changed_in(tree, dir: "/grants", alloc)
+    let specified = try await changed_in(tree, dir: "/instances", alloc)
+    let nodes = match attempt await tree.children(desired("/grants", alloc), alloc) {
+        Ok(found) => found
+        Err(failure) => fail untaken(take failure)
+    }
+    let next = match attempt await store::service::next_grant(numbers, alloc) {
+        Ok(number) => number
+        Err(failure) => fail untaken(take failure)
+    }
+    var held = mem::List[os::HeldGrant].empty(alloc)
+    for node in nodes {
+        match held_in(node, alloc) {
+            Some(grant) => mut held.push(take grant)
+            None => {
+            }
+        }
+    }
+    mut held.sort_by(order: fn(one: os::HeldGrant, other: os::HeldGrant) => one.number.cmp(other.number))
+    return Ledger(held: take held, granted: granted, specified: specified, given: mem::Set.empty(alloc), gone: mem::List.empty(alloc), next: next)
+} Undertaking.ledger_of
+
+/// The last commit that changed the dir `dir` of `tree` or a node below it.
+fn changed_in(tree: store::service::View, dir: Str, alloc: mem::Alloc) -> ident::CommitId fails Untaken uses wait {
+    return match attempt await tree.get(desired(dir, alloc), at: None, alloc) {
+        Ok(node) => node.subtree.value_or(node.version)
+        Err(failure) => fail untaken(take failure)
+    }
+} changed_in
+
+/// The grant `node` of `/sys/grants` holds, with its number.
+fn held_in(node: store::Node, alloc: mem::Alloc) -> Option[os::HeldGrant] {
+    let path = node.path.text.as_str()
+    let Some(name) = path.slice_bytes(GRANT_NODES.byte_len(), end: path.byte_len()) else {
+        return None
+    }
+    let Some(number) = os::grant_number(name) else {
+        return None
+    }
+    let Some(value) = node.value else {
+        return None
+    }
+    return match attempt mem::wire::Codec[os::Grant].decode(value.view(), alloc) {
+        Ok(grant) => Some(os::HeldGrant(number: number, grant: take grant))
+        Err(_) => None
+    }
+} held_in
+
+/// What the paths of the nodes of grants begin with.
+const GRANT_NODES: Str = "/sys/grants/"
+
+/// The write giving the instance `moniker` the configuration record `config`, or deleting the one it has when its specification is not `kept`; `None` when nothing changes.
+fn configuration_write(
+    tree: store::service::View,
+    moniker: ident::Moniker,
+    take config: Option[os::Published],
+    kept: bool,
+    alloc: mem::Alloc,
+    ) -> Option[store::Write] fails Untaken uses wait {
+    if kept and config.is_none() {
+        return None
+    }
+    let path = node_path("/config", moniker, alloc)
+    let former = match first attempt await tree.get(node_path("/config", moniker, alloc), at: None, alloc) {
+        Ok(found) => Some(take found)
+        Err(store::service::ViewError.Failed(store::service::Failure.NotFound)) => None
+        Err(failure) => fail untaken(take failure)
+    }
+    let Some(os::Published(type: type, schema: schema, bytes: bytes)) = config else {
+        return match former {
+            Some(_) => Some(store::Write.Delete(path: take path))
+            None => None
+        }
+    }
+    let unchanged = match former {
+        Some(node) => match node.value {
+            Some(value) => are_same(value.view(), bytes: bytes.view())
+            None => false
+        }
+        None => false
+    }
+    if unchanged {
+        return None
+    }
+    return Some(store::Write.Put(path: take path, value: store::Value.Record(type: store::TypeRef.of(type.as_str(), schema, alloc), bytes: take bytes, secret: false)))
+} configuration_write
+
+validator fn are_same(raw: Untrusted[Slice[u8]], bytes: Slice[u8]) -> bool {
+    return raw.inspect() == bytes
+} are_same
+
+/// The specification the instance `moniker`, whose specification was `before`, gets when the program `warrant` tells of asks for `asked`, `None` removing it: its fields filled by the grants `conferred` confers, which this gives, those the program conferred that it no longer names being taken back. Fails with the code of what the program may not have.
+fn Ledger.draft(
+    mut self,
+    warrant: os::Warrant,
+    moniker: ident::Moniker,
+    before: Option[os::InstanceSpec],
+    take asked: Option[os::InstanceSpec],
+    take conferred: mem::Map[text::String, os::Conferred],
+    configured: bool,
+    alloc: mem::Alloc,
+    ) -> Option[os::InstanceSpec] fails os::SupervisorFailure {
+    if not warrant.covers(moniker) {
+        fail failed_as("auth.denied")
+    }
+    if os::is_reserved(moniker) {
+        fail failed_as("instance.reserved-moniker")
+    }
+    let holder = ident::Principal.of_instance(moniker)
+    var after: Option[os::InstanceSpec] = None
+    match asked {
+        Some(spec) => {
+            after = Some(try mut self.confer(warrant.holder, holder, before, take spec, take conferred, alloc))
+        }
+        None => mut self.take_back(numbers: self.conferred_on(holder, by: warrant.holder, alloc), alloc)
+    }
+    return match self.refusal(warrant, before, after, configured, alloc) {
+        Some(failure) => fail failure
+        None => after
+    }
+} Ledger.draft
+
+/// Why the program `warrant` tells of may not change the specification `before` of an instance to `after`, nor its configuration record when `configured`.
+fn Ledger.refusal(
+    self,
+    warrant: os::Warrant,
+    before: Option[os::InstanceSpec],
+    after: Option[os::InstanceSpec],
+    configured: bool,
+    alloc: mem::Alloc,
+    ) -> Option[os::SupervisorFailure] {
+    if not are_one(before, other: after, alloc) {
+        for right in os::rights_changing(before, after, alloc) {
+            if not warrant.lets(right) {
+                return Some(failed_as("auth.denied"))
+            }
+        }
+    }
+    if configured and not warrant.lets(os::Right.Update) {
+        return Some(failed_as("auth.denied"))
+    }
+    let Some(spec) = after else {
+        return None
+    }
+    if u64.widen(encoding_of(spec, alloc).len()) > os::SPECIFICATION_BYTES {
+        return Some(failed_as("instance.specification-too-large"))
+    }
+    if not may_act(warrant.principal, before, named: spec.principal) {
+        return Some(failed_as("auth.wrong-principal"))
+    }
+    for wired in spec.wiring {
+        if not os::wires_already(before, field: wired.key(), wire: wired.value()) and not self.wires(warrant.holder, wire: wired.value()) {
+            return Some(failed_as("auth.denied"))
+        }
+    }
+    return None
+} Ledger.refusal
+
+/// Whether both have the same encoding.
+fn are_one[T: Encode](one: T, other: T, alloc: mem::Alloc) -> bool {
+    return encoding_of(one, alloc).view() == encoding_of(other, alloc).view()
+} are_one
+
+/// Whether a program acting for `principal` may have an instance, whose specification was `before`, act for `named`: the principal it acted for, or one that is no child and its own, whichever for `system`.
+fn may_act(principal: ident::Principal, before: Option[os::InstanceSpec], named: ident::Principal) -> bool {
+    match first before {
+        Some(old) if old.principal == named => return true
+        else => {
+        }
+    }
+    return not named.is_child() and (named == principal or principal.text.as_str() == "system")
+} may_act
+
+/// Gives the fields `conferred` names of the specification `spec` the grants conferring what it says: the one filling the field already, when it is held by `holder` and says the same, else a new one of a grant of `giver`; takes back before the grants `giver` conferred that `before` named and the specification no longer does.
+fn Ledger.confer(
+    mut self,
+    giver: ident::Principal,
+    holder: ident::Principal,
+    before: Option[os::InstanceSpec],
+    take spec: os::InstanceSpec,
+    take conferred: mem::Map[text::String, os::Conferred],
+    alloc: mem::Alloc,
+    ) -> os::InstanceSpec fails os::SupervisorFailure {
+    var after = spec
+    var lacking = mem::Map[text::String, os::Conferred].empty(alloc)
+    for each in take conferred {
+        let mem::KeyValue(key: field, value: wanted) = each
+        let former = match before {
+            Some(old) => old.grants.get(field)
+            None => None
+        }
+        let filling = match after.grants.get(field) {
+            Some(number) => Some(number)
+            None => former
+        }
+        discard mut after.grants.remove(field)
+        match filling {
+            Some(number) => {
+                if self.confers(number, holder, wanted, alloc) {
+                    discard mut after.grants.insert(take field, value: number)
+                    continue
+                }
+            }
+            None => {
+            }
+        }
+        discard mut lacking.insert(take field, value: take wanted)
+    }
+    mut self.take_back(numbers: self.dropped(before, after, giver, holder, alloc), alloc)
+    for each in take lacking {
+        let mem::KeyValue(key: field, value: wanted) = each
+        let number = try mut self.give(giver, holder, take wanted, alloc)
+        discard mut after.grants.insert(take field, value: number)
+    }
+    return after
+} Ledger.confer
+
+/// Whether the grant `number` is held by `holder` and confers what `wanted` says.
+fn Ledger.confers(
+    self,
+    number: u64,
+    holder: ident::Principal,
+    wanted: os::Conferred,
+    alloc: mem::Alloc,
+    ) -> bool {
+    for each in self.held {
+        if each.number != number {
+            continue
+        }
+        let grant = each.grant
+        return grant.holder == holder and are_one(grant.object, other: wanted.object, alloc) and are_one(grant.rights, other: wanted.rights, alloc) and are_one(grant.caveats, other: wanted.caveats, alloc)
+    }
+    return false
+} Ledger.confers
+
+/// The numbers of the grants `holder` holds that `giver` made from its own.
+fn Ledger.conferred_on(self, holder: ident::Principal, by: ident::Principal, alloc: mem::Alloc) -> mem::Set[u64] {
+    var own = mem::Set[u64].empty(alloc)
+    for each in self.held {
+        if each.grant.holder == by {
+            discard mut own.insert(each.number)
+        }
+    }
+    var numbers = mem::Set[u64].empty(alloc)
+    for each in self.held {
+        match each.grant.parent {
+            Some(parent) => {
+                if each.grant.holder == holder and own.contains(parent) {
+                    discard mut numbers.insert(each.number)
+                }
+            }
+            None => {
+            }
+        }
+    }
+    return numbers
+} Ledger.conferred_on
+
+/// The numbers of the grants `giver` conferred on `holder` that the specification `before` named and `after` does not.
+fn Ledger.dropped(
+    self,
+    before: Option[os::InstanceSpec],
+    after: os::InstanceSpec,
+    giver: ident::Principal,
+    holder: ident::Principal,
+    alloc: mem::Alloc,
+    ) -> mem::Set[u64] {
+    var numbers = mem::Set[u64].empty(alloc)
+    let Some(old) = before else {
+        return numbers
+    }
+    let conferred = self.conferred_on(holder, by: giver, alloc)
+    for named in old.grants {
+        if conferred.contains(named.value()) {
+            discard mut numbers.insert(named.value())
+        }
+    }
+    for named in after.grants {
+        discard mut numbers.remove(named.value())
+    }
+    return numbers
+} Ledger.dropped
+
+/// Takes back the grants `numbers` names and those descending from them.
+fn Ledger.take_back(mut self, take numbers: mem::Set[u64], alloc: mem::Alloc) {
+    var leaving = numbers
+    os::add_descendants(mut leaving, held: self.held)
+    var at: usize = 0
+    while at < self.held.len() {
+        if leaving.contains(self.held[at].number) {
+            let taken = mut self.held.remove(at)
+            mut self.gone.push(take taken)
+        } else {
+            at += 1
+        }
+    }
+} Ledger.take_back
+
+/// Gives `holder` a grant conferring `wanted`, made from the grant of `giver` that allows it and asks least of a use, and gives its number.
+fn Ledger.give(
+    mut self,
+    giver: ident::Principal,
+    holder: ident::Principal,
+    take wanted: os::Conferred,
+    alloc: mem::Alloc,
+    ) -> u64 fails os::SupervisorFailure {
+    let os::Conferred(object: object, rights: rights, caveats: caveats) = wanted
+    var grant = os::Grant(holder: ident::Principal(text: holder.text), object: take object, rights: take rights, caveats: take caveats, parent: None, granted_by: self.granted)
+    var parent: Option[usize] = None
+    var refusal = text::Fixed[32].of("auth.not-within")
+    var refused_yet = false
+    for at in 0..<self.held.len() {
+        if self.held[at].grant.holder != giver {
+            continue
+        }
+        match grant.unfit(self.held, parent: at) {
+            Some(misfit) => {
+                if not refused_yet {
+                    refused_yet = true
+                    refusal = misfit.code()
+                }
+            }
+            None => {
+                let lighter = match parent {
+                    Some(other) => self.held[at].grant.caveats.burden() < self.held[other].grant.caveats.burden()
+                    None => true
+                }
+                if lighter {
+                    parent = Some(at)
+                }
+            }
+        }
+    }
+    let Some(chosen) = parent else {
+        fail os::SupervisorFailure.Failed(code: refusal)
+    }
+    grant.parent = Some(self.held[chosen].number)
+    let number = self.next
+    self.next += 1
+    discard mut self.given.insert(number)
+    mut self.held.push(os::HeldGrant(number: number, grant: take grant))
+    return number
+} Ledger.give
+
+/// Whether a grant of `holder` covers the wire `wire`.
+fn Ledger.wires(self, holder: ident::Principal, wire: os::Wire) -> bool {
+    let target = wire.server()
+    for each in self.held {
+        if each.grant.holder == holder and each.grant.wires(target, operations: wire.operations) {
+            return true
+        }
+    }
+    return false
+} Ledger.wires
+
+/// Adds to `writes` those of the grants this ledger gives and takes back.
+fn Ledger.add_writes(self, mut writes: mem::List[store::Write], alloc: mem::Alloc) {
+    for each in self.gone {
+        mut writes.push(store::Write.Delete(path: granted_path(each.number, alloc)))
+    }
+    for each in self.held {
+        if self.given.contains(each.number) {
+            mut writes.push(store::Write.Put(path: granted_path(each.number, alloc), value: store::Value.Record(type: store::TypeRef.of("os::Grant", schema: mem::wire::Codec[os::Grant].schema_hash(), alloc), bytes: encoding_of(each.grant, alloc), secret: false)))
+        }
+    }
+} Ledger.add_writes
+
+/// What the limit `after` gives the instance `moniker` claims of the budget of the grant `warrant` tells of, when it is above the one `before` gave and that grant has a budget.
+fn Ledger.claims(
+    self,
+    warrant: os::Warrant,
+    moniker: ident::Moniker,
+    before: Option[os::InstanceSpec],
+    after: Option[os::InstanceSpec],
+    alloc: mem::Alloc,
+    ) -> mem::List[os::MemoryClaim] {
+    var claims = mem::List[os::MemoryClaim].empty(alloc)
+    let Some(spec) = after else {
+        return claims
+    }
+    let limited = match before {
+        Some(old) => old.budget.limit
+        None => 0
+    }
+    let Some(at) = self.held.position(fn(each: os::HeldGrant) => each.number == warrant.grant) else {
+        return claims
+    }
+    if spec.budget.limit > limited and self.held[at].grant.caveats.budget.is_some() {
+        mut claims.push(os::MemoryClaim(moniker: ident::Moniker(text: moniker.text), bytes: spec.budget.limit, paying: Some(warrant.grant)))
+    }
+    return claims
+} Ledger.claims
+
+/// Why a commit or a reading failed.
+fn untaken(take failure: store::service::ViewError) -> Untaken {
+    let failed = os::SupervisorFailure.Failed(code: failure.code())
+    return match first failure {
+        store::service::ViewError.Cancelled(cancelled) => Untaken.Cancelled(take cancelled)
+        store::service::ViewError.Failed(store::service::Failure.ConflictWrite) or store::service::ViewError.Failed(store::service::Failure.ConflictRead) or store::service::ViewError.Failed(store::service::Failure.ConflictExpect) => Untaken.Conflict(failed)
+        else => Untaken.Refused(failed)
+    }
+} untaken
+
+fn encoding_of[T: Encode](value: T, alloc: mem::Alloc) -> mem::Bytes {
+    var bytes = mem::Bytes.empty(alloc)
+    mem::wire::Codec[T].encode(value, out: mut bytes)
+    return bytes
+} encoding_of
+
+/// A copy of `value`.
+fn duplicate[T: Encode](value: T, alloc: mem::Alloc) -> Option[T] {
+    return match attempt mem::wire::Codec[T].decode(Untrusted.of(encoding_of(value, alloc)).view(), alloc) {
+        Ok(copy) => Some(take copy)
+        Err(_) => None
+    }
+} duplicate
+
+fn granted_path(number: u64, alloc: mem::Alloc) -> ident::Path {
+    var path = text::String.of("/grants/", alloc)
+    mut path.append(os::grant_name(number, alloc).as_str())
+    return ident::Path(text: take path)
+} granted_path
+
+/// The path of the node of the instance `moniker` below the dir `dir`.
+fn node_path(dir: Str, moniker: ident::Moniker, alloc: mem::Alloc) -> ident::Path {
+    var path = text::String.of(dir, alloc)
+    mut path.push('/')
+    mut path.append(moniker.text.as_str())
+    return ident::Path(text: take path)
+} node_path

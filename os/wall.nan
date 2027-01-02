@@ -62,12 +62,13 @@ struct Shows derives Copy, Encode {
     resolution_ns: u64
 } Shows
 
-/// What the capabilities of a wall clock share: how its time is kept, the monotonic clock they read it at, the tape their readings pass through, and whether their grant stands.
+/// What the capabilities of a wall clock share: how its time is kept, the monotonic clock they read it at, the tape their readings pass through, whether their grant stands, and those narrowed from them for isolated spaces.
 struct Shown {
     timing: mem::Shared[hw::SpinLock[Timing]]
     clock: sys::Clock
     tape: WallTape
     standing: Option[Standing]
+    narrowed: Narrowed
 } Shown
 
 /// What a tape does with the readings of a wall clock: it passes them, keeps the first while an instance's handler is recorded, serves a recorded one back, or, when the recording holds none, passes them and keeps whether one was `asked` for.
@@ -92,12 +93,12 @@ pub open linear struct MintedWallClock derives Send {
 
 /// The root entry of a wall clock whose time is kept as `timing` from the monotonic time of `clock`.
 pub fn MintedWallClock.of(timing: Timing, clock: sys::Clock, alloc: mem::Alloc) -> MintedWallClock {
-    return MintedWallClock(minter: sys::Minter[WallHandle, Shown, Held].of(Shown(timing: mem::Shared.of(hw::SpinLock.of(timing), alloc), clock: clock, tape: WallTape.passing(alloc), standing: None), alloc), resolution_ns: 1, alloc: alloc)
+    return MintedWallClock(minter: sys::Minter[WallHandle, Shown, Held].of(Shown(timing: mem::Shared.of(hw::SpinLock.of(timing), alloc), clock: clock, tape: WallTape.passing(alloc), standing: None, narrowed: Narrowed.none(alloc)), alloc), resolution_ns: 1, alloc: alloc)
 } MintedWallClock.of
 
 /// A root entry over the time of `wall` at its resolution, its readings passing through `tape`, under the grant of `standing`; `None` when `wall` is stale.
 pub fn MintedWallClock.taped(wall: WallClock, tape: WallTape, standing: Option[Standing], alloc: mem::Alloc) -> Option[MintedWallClock] {
-    let Some(shown) = sys::reach(wall.shown, body: fn(state: Shown, record: Held) => Shown(timing: state.timing.share(), clock: state.clock, tape: tape.share(), standing: another(standing))) else {
+    let Some(shown) = sys::reach(wall.shown, body: fn(state: Shown, record: Held) => Shown(timing: state.timing.share(), clock: state.clock, tape: tape.share(), standing: another(standing), narrowed: Narrowed.none(alloc))) else {
         return None
     }
     let resolution_ns = sys::reach(wall.shown, body: fn(state: Shown, record: Held) => record.resolution_ns).value_or(1)
@@ -125,15 +126,20 @@ pub fn WallClock.of(handle: WallHandle, alloc: mem::Alloc) -> WallClock = WallCl
 /// The capability of the wall clock.
 pub fn WallClock.handle(self) -> WallHandle = self.shown
 
-/// A wall clock reading the same time in multiples of `ns`, or of this one's resolution when that is coarser.
-pub fn WallClock.coarse(self, ns: u64) -> WallClock fails sys::Revoked {
-    let shown = try sys::derive(self.shown, narrow: fn(state: Shown, record: Held) -> Held {
-        var narrowed = record
-        if ns > record.resolution_ns {
-            narrowed.resolution_ns = ns
-        }
-        return narrowed
-    })
+/// What a capability may do that may do no more than this one nor than `asked`: its resolution is the finest multiple of this one's that is no finer than `asked`'s, as readings at two resolutions neither a multiple of the other tell more than either.
+fn Held.with(self, asked: Held) -> Held {
+    let step = self.resolution_ns.max(1)
+    let steps = ((asked.resolution_ns.max(1) - 1) / step + 1).min(~0u64 / step)
+    return Held(resolution_ns: step * steps, moves: self.moves & asked.moves, reserved: Array[u8, 7].filled(0))
+} Held.with
+
+/// A wall clock reading the same time in multiples of `ns`, or of the next multiple of this one's resolution; one of an isolated space has the kernel holding it narrow it.
+pub fn WallClock.coarse(self, ns: u64) -> WallClock fails NarrowError {
+    let asked = Held(resolution_ns: ns, moves: 1, reserved: Array[u8, 7].filled(0))
+    let shown = match attempt sys::derive(self.shown, narrow: fn(state: Shown, record: Held) => record.with(asked)) {
+        Ok(given) => given
+        Err(_) => try narrowed_across(self.shown, asked: asked.to_bits().view(), alloc: self.alloc)
+    }
     return WallClock(shown: shown, alloc: self.alloc)
 } WallClock.coarse
 
@@ -183,7 +189,7 @@ fn WallHandle.read(self) -> Option[Shows] {
     }
 } WallHandle.read
 
-/// Reads the wall clock for the capability an isolated space holds in place of this one.
+/// Reads the wall clock for the capability an isolated space holds in place of this one, or narrows it.
 pub fn WallHandle.invoke(
     self,
     operation: u64,
@@ -192,7 +198,8 @@ pub fn WallHandle.invoke(
     alloc: mem::Alloc,
     ) -> sys::Encoded fails sys::CrossError limits stack 4_096 {
     if operation != CROSS_READING or handles.len() > 0 {
-        fail sys::CrossError.Refused
+        let asked = try narrowing_asked(operation, args, handles, alloc)
+        return handed(attempt self.narrowed_to(asked.view(), alloc), alloc)
     }
     let Some(shows) = self.read() else {
         fail sys::CrossError.Revoked(sys::Revoked.Stale)
@@ -201,6 +208,18 @@ pub fn WallHandle.invoke(
     mem::wire::Codec[Shows].encode(shows, out: mut told)
     return bare_answer(take told, alloc)
 } WallHandle.invoke
+
+/// This capability narrowed to the record of bits `asked` too, for an isolated space holding it.
+fn WallHandle.narrowed_to(self, asked: Slice[u8], alloc: mem::Alloc) -> sys::Handle fails NarrowError {
+    let wanted = Held.from_bits(RecordBits[16].of(asked, alloc).contents().bits)
+    let Some(met) = sys::reach(self, body: fn(state: Shown, record: Held) => Narrower.of(record.with(wanted).to_bits().view(), made: state.narrowed, alloc)) else {
+        fail NarrowError.Revoked
+    }
+    return try met.given(narrow: fn(record: Slice[u8]) -> sys::Handle fails sys::Revoked {
+        let held = Held.from_bits(RecordBits[16].of(record, alloc).contents().bits)
+        return sys::Handle.of(try sys::derive(self, narrow: fn(state: Shown, own: Held) => held))
+    }, alloc)
+} WallHandle.narrowed_to
 
 /// Has nothing to wait for: an isolated space reads the wall clock at once.
 pub fn WallHandle.call(
@@ -448,6 +467,17 @@ test capabilities_read_what_the_moving_one_keeps for WallClock.keep {
     expect before == ident::WallTime(utc_ns: 1_000, uncertainty_ns: 7) and after == ident::WallTime(utc_ns: 9_000, uncertainty_ns: 1) and stale == ident::WallTime.unknown()
     expect crossed and whole_us == ident::WallTime(utc_ns: 10_000, uncertainty_ns: 2_001)
 } capabilities_read_what_the_moving_one_keeps
+
+test a_coarser_clock_reads_multiples_of_the_one_it_narrows for Held.with {
+    let whole_ms = Held(resolution_ns: 1_000_000, moves: 0, reserved: Array[u8, 7].filled(0))
+    var asked = Held(resolution_ns: 1_000_001, moves: 1, reserved: Array[u8, 7].filled(0))
+    let coarser = whole_ms.with(asked)
+    asked.resolution_ns = 1_000
+    let finer = whole_ms.with(asked)
+    asked.resolution_ns = ~0
+    let coarsest = whole_ms.with(asked)
+    expect coarser.resolution_ns == 2_000_000 and coarser.moves == 0 and finer.resolution_ns == 1_000_000 and coarsest.resolution_ns % 1_000_000 == 0
+} a_coarser_clock_reads_multiples_of_the_one_it_narrows
 
 test wall_time_passes_for_a_reader_without_a_clock for WallClock.now {
     let world = testing::world()

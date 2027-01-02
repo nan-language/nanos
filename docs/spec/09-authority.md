@@ -31,7 +31,7 @@ pub closed struct PrincipalRecord derives Encode {
 - `inst.<moniker>` exists exactly while the instance's spec does, at `/sys/instances/<moniker>` or, for a job, `/state/<moniker>/job`; `system` always exists. The owner's record mirrors the owner key the loader keeps ([floor and owner key storage](03-boot.md#floor-and-owner-key-storage)).
 - The plan step `delete /sys/principals/<name>`, taken by `owner` or under a `Principals` grant with `enroll` covering the name, removes the principal, its children and every grant they and it hold, in one commit. It is refused while an instance acts for one of them (`auth.principal-in-use`).
 
-Each instance **acts for** one principal: the `principal` field of its spec, or for a job the principal of the plan that ran it or, for an [extraction](19-oversight.md#extraction), of the session requesting it. Its commits name that principal, on whose authority they are made, and its moniker ([commits](11-store.md#commits)). A plan writes specs acting for its own principal, and an `owner` plan also for `system`. An instance writing a spec through its `Control` capability gives it the principal the instance acts for, or any principal when that is `system`. A spec acting for a child principal, or for a principal its writer may not name, is refused (`auth.wrong-principal`). Base instances act for `system`.
+Each instance **acts for** one principal: the `principal` field of its spec, or for a job the principal of the plan that ran it or, for an [extraction](19-oversight.md#extraction), of the session requesting it. Its commits name that principal, on whose authority they are made, and its moniker ([commits](11-store.md#commits)). A plan writes specs acting for its own principal, and an `owner` plan also for `system`. An instance writing a spec through its `Instances` capability gives it the principal the instance acts for, or any principal when that is `system`. A spec acting for a child principal, or for a principal its writer may not name, is refused (`auth.wrong-principal`). Base instances act for `system`.
 
 ## Keys and signatures
 
@@ -85,7 +85,8 @@ NaN OS implements these capability kinds in the kernel, beside NaN's std capabil
 | --- | --- | --- | --- |
 | `Port[P]` | the operations of protocol P of one instance | an operation subset | [ports](07-communication.md#ports) |
 | `View` | a store subtree on one branch, with rights `read`, `write`, `admin`, `secret-read` | a subtree, read only, as of a commit | [transactions](11-store.md#transactions) |
-| `Control` | the instances under a moniker, with rights `read`, `lifecycle`, `update`, `spawn` | a subtree, a subset of rights | [instances](06-execution.md#instances) |
+| `Instances` | the instances under a moniker, with rights `read`, `lifecycle`, `update`, `spawn`, through `supervisor` | a subtree, a subset of rights | [supervising instances](06-execution.md#supervising-instances) |
+| `Control` | the runner's orders on the instances under a moniker, with the same rights, for the components of the kernel image | none | [lifecycle](06-execution.md#lifecycle) |
 | `Egress` | outbound flows to destinations matching a pattern | a narrower pattern | [egress gate](16-network.md#egress-gate) |
 | `Listen` | inbound flows on one port | none | [ingress](16-network.md#ingress) |
 | `KeyUse` | one purpose of one key | none | [keys on the machine](#keys-on-the-machine) |
@@ -94,6 +95,8 @@ NaN OS implements these capability kinds in the kernel, beside NaN's std capabil
 | device capabilities | one device's windows, vectors and DMA | none | [driver instances](15-devices.md#driver-instances) |
 
 NaN's std capabilities are reached through them: `sys::Fs` is a `View` of a dir ([file views](11-store.md#file-views)), `sys::Net` opens flows through `Egress` and `Listen`, `sys::Clock` takes a resolution attenuation (requires [N9](22-nan.md#n9)) and `task::Executor` a share (requires [N8](22-nan.md#n8)). Every capability is a generational handle ([NaN 14 §Capability tables](https://github.com/nan-language/nan/blob/main/docs/spec/14-authority.md#capability-tables)): an attenuation adds an entry deriving from its source's, and an operation through a stale handle fails as [NaN 14 §Revocation](https://github.com/nan-language/nan/blob/main/docs/spec/14-authority.md#revocation) states, the OS kinds failing with `sys::Revoked.Stale` through their error enums. The kernel's table holds 65,536 entries, and each is freed with what it was made for: the instance, the session, the connection or the job it serves, or the call it is lent for.
+
+A capability held in an isolated space is attenuated by the kernel, which holds it for the space ([NaN 14 §Crossing kinds](https://github.com/nan-language/nan/blob/main/docs/spec/14-authority.md#crossing-kinds)): the same attenuation gives the same capability, and the capabilities an instance holds from one grant or wire, those it passed on included, give at most 64 different ones.
 
 ## Grants
 
@@ -116,7 +119,7 @@ pub closed struct Caveats derives Encode {
 } Caveats
 ```
 
-A step `grant` takes the number after the highest a grant ever had, which `store` keeps. A `write` creating a grant names that number (`request.invalid-operand`); only a `revert` writes an earlier one, of the grant it restores. A `write` or `delete` of a grant meets the rules of `grant` and `revoke`. A plan, a [delegation](#delegation) and the claim emit `auth.granted` for each grant they write.
+A step `grant` takes the number after the highest a grant ever had, which `store` keeps. A `write` creating a grant names that number (`request.invalid-operand`); only a `revert` writes an earlier one, of the grant it restores. A `write` or `delete` of a grant meets the rules of `grant` and `revoke`. A plan, a [delegation](#delegation), an instance [specifying another](06-execution.md#supervising-instances) and the claim emit `auth.granted` for each grant they write.
 
 `g0` is the **root grant**: holder `system`, object `Machine`, every right, no parent, written by genesis. Claim writes the owner's grant: holder `owner`, parent `g0`, object `Machine`.
 
@@ -157,7 +160,7 @@ pub closed enum Right derives Copy, Eq, Ord, Encode {
 | --- | --- | --- | --- | --- |
 | `Machine` | all | every kind | none | everything |
 | `Tree` | `read`, `write`, `admin`, `secret-read` | `View` | bytes written per day | the nodes under `prefix` on `branch`, on every branch for `*` |
-| `Instance` | `read`, `lifecycle`, `update`, `spawn` | `Control` | bytes of memory limits of the specs it creates | the instances named `prefix` or under it |
+| `Instance` | `read`, `lifecycle`, `update`, `spawn` | `Instances`, or `Control` for a component of the kernel image | bytes of memory limits of the specs it creates | the instances named `prefix` or under it |
 | `Port` | none | `Port[P]` of each covered instance's protocol | none | the `operations`, all when empty, of the instances named `prefix` or under it |
 | `Egress` | none | `Egress` | bytes per day | flows to `destination` on ports `low` to `high` |
 | `Listen` | none | `Listen` | none | inbound flows on `port` |
@@ -177,10 +180,10 @@ pub closed enum Right derives Copy, Eq, Ord, Encode {
 
 - `budget` bounds what the capabilities minted from the grant consume, in its object's unit; a daily budget restarts at 00:00 UTC. An operation exceeding it fails with `auth.budget-spent`.
 - `expires_utc_ns` is a scheduled revocation ([revocation](#revocation)).
-- `ask` makes each plan step using the grant need approval, whatever the [policy](19-oversight.md#policy) rules decide.
+- `ask` makes each plan step using the grant need approval, whatever the [policy](19-oversight.md#policy) rules decide. An instance uses the grants its spec names without one, the plan adding them to the spec having needed it.
 - Of the grants of a principal that cover an action, the action **uses** one: without `ask` before with it, then without `budget` before with it, then the lowest-numbered. A step uses a grant per path it writes and per right it needs over an instance, the parent of each grant it writes, and each grant it adds to a spec.
 - `store` counts for each budgeted `Tree` grant the bytes of the record values, stream entries and blobs written through it on the UTC day, in the flush that makes their commit durable, and fails the commit that exceeds the budget. What a plan's preview writes must fit in what is left, uncounted.
-- The budget of an `Instance` grant bounds the memory limits, together, of the existing instances and jobs whose creation, or the last raise of whose limit, used it. The runner counts them. A plan exceeding the budget is refused at its preview, or at its apply when others took the room since; a job, when it starts. An instance that a `system` instance creates for another principal falls to the grant of that principal covering it.
+- The budget of an `Instance` grant bounds the memory limits, together, of the existing instances and jobs whose creation, or the last raise of whose limit, used it. The runner counts them. A plan exceeding the budget is refused at its preview, or at its apply when others took the room since; a job, when it starts. An instance that a `system` instance creates for another principal, and each instance after a reboot, falls to the grant of the principal it acts for that covers it.
 
 ### Validity
 
@@ -188,7 +191,7 @@ A grant's **writer** is the principal of the plan writing it, or the instance wr
 
 1. its holder is a principal with a record, `system`, or `inst.<moniker>` with a spec (`auth.unknown-holder`);
 2. its parent is a live grant (`auth.unknown-parent`) held by the writer or by an instance acting for it (`auth.not-holder`);
-3. its holder is a child of the writer or an instance acting for it, or the writer is `owner`, acts for `system`, or holds a `Principals` grant with `enroll` covering the holder (`auth.wrong-holder`);
+3. its holder is a child of the writer or an instance acting for it, or one that the writer, an instance, [specifies](06-execution.md#supervising-instances), or the writer is `owner`, acts for `system`, or holds a `Principals` grant with `enroll` covering the holder (`auth.wrong-holder`);
 4. each right, and a budget caveat, is one its object takes (`auth.bad-right`);
 5. it lies **within** its parent: its object is covered by the parent's (a prefix under the parent's prefix, a subset of its operations, a destination and port range inside its own, the same device, purpose or port, anything under `Machine`), its rights are a subset of the parent's, the budgets of the parent's children sum to at most the parent's, its expiry is at or before the parent's, and it has `ask` when the parent has. A `Session` object lies within a parent `Session` when its share's class is at most the parent's (`Background` < `Normal` < `Latency`), each other field of its share and of its budget is at most the parent's, `None` counting as unlimited, and the consumable budget fields (`output_units`, `cpu_ms`, `memory_bytes`, `egress_bytes`, `energy_mj`, `infer_tokens`, `infer_micros`) of the parent's children sum to at most the parent's (`auth.not-within`).
 
