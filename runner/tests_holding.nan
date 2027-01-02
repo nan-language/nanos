@@ -3,7 +3,7 @@
 /// How long the store of the tests takes for a commit, in milliseconds.
 const SHELVING_MS: u64 = 10
 
-/// The components of these tests: the tally, and `runner::Shelf`, which serves the store protocol.
+/// The components of these tests: the tally, its client, and `runner::Shelf`, which serves the store protocol.
 struct Shelved derives Copy {
 } Shelved
 
@@ -13,22 +13,22 @@ fn Shelved.protocols(self, component: Str) -> Option[os::Protocols] {
     if component == "runner::Shelf" {
         return Some(os::Protocols.of(sys::Wire[store::service::Store].hash()))
     }
-    return Tallies().protocols(component)
+    return Pair().protocols(component)
 } Shelved.protocols
 
 fn Shelved.configured(self, component: Str) -> bool = false
 
-fn Shelved.forkable(self, component: Str) -> bool = Tallies().forkable(component)
+fn Shelved.forkable(self, component: Str) -> bool = Pair().forkable(component)
 
 fn Shelved.state(self, component: Str, alloc: mem::Alloc) -> Option[ident::HashValue] {
-    return Tallies().state(component, alloc)
+    return Pair().state(component, alloc)
 } Shelved.state
 
 fn Shelved.serve(self, component: Str, take world: nanos::World, take serving: Serving) -> Result[Ended, sys::Trap] fails task::Cancelled uses wait {
     if component == "runner::Shelf" {
         return Ok(try await shelve(take serving, alloc: world.alloc))
     }
-    return try await Tallies().serve(component, take world, take serving)
+    return try await Pair().serve(component, take world, take serving)
 } Shelved.serve
 
 /// Whether a job is a base job: never.
@@ -46,7 +46,7 @@ fn Shelved.run_job(
     exec: task::Executor,
     alloc: mem::Alloc,
     ) -> os::JobOutcome {
-    return Tallies().run_job(take image, code, take input, take world, space, take staying, domain, exec, alloc)
+    return Pair().run_job(take image, code, take input, take world, space, take staying, domain, exec, alloc)
 } Shelved.run_job
 
 fn Shelved.host(
@@ -57,13 +57,15 @@ fn Shelved.host(
     take world: nanos::World,
     take hosting: Hosting,
     ) -> Result[Ended, sys::Trap] {
-    return Tallies().host(take image, code, component, take world, take hosting)
+    return Pair().host(take image, code, component, take world, take hosting)
 } Shelved.host
 
-/// The records and blobs a store of the tests holds by path, the paths of its blobs, its commits, and the bytes of its one draft.
+/// The records and blobs a store of the tests holds by path, the paths of its blobs, how many children its numbered dirs keep, the children held, its commits, and the bytes of its one draft.
 struct Shelf {
     records: mem::Map[text::String, mem::Bytes]
     blobs: mem::Set[text::String]
+    kept: mem::Map[text::String, u32]
+    held: mem::Set[text::String]
     commits: u64
     draft: mem::Bytes
 } Shelf
@@ -71,7 +73,7 @@ struct Shelf {
 /// Serves the calls `serving` delivers from a shelf that lives as long as the domain.
 fn shelve(take serving: Serving, alloc: mem::Alloc) -> Ended fails task::Cancelled uses wait {
     var given = serving
-    var shelf = Shelf(records: mem::Map.empty(alloc), blobs: mem::Set.empty(alloc), commits: 0, draft: mem::Bytes.empty(alloc))
+    var shelf = Shelf(records: mem::Map.empty(alloc), blobs: mem::Set.empty(alloc), kept: mem::Map.empty(alloc), held: mem::Set.empty(alloc), commits: 0, draft: mem::Bytes.empty(alloc))
     try await tell(given.reports, incarnation: given.incarnation, report: Report.Running(from: journal::StartedFrom.Start, operations: mem::List.empty(alloc)))
     loop {
         let Some(Delivery.Call(call)) = try await mut given.deliveries.receive() else {
@@ -171,16 +173,59 @@ fn Shelf.listing(self, dir: ident::Path, alloc: mem::Alloc) -> Result[store::Lis
     return Ok(store::Listing(entries: take entries, next: None))
 } Shelf.listing
 
+/// Adds `bytes` to the numbered dir at `dir` under the next number, dropping its lowest children, held ones aside, beyond those it keeps.
+fn Shelf.add(mut self, dir: ident::Path, bytes: Slice[u8], alloc: mem::Alloc) {
+    var last: u64 = 0
+    var loose = mem::List[text::String].empty(alloc)
+    for name in self.names(dir, alloc) {
+        last = last.max(store::decimal_value(name.as_bytes()).value_or(0))
+        let path = below_dir(dir, name: name.as_str(), alloc)
+        if not self.held.contains(path) {
+            mut loose.push(take path)
+        }
+    }
+    match self.kept.get(dir.text) {
+        Some(count) => {
+            while loose.len() >= usize.widen(count) {
+                discard mut self.records.remove(mut loose.remove(0))
+            }
+        }
+        None => {
+        }
+    }
+    var number = text::String.empty(alloc)
+    mut number.write(Dyn[Render].view(last + 1), budget: 20)
+    discard mut self.records.insert(below_dir(dir, name: number.as_str(), alloc), value: copied(bytes, alloc))
+} Shelf.add
+
+/// The path of the child `name` of the dir `dir`.
+fn below_dir(dir: ident::Path, name: Str, alloc: mem::Alloc) -> text::String {
+    var path = text::String.of(dir.text.as_str(), alloc)
+    mut path.push('/')
+    mut path.append(name)
+    return path
+} below_dir
+
 /// Keeps the records `transaction` adds to numbered dirs or puts, and the draft where it puts a blob.
 fn Shelf.commit(mut self, transaction: store::Transaction, alloc: mem::Alloc) -> Result[store::Committed, store::service::Failure] {
     for write in transaction.writes {
         match write {
-            store::Write.Add(path: dir, value: store::Value.Record(type: _, bytes: bytes, secret: _)) => {
-                var path = text::String.of(dir.text.as_str(), alloc)
-                mut path.push('/')
-                mut path.write(Dyn[Render].view(self.names(dir, alloc).len() + 1), budget: 20)
-                discard mut self.records.insert(take path, value: copied(bytes.view(), alloc))
+            store::Write.Make(path: dir, declaration: store::Declaration.Dir(declared)) => match declared.keep {
+                Some(keep) => {
+                    discard mut self.kept.insert(text::String.of(dir.text.as_str(), alloc), value: keep.count)
+                }
+                None => {
+                }
             }
+            store::Write.Hold(path: at, on: on) => match on {
+                true => {
+                    discard mut self.held.insert(text::String.of(at.text.as_str(), alloc))
+                }
+                false => {
+                    discard mut self.held.remove(at.text)
+                }
+            }
+            store::Write.Add(path: dir, value: store::Value.Record(type: _, bytes: bytes, secret: _)) => mut self.add(dir, bytes: bytes.view(), alloc)
             store::Write.Put(path: at, value: store::Value.Record(type: _, bytes: bytes, secret: _)) => {
                 discard mut self.records.insert(text::String.of(at.text.as_str(), alloc), value: copied(bytes.view(), alloc))
             }
@@ -209,19 +254,30 @@ fn beside_store_drawing[T: Send](
     images: mem::Alloc,
     body: fn(core: Core) -> T fails Failure uses wait limits stack 16_384,
     ) -> Option[T] fails Failure uses wait {
+    return try await shelved_beside(world, known: one_tally(alloc: world.alloc, adjust), counts, images, body)
+} beside_store_drawing
+
+/// Runs `body` on a runner of the instances of `known` and of a store, the store and the tally started, with hibernation memory drawn from `images`.
+fn shelved_beside[T: Send](
+    world: host::World,
+    take known: Known,
+    counts: Counts,
+    images: mem::Alloc,
+    body: fn(core: Core) -> T fails Failure uses wait limits stack 16_384,
+    ) -> Option[T] fails Failure uses wait {
     let alloc = world.alloc
     var config = configured(world)
     config.hibernation = images
-    var known = one_tally(alloc, adjust)
+    var listed = known
     var shelf = tally_spec("system", alloc)
     shelf.component = text::String.of("runner::Shelf", alloc)
-    discard mut known.specs.insert(named("store"), value: take shelf)
-    return try await run(take known, components: Shelved(), journal: counts, machine: Spare(alloc: alloc, holds: true), accounting: unaccounted(alloc), config, postings: unread(alloc), logs: unlogged(alloc), gauges: Gauges.empty(alloc), tracings: untraced(alloc), arming: unarmed(alloc), granting: ungranted(alloc), body: fn(core: Core) -> T fails Failure uses wait {
+    discard mut listed.specs.insert(named("store"), value: take shelf)
+    return try await run(take listed, components: Shelved(), journal: counts, machine: Spare(alloc: alloc, holds: true), accounting: unaccounted(alloc), config, postings: unread(alloc), logs: unlogged(alloc), gauges: Gauges.empty(alloc), tracings: untraced(alloc), arming: unarmed(alloc), granting: ungranted(alloc), body: fn(core: Core) -> T fails Failure uses wait {
         discard try await core.control.start(named("store"), alloc)
         discard try await core.control.start(named("tally"), alloc)
         return try await body(core)
     })
-} beside_store_drawing
+} shelved_beside
 
 test checkpoints_are_kept_while_messages_and_tasks_wait for Holder.checkpoint {
     let world = testing::world()
@@ -423,7 +479,7 @@ test a_start_its_limit_cannot_hold_counts_as_a_trap for start_bytes {
     let trapped = counts.trapped.share()
     let previewed = try await tallied(world, known: one_tally(world.alloc, adjust: cramped), counts, body: fn(core: Core) -> bool fails Failure uses wait {
         let alloc = world.alloc
-        let forking = os::Forking(branch: text::String.of("main", alloc), under: os::Rewiring.none(alloc), from: os::ForkFrom.Start, call: None, served: None)
+        let forking = os::Forking(branch: text::String.of("main", alloc), under: os::Rewiring.none(alloc), from: os::ForkFrom.Start, call: None, capabilities: mem::List.empty(alloc), served: None)
         let Some(forked_run) = try await core.control.fork(named("tally"), take forking, alloc) else {
             return false
         }
@@ -515,3 +571,42 @@ test an_update_reverted_while_its_instance_hibernates_goes_back_to_the_state_bef
     })
     expect total == Some(Some(6))
 } an_update_reverted_while_its_instance_hibernates_goes_back_to_the_state_before_it
+
+/// The total of the tally once it restarts from its checkpoint `number`, `None` when that one is not kept.
+fn total_from(core: Core, number: u64, alloc: mem::Alloc) -> Option[u64] fails Failure uses wait {
+    match first attempt await core.control.restore(named("tally"), number, bundle: None, alloc) {
+        Ok(_) => return try await adds(core, moniker: "tally", amount: 0, alloc)
+        Err(os::ControlError.NoCheckpoint) => return None
+        Err(failed) => fail Failure.Control(take failed)
+    }
+} total_from
+
+/// An instance keeps its last three checkpoints, and the one its update began from until the update ended, here by the first restore of it.
+test the_checkpoint_an_update_began_from_stays_kept_while_it_goes_on for Course.sheltered {
+    let world = testing::world()
+    let counts = Counts.of(world.alloc)
+    let starts = counts.started.share()
+    let found = try await beside_store_drawing(world, counts, adjust: checkpoints_under_another_bundle, images: world.alloc, body: fn(core: Core) -> Array[Option[u64], 2] fails Failure uses wait {
+        let alloc = world.alloc
+        discard try await adds(core, moniker: "tally", amount: 1, alloc)
+        var updated = tally_spec("system", alloc)
+        keeps_checkpoints(mut updated)
+        let before = starts.contents().load()
+        try await core.control.specify(named("tally"), spec: take updated, commit: 1, alloc)
+        try await await_count(starts, wanted: before + 1, clock: world.clock)
+        var totals = Array[Option[u64], 2].filled(None)
+        for at in 0..<2usize {
+            for _ in 0..<5u32 {
+                discard try await adds(core, moniker: "tally", amount: 1, alloc)
+                try await world.clock.sleep(2_000)
+            }
+            totals[at] = try await total_from(core, number: 1, alloc)
+        }
+        return totals
+    })
+    expect found.is_some()
+    let Some(totals) = found else {
+        return
+    }
+    expect totals[0] == Some(1) and totals[1].is_none()
+} the_checkpoint_an_update_began_from_stays_kept_while_it_goes_on

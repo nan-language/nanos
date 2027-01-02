@@ -111,9 +111,9 @@ A continuation record holds 32 further payload bytes; an event takes at most 3. 
 | --- | --- | --- | --- | --- |
 | `emit` (one-way) | `kind: text`, `severity: Severity`, `payload: Payload` | — | — | `none` |
 | `audit` | `AuditEntry` without `seq` and `prev` | its `seq`, once durable | — | `none` |
-| `anchor` | — | the latest `AuditAnchor`, after anchoring every entry | — | `none` |
+| `anchor` | — | the latest `AuditAnchor`, after anchoring every entry; none while the chain holds no entry | — | `none` |
 | `record` | `moniker: Moniker`, `duration_s: u32` (at most 3,600) | — | `journal.not-forkable` | `none` |
-| `export` | `stream: text`, `from: u64`, `to: Option[u64]` | a blob of the entries in that range | `journal.not-retained` | `none` |
+| `export` | `stream: text`, `from: u64`, `to: Option[u64]` | the path of a blob of the entries in that range, the numbers of its first and last, and its bytes | `journal.not-retained` | `none` |
 
 Only base instances hold `audit`; operation masks keep it off every other port ([ports](07-communication.md#ports)). Every instance's `sys::Log` sends its records to `journal` ([Env construction](09-authority.md#env-construction)), drawing them from the instance's cell; a record the cell has no room for or the instance's credit cannot carry is counted in `journal.lost`.
 
@@ -129,9 +129,9 @@ Only base instances hold `audit`; operation masks keep it off every other port (
 
 - A `LogRecord` holds the cause of the work that logged it (requires [N73](22-nan.md#n73) in an isolated space), the `sys::Log` level (`info`, `warn`, `error`), the message, cut to 4 KiB, the rendering of the value within NaN's 1,024-byte render budget ([NaN 14 §Std capabilities](https://github.com/nan-language/nan/blob/main/docs/spec/14-authority.md#std-capabilities)), and `origin`, the label `principal.inst.<moniker>` under which the link renders its texts ([taint](19-oversight.md#taint)).
 - A `FaultRecord` is named `f<n>`, n its sequence number, and is written at every trap and integrity fault ([trap handling](06-execution.md#trap-handling)).
-- `/journal` holds at most 10% of the store's capacity (`JournalConfig.max_pct`), each stream the share of it the table gives; the stream's `max_age_s` and `max_bytes` follow ([streams](11-store.md#streams)). A stream that drops entries emits `journal.trimmed` with the stream and the first and last sequence numbers removed.
-- `audit` drops only whole prefixes ending at an anchor, which it keeps as its first entry. Lowering `JournalConfig.audit_h` or the share of `audit` is a retention change ([presets](19-oversight.md#presets)).
-- `export` with `stream` `audit` returns the entries and the anchors of the range, from the anchor preceding `from`.
+- `/journal` holds at most 10% of the store's capacity (`JournalConfig.max_pct`), each stream the share of it the table gives; the stream's `max_age_s` and `max_bytes` follow ([streams](11-store.md#streams)). At its start and every hour, `journal` emits for each stream that dropped entries since it last did a `journal.trimmed` with the stream and the first and last sequence numbers removed.
+- `audit` drops only whole prefixes ending at an anchor, which it keeps as its first entry: at its start and every hour, `journal` drops what precedes the latest anchor older than `audit_h`, or the first anchor from which on the stream fits its share. Lowering `JournalConfig.audit_h` or the share of `audit` is a retention change ([presets](19-oversight.md#presets)).
+- `export` writes the entries of the stream from `from` to `to`, itself included, or to the latest, as a blob of `/journal/exports` ([/journal](13-tree.md#journal)): the `mem::wire` encoding of their `mem::List[StreamEntry]` ([streams](11-store.md#streams)). With `stream` `audit` it holds the entries and the anchors of the range, from the latest anchor at or before `from`, or from the chain's first entry when none precedes it.
 
 ## Causes
 
@@ -248,7 +248,7 @@ An **armed** recorder also keeps a **recording**: the state's encoding at arming
 
 A **replay** re-runs a recorded input on a fork, under the authority of who asks for it: a session through [`history --replay`](18-link.md#reading-verbs), or a plan through the `replay` job ([jobs](20-base.md#jobs)), whose input is a `ReplayRequest { moniker: Moniker, seq: u64, bundle: Option[HashValue], with_head: bool }` holding the verb's arguments:
 
-1. It finds the recording, in memory or in `/state/<moniker>/recording`, that holds input `seq`; none fails with `journal.not-recorded`, and an instance holding a resource with `journal.not-forkable`.
+1. It finds the recording, in memory or in `/state/<moniker>/recording`, that holds input `seq`; none fails with `journal.not-recorded`, and an instance whose Env holds a linear resource with `journal.not-forkable`.
 2. The runner [forks](06-execution.md#forks) the instance from the recording's base, under the recorded bundle or `bundle`, its Env built with the configuration record that the commit of the recording left or, with `with_head`, that `main`'s head holds; a base the bundle cannot decode fails as [starting](06-execution.md#starting) states.
 3. It calls the handlers on the recorded inputs from the base up to `seq`, each under the caller, the deadline and the request number recorded, and serves it what the recording holds. A handler that reads, draws or asks more than its recording holds, or calls another instance, fails the replay with `journal.diverged`, naming the call; so does a trap on an input before `seq`, naming its kind.
 4. It returns a `ReplayReport { seq: u64, bundle: HashValue, result: ReplayResult, changed: mem::List[FieldEdit], sends: mem::List[HeldOutput], replies: mem::List[mem::Bytes] }`: `bundle` is the bundle that ran; `result`, one of `Returned` and `Trapped(report: text::String)`, is the outcome of input `seq`; `changed` holds the state's changed fields, before and after, as the `FieldEdit` records of [diff](11-store.md#revert-and-diff); `sends`, each a `HeldOutput { operation: text::String, class: Reversibility, encoded: mem::Bytes, delay_ns: u64 }`, are the messages its handler sent the instance itself, and the encoded `replies` its own and those it gave earlier requests; none is released.

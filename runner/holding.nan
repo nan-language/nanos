@@ -3,12 +3,13 @@
 /// The messages waiting that a component stopping or hibernating handles at most.
 const MOST_DRAINED: u32 = 1_024
 
-/// What a component started or restored comes with: where calls enter its intake, its operations by number, the number of the checkpoint it was restored from, and what it asks of the runner.
+/// What a component started or restored comes with: where calls enter its intake, its operations by number, the number of the checkpoint it was restored from, what it asks of the runner, and where its holder hears of the tasks waiting for its checkpoints.
 struct Begun[I: Inlet and Send] {
     inlet: I
     operations: mem::List[OperationClass]
     restored: Option[u64]
     outgoing: mem::Shared[Outgoing]
+    witnesses: task::Receiver[Witness]
 } Begun
 
 /// What the holder of a component works with beside it: where calls enter its intake, the orders its driver gives, what it tells, the tape of what its handlers are given, and the executor of the tasks its waits take.
@@ -20,10 +21,12 @@ struct Holder[I: Inlet and Send] {
     exec: task::Executor
 } Holder
 
-/// How a holder holds its component: how it keeps its checkpoints, `None` for one that has none, where the machine keeps the epoch of those that state none, the BLAKE3 of the encoding its last one of this incarnation holds, the monotonic time the next one falls due, `None` while no handler ran since the last, the milliseconds without a message after which it suspends it, never when 0, the monotonic time since which no message came, whether it is suspended and whether paused, and the keyed tasks its replays keep.
+/// How a holder holds its component: how it keeps its checkpoints, `None` for one that has none, the course of the update it runs in, where the machine keeps the epoch of those that state none, the tasks waiting for them, the BLAKE3 of the encoding its last one of this incarnation holds, the monotonic time the next one falls due, `None` while no handler ran since the last, the milliseconds without a message after which it suspends it, never when 0, the monotonic time since which no message came, whether it is suspended and whether paused, and the keyed tasks its replays keep.
 struct Holding {
     keeping: Option[Keeping]
+    course: Option[mem::Shared[Course]]
     epoch_s: mem::Shared[core::atomic::AtomicU32]
+    witnesses: Witnesses
     kept: Option[ident::HashValue]
     due_ns: Option[u64]
     suspend_ms: u32
@@ -48,8 +51,8 @@ fn hold_component[H: Stepping and Any, I: Inlet and Send](
     exec: task::Executor,
     alloc: mem::Alloc,
     ) -> Ended fails nanos::InstanceError uses wait {
-    let Begun(inlet: inlet, operations: operations, restored: restored, outgoing: outgoing) = begun
-    let Serving(deliveries: deliveries, orders: orders, reports: reports, marks: marks, pulse: pulse, slow_ns: slow_ns, incarnation: incarnation, clock: clock, abandoner: _, suspend_ms: suspend_ms, keeping: keeping, epoch_s: epoch_s, restore: _, kind: kind, replay: replay, config: _, forking: forking, recorder: recorder, postponed: _, tape: tape, space: _, staying: _) = serving
+    let Begun(inlet: inlet, operations: operations, restored: restored, outgoing: outgoing, witnesses: coming) = begun
+    let Serving(deliveries: deliveries, orders: orders, reports: reports, marks: marks, pulse: pulse, slow_ns: slow_ns, incarnation: incarnation, clock: clock, abandoner: _, suspend_ms: suspend_ms, keeping: keeping, course: course, epoch_s: epoch_s, restore: _, kind: kind, replay: replay, config: _, forking: forking, recorder: recorder, postponed: _, received: _, voids: _, tape: tape, space: _, staying: _) = serving
     let reason = resumed_for(restored, kind)
     match forking {
         Some(ordered) => return try await run_fork(mut held, inlet, operations, forking: take ordered, reason, outgoing: outgoing.contents(), tape, pulse: pulse.contents(), orders, clock, exec, alloc)
@@ -71,7 +74,7 @@ fn hold_component[H: Stepping and Any, I: Inlet and Send](
     }
     try await holder.telling.tell(report: Report.Running(from: started_from(restored, kind), operations: steps.contents().names(alloc)))
     var dispatcher = Some(Dispatcher(deliveries: take deliveries, finishes: take finishes, inlet: take inlet, steps: take steps, reports: take reports, incarnation: incarnation, outgoing: take outgoing, orders: take orders, alloc: alloc))
-    var holding = Holding.of(keeping, take epoch_s, suspend_ms, clock, alloc)
+    var holding = Holding.of(keeping, take course, take epoch_s, witnesses: take coming, suspend_ms, clock, alloc)
     var leaving = Leaving.Stop(hand: None)
     try await task::scope(exec, body: fn[mut held, mut dispatcher, mut holding, mut leaving](s: task::Scope) fails nanos::InstanceError uses wait {
         let Some(dispatching) = mut dispatcher.extract() else {
@@ -118,13 +121,15 @@ fn started_from(restored: Option[u64], kind: StartKind) -> journal::StartedFrom 
 /// A component that just began, its handlers having run and none of its messages come.
 fn Holding.of(
     keeping: Option[Keeping],
+    take course: Option[mem::Shared[Course]],
     take epoch_s: mem::Shared[core::atomic::AtomicU32],
+    take witnesses: task::Receiver[Witness],
     suspend_ms: u32,
     clock: sys::Clock,
     alloc: mem::Alloc,
     ) -> Holding {
     let now_ns = now(clock)
-    var holding = Holding(keeping: keeping, epoch_s: take epoch_s, kept: None, due_ns: None, suspend_ms: suspend_ms, quiet_since: now_ns, suspended: false, paused: false, tasks: mem::List.empty(alloc), armed: None)
+    var holding = Holding(keeping: keeping, course: take course, epoch_s: take epoch_s, witnesses: Witnesses(coming: take witnesses, came: 0), kept: None, due_ns: None, suspend_ms: suspend_ms, quiet_since: now_ns, suspended: false, paused: false, tasks: mem::List.empty(alloc), armed: None)
     holding.due_ns = holding.epoch_after(now_ns)
     return holding
 } Holding.of
@@ -226,9 +231,14 @@ fn Holder.hold[H: Stepping and Any](self, mut held: H, mut holding: Holding, s: 
             continue
         }
         let now_ns = now(clock)
-        let asked = self.telling.outgoing.contents().syncing.swap(false)
-        if asked or holding.is_due(now_ns) {
-            discard try await self.checkpoint(held, mut holding)
+        let asked = self.telling.outgoing.contents().syncing.due()
+        if asked.is_some() or holding.is_due(now_ns) {
+            let durable = try await self.checkpoint(held, mut holding)
+            match asked {
+                Some(number) => try await mut holding.witnesses.end(syncing: self.telling.outgoing.contents().syncing, number, durable)
+                None => {
+                }
+            }
             continue
         }
         let bound: Option[u64] = match holding.wakes_at() {
@@ -314,7 +324,7 @@ fn Holder.call_handlers[H: Stepping and Any](self, mut held: H, mut holding: Hol
 
 /// Whether the holder has something to do before the component's next handler call: an order, or a checkpoint due at `now_ns` or asked for.
 fn Holder.interrupted(self, holding: Holding, now_ns: u64) -> bool {
-    return self.orders.waiting() or holding.is_due(now_ns) or self.telling.outgoing.contents().syncing.load()
+    return self.orders.waiting() or holding.is_due(now_ns) or self.telling.outgoing.contents().syncing.due().is_some()
 } Holder.interrupted
 
 /// Has the component handle its next message, which the flight recorder records when armed, with the clock and random reads of its handler call, under the number the recorder gives it; `None` when no message waits.
@@ -363,7 +373,7 @@ fn Holder.checkpoint[H: Stepping and Any](self, held: H, mut holding: Holding) -
     let blake3 = ident::HashValue.of_content(state.view())
     let bytes = u64.widen(state.len())
     if holding.kept != Some(blake3) {
-        match try await keeping.keep(take state, schema: mem::wire::SchemaHash(bytes: schema.bytes), incarnation: self.telling.incarnation) {
+        match try await keeping.keep(take state, schema: mem::wire::SchemaHash(bytes: schema.bytes), incarnation: self.telling.incarnation, course: holding.course) {
             Some(code) => {
                 holding.due_ns = holding.epoch_after(now_ns: now(self.telling.clock))
                 try await self.telling.tell(report: Report.CheckpointFailed(code: code, bytes: bytes))

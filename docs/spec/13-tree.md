@@ -11,7 +11,7 @@ The **tree** is the namespace of NaN OS: the store's nodes ([11-store.md](11-sto
 | `/sys` | the system definition | on the running branch, versioned |
 | `/data` | principals' data | on the running branch, versioned |
 | `/state` | what the runner writes for each instance | on the running branch, [unversioned](11-store.md#unversioned-nodes) |
-| `/journal` | the journal's streams | in the machine tree, unversioned |
+| `/journal` | the journal's streams and their exports | in the machine tree, unversioned |
 | `/history` | commits, branches and pins | in the store's commit metadata, read-only |
 | `/live` | observed state | nowhere: its providers publish it, read-only |
 
@@ -102,7 +102,7 @@ The **system definition** is the content of `/sys` on the running branch. `/sys/
 
 ## /journal
 
-`/journal` holds six streams in the machine tree, written only by `journal`: `events`, `audit`, `log`, `metrics`, `traces` and `faults`, `metrics` being a dir of streams, one per [resolution](17-observability.md#metrics). Their entry types and retention are in [17-observability.md](17-observability.md#the-journal-and-its-streams). Every branch sees the same streams.
+`/journal` holds six streams in the machine tree, written only by `journal`: `events`, `audit`, `log`, `metrics`, `traces` and `faults`, `metrics` being a dir of streams, one per [resolution](17-observability.md#metrics). Their entry types and retention are in [17-observability.md](17-observability.md#the-journal-and-its-streams). Beside them lie the numbered dir `exports`, which keeps the last 4 blobs `export` wrote, each for 24 h, and the record `trimmed`, a `journal::TrimmedBelow` holding by stream the number of the earliest entry it kept when `journal` last told of those it dropped. Every branch sees the same nodes.
 
 ## /history
 
@@ -209,7 +209,7 @@ A `Definition` holds:
 
 | Field | Type | Meaning |
 | --- | --- | --- |
-| `nodes` | `mem::Map[Path, Declaration]` | the dirs and streams to create with their declarations: the dirs of `/sys`, `/data` and `/state`, and the streams of `/journal` |
+| `nodes` | `mem::Map[Path, Declaration]` | the dirs and streams to create with their declarations: the dirs of `/sys`, `/data` and `/state`, and the streams and dirs of `/journal` |
 | `instances` | `mem::Map[Moniker, InstanceSpec]` | the specifications of the [base instances](20-base.md#common-rules) |
 | `config` | `mem::Map[Moniker, TypedValue]` | the [configuration records](#sysconfig) with their defaults, except those of `console`, whose defaults follow the machine, and of `policy`, which writes its own |
 | `principals` | `mem::Map[Principal, TypedValue]` | the vendor principals' records |

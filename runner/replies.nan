@@ -3,9 +3,6 @@
 /// The limit of the cell an incarnation draws what it hands its driver through, which the incarnation's own cell bounds.
 const HANDED_LIMIT: usize = 0xFFFF_FFFF_FFFF_FFFF
 
-/// The fewest requests an incarnation's table has room for.
-const FEWEST_SLOTS: usize = 8
-
 /// The most bytes a published summary takes.
 const MOST_SUMMARY: usize = 4_096
 
@@ -17,9 +14,9 @@ linear struct Replying {
 } Replying
 
 /// What answers for the component that `serving` starts, which gives it the requests it has yet to answer, on a cell split from that of `alloc`.
-fn Replying.of(mut serving: Serving, alloc: mem::Alloc) -> Replying {
+fn Replying.of(mut serving: Serving, witnesses: task::Sender[Witness], alloc: mem::Alloc) -> Replying {
     let handing = alloc.split(HANDED_LIMIT)
-    let outgoing = mem::Shared.of(Outgoing.of(keeps: serving.keeps(), isolated: serving.isolation().is_some(), postponed: mut serving.postponed, tape: serving.tape.share(), alloc: handing.alloc()), alloc)
+    let outgoing = mem::Shared.of(Outgoing.of(keeps: serving.keeps(), isolated: serving.isolation().is_some(), postponed: mut serving.postponed, kept: Keepsakes.of(serving.received, alloc: handing.alloc()), voids: serving.voids, tape: serving.tape.share(), syncing: Syncing.of(witnesses), alloc: handing.alloc()), alloc)
     return Replying(handing: take handing, replier: sys::Minter[Replier, mem::Shared[Outgoing], u8].of(outgoing.share(), alloc), outgoing: take outgoing)
 } Replying.of
 
@@ -38,7 +35,7 @@ fn Replying.close(take self) {
     take handing.close()
 } Replying.close
 
-/// The runner capability of an incarnation's component, which takes the replies to the requests it postponed, its summary, its requests for checkpoints and the messages it sends through its ports.
+/// The runner capability of an incarnation's component, which takes the replies to the requests it postponed, its summary, its requests for checkpoints, the messages it sends through its ports and the capabilities it has its instance keep, which it gives back.
 pub open struct Replier {
 } Replier
 
@@ -46,17 +43,99 @@ impl Replier: sys::Kind[mem::Shared[Outgoing], u8]
 
 impl Replier: sys::RunnerService
 
-/// What an incarnation's component has of the runner: the requests it has yet to answer, the effects its running handler call asked for, in order, whether its instance's checkpoints are kept, whether it asked for one, whether it runs in an isolated space, whether its last message was refused for want of credit, and the tape the runner's answers pass through.
+/// What an incarnation's component has of the runner: the requests it has yet to answer, the effects its running handler call asked for, in order, whether its instance's checkpoints are kept, whether it asked for one, whether it runs in an isolated space, whether its last message was refused for want of credit, the capabilities its instance keeps for it, those that reach nothing, whether one of these stood for one its instance keeps, and the tape the runner's answers pass through.
 struct Outgoing {
-    pending: hw::SpinLock[mem::List[Option[Pending]]]
-    effects: hw::SpinLock[Option[mem::List[Effect]]]
+    pending: Slots[Pending]
+    effects: Parked[mem::List[Effect]]
     keeps: bool
-    syncing: core::atomic::AtomicBool
+    syncing: Syncing
     isolated: bool
     wanting: core::atomic::AtomicBool
+    kept: Keepsakes
+    voids: Voids
+    lacking: core::atomic::AtomicBool
     tape: Tape
     alloc: mem::Alloc
 } Outgoing
+
+/// A value that one task at a time takes out and puts back.
+struct Parked[T: Send] {
+    value: hw::SpinLock[Option[T]]
+} Parked
+
+fn Parked.of(take value: T) -> Parked[T] {
+    return Parked(value: hw::SpinLock.of(Some(take value)))
+} Parked.of
+
+/// The value, which is out until one is put back; `None` while it is.
+fn Parked.extract(self) -> Option[T] {
+    return hw::without_irqs(fn(t: hw::IrqsDisabled) -> Option[T] limits notrap, terminates {
+        return self.value.with(t, body: fn(mut value: Option[T]) -> Option[T] limits notrap, terminates, noalloc {
+            return mut value.extract()
+        })
+    })
+} Parked.extract
+
+/// Puts `value` in place of the one held.
+fn Parked.put(self, take value: T) {
+    var given = Some(take value)
+    discard hw::without_irqs(fn[mut given](t: hw::IrqsDisabled) -> Option[T] limits notrap, terminates {
+        return self.value.with(t, body: fn[mut given](mut held: Option[T]) -> Option[T] limits notrap, terminates, noalloc {
+            let former = mut held.extract()
+            held = mut given.extract()
+            return former
+        })
+    })
+} Parked.put
+
+/// Values that tasks of any CPU and of any domain add and take out, each in a slot of its own.
+struct Slots[T: Send] {
+    held: mem::Arena[hw::SpinLock[Option[T]]]
+} Slots
+
+fn Slots.none(alloc: mem::Alloc) -> Slots[T] {
+    return Slots(held: mem::Arena[hw::SpinLock[Option[T]]].empty(alloc))
+} Slots.none
+
+/// Puts `value` in a vacant slot, or in a new one when none is.
+fn Slots.add(self, take value: T) {
+    var given = Some(take value)
+    for slot in self.held.cursor() {
+        hw::without_irqs(fn[mut given](t: hw::IrqsDisabled) limits notrap, terminates {
+            slot.with(t, body: fn[mut given](mut kept: Option[T]) limits notrap, terminates, noalloc {
+                if kept.is_none() {
+                    kept = mut given.extract()
+                }
+            })
+        })
+        if given.is_none() {
+            return
+        }
+    }
+    discard self.held.push(hw::SpinLock.of(take given))
+} Slots.add
+
+/// Takes out the first value that `wanted` tells of; `None` when it tells of none.
+fn Slots.extract(self, wanted: fn(value: T) -> bool limits notrap, terminates, noalloc, stack 256) -> Option[T] {
+    for slot in self.held.cursor() {
+        let found = hw::without_irqs(fn(t: hw::IrqsDisabled) -> Option[T] limits notrap, terminates {
+            return slot.with(t, body: fn(mut kept: Option[T]) -> Option[T] limits notrap, terminates, noalloc {
+                let chosen = match kept {
+                    Some(value) => wanted(value)
+                    None => false
+                }
+                return match chosen {
+                    true => mut kept.extract()
+                    false => None
+                }
+            })
+        })
+        if found.is_some() {
+            return found
+        }
+    }
+    return None
+} Slots.extract
 
 /// A request the component has yet to answer, by the number its driver gave it, and whether its caller awaits the reply.
 struct Pending {
@@ -71,22 +150,25 @@ enum Effect {
     Send(os::Outbound)
 } Effect
 
-/// Nothing asked for yet, the requests `postponed` holds, which it takes, to be answered, the runner's answers to the component's calls passing through `tape`, copies drawn through `alloc`.
+/// Nothing asked for yet, the requests `postponed` holds, which it takes, to be answered, the capabilities `kept` kept, those of `voids` reaching nothing, the runner's answers to the component's calls passing through `tape`, copies drawn through `alloc`.
 fn Outgoing.of(
     keeps: bool,
     isolated: bool,
     mut postponed: mem::List[Pending],
+    take kept: Keepsakes,
+    voids: Voids,
     take tape: Tape,
+    take syncing: Syncing,
     alloc: mem::Alloc,
     ) -> Outgoing {
-    var slots = mem::List[Option[Pending]].empty(alloc)
+    let slots = Slots[Pending].none(alloc)
     loop {
         let Some(pending) = mut postponed.pop() else {
             break
         }
-        mut slots.push(Some(take pending))
+        slots.add(take pending)
     }
-    return Outgoing(pending: hw::SpinLock.of(take slots), effects: hw::SpinLock.of(None), keeps: keeps, syncing: core::atomic::AtomicBool.of(false), isolated: isolated, wanting: core::atomic::AtomicBool.of(false), tape: take tape, alloc: alloc)
+    return Outgoing(pending: take slots, effects: Parked.of(mem::List[Effect].empty(alloc)), keeps: keeps, syncing: take syncing, isolated: isolated, wanting: core::atomic::AtomicBool.of(false), kept: take kept, voids: voids, lacking: core::atomic::AtomicBool.of(false), tape: take tape, alloc: alloc)
 } Outgoing.of
 
 /// Has the component answer the call `id` when it is a request, whose caller `awaited` tells of; whether it is one.
@@ -100,71 +182,17 @@ fn Outgoing.expects(self, id: u64, take awaited: Option[os::Awaited]) -> bool {
     }
 } Outgoing.expects
 
-/// Has the component answer the request `request`, whose caller `awaited` tells of; one task at a time calls it.
+/// Has the component answer the request `request`, whose caller `awaited` tells of.
 fn Outgoing.expect_reply(self, request: u64, take awaited: os::Awaited) {
-    var given = Some(Pending(request: request, awaited: take awaited))
-    var larger: Option[mem::List[Option[Pending]]] = None
-    loop {
-        let full = hw::without_irqs(fn[mut given, mut larger](t: hw::IrqsDisabled) -> Option[usize] limits notrap, terminates {
-            return self.pending.with(t, body: fn[mut given, mut larger](mut slots: mem::List[Option[Pending]]) -> Option[usize] limits notrap, terminates, noalloc {
-                match mut larger.extract() {
-                    Some(next) => enlarge(mut slots, larger: take next)
-                    None => {
-                    }
-                }
-                for slot in mut slots {
-                    if slot.is_none() {
-                        slot = mut given.extract()
-                        return None
-                    }
-                }
-                return Some(slots.len())
-            })
-        })
-        let Some(count) = full else {
-            return
-        }
-        var next = mem::List[Option[Pending]].empty(self.alloc)
-        for _ in 0..<count.saturating_mul(2).max(FEWEST_SLOTS) {
-            mut next.push(None)
-        }
-        larger = Some(take next)
-    }
+    self.pending.add(Pending(request: request, awaited: take awaited))
 } Outgoing.expect_reply
-
-/// Has `larger` take the place of `slots`, their requests first.
-fn enlarge(mut slots: mem::List[Option[Pending]], take larger: mem::List[Option[Pending]]) limits notrap, terminates, noalloc {
-    var next = larger
-    var index: usize = 0
-    for slot in mut slots {
-        if index < next.len() {
-            next[index] = mut slot.extract()
-        }
-        index = index.saturating_add(1)
-    }
-    slots = next
-} enlarge
 
 /// Ends the request `request`, which the component answers: whether its caller awaits the reply, none when the component has no such request to answer.
 fn Outgoing.end_request(self, request: u64) -> Option[os::Awaited] {
-    return hw::without_irqs(fn(t: hw::IrqsDisabled) -> Option[os::Awaited] limits notrap, terminates {
-        return self.pending.with(t, body: fn(mut slots: mem::List[Option[Pending]]) -> Option[os::Awaited] limits notrap, terminates, noalloc {
-            for slot in mut slots {
-                let asked = match slot {
-                    Some(pending) => pending.request == request
-                    None => false
-                }
-                if not asked {
-                    continue
-                }
-                let Some(Pending(request: _, awaited: awaited)) = mut slot.extract() else {
-                    return None
-                }
-                return Some(take awaited)
-            }
-            return None
-        })
-    })
+    let Some(Pending(request: _, awaited: awaited)) = self.pending.extract(fn(asked: Pending) => asked.request == request) else {
+        return None
+    }
+    return Some(take awaited)
 } Outgoing.end_request
 
 /// Holds `reply` as the component's answer to the request `request`, which ends it; false when the component has no such request to answer, or its caller gave it up.
@@ -183,24 +211,12 @@ fn Outgoing.reply(self, request: u64, take reply: sys::Encoded) -> bool {
 fn Outgoing.hold(self, take effect: Effect) {
     var effects = self.take_effects()
     mut effects.push(take effect)
-    var given = Some(take effects)
-    discard hw::without_irqs(fn[mut given](t: hw::IrqsDisabled) -> Option[mem::List[Effect]] limits notrap, terminates {
-        return self.effects.with(t, body: fn[mut given](mut held: Option[mem::List[Effect]]) -> Option[mem::List[Effect]] limits notrap, terminates, noalloc {
-            let former = mut held.extract()
-            held = mut given.extract()
-            return former
-        })
-    })
+    self.effects.put(take effects)
 } Outgoing.hold
 
 /// The effects held, in the order the component asked for them, which are held no more.
 fn Outgoing.take_effects(self) -> mem::List[Effect] {
-    let taken = hw::without_irqs(fn(t: hw::IrqsDisabled) -> Option[mem::List[Effect]] limits notrap, terminates {
-        return self.effects.with(t, body: fn(mut held: Option[mem::List[Effect]]) -> Option[mem::List[Effect]] limits notrap, terminates, noalloc {
-            return mut held.extract()
-        })
-    })
-    return match taken {
+    return match self.effects.extract() {
         Some(effects) => effects
         None => mem::List[Effect].empty(self.alloc)
     }
@@ -283,6 +299,51 @@ fn Outgoing.outbound(self, hash: sys::ProtocolHash, bytes: Slice[u8], handles: S
     return try port.hold(hash, take call, from_space: self.isolated)
 } Outgoing.outbound
 
+/// Has the instance keep the capability `handles` holds under the number `bytes` encode; the runner's reply, through the tape.
+fn Outgoing.keep(self, bytes: Slice[u8], handles: Slice[sys::Handle]) -> os::RunnerReply {
+    let call = encoded_of(bytes, handles, alloc: self.alloc)
+    let Ok(id) = attempt mem::wire::Codec[u64].decode(Untrusted.of(call.bytes.view()), alloc: self.alloc) else {
+        return os::RunnerReply.Unknown
+    }
+    let keeps = match call.handles.len() == 1 {
+        true => match kind_of(call.handles[0]) {
+            Some(kind) => self.kept.keep(Received(id: id, kind: kind, handle: Some(call.handles[0])))
+            None => false
+        }
+        false => false
+    }
+    let kept = self.does(call: os::RunnerCall.Keep(id: id), able: keeps)
+    if kept {
+        return os::RunnerReply.Done
+    }
+    self.kept.forget(id)
+    return os::RunnerReply.Unknown
+} Outgoing.keep
+
+/// The capability the instance keeps under the number `id`, through the tape, one that reaches nothing standing for one this run does not have; `Unknown` when it keeps none and `Revoked` when that one is stale.
+fn Outgoing.capability(self, id: u64) -> sys::Handle fails sys::RunnerError {
+    let kept = self.kept.given(id)
+    let real = match kept {
+        Some(Received(id: _, kind: kind, handle: Some(handle))) => match handle.crosses() {
+            true => os::RunnerReply.Gave(kind)
+            false => os::RunnerReply.Revoked
+        }
+        Some(Received(id: _, kind: kind, handle: None)) => os::RunnerReply.Gave(kind)
+        None => os::RunnerReply.Unknown
+    }
+    match first self.tape.answer_read(call: os::RunnerCall.Capability(id: id), real) {
+        os::RunnerReply.Gave(kind) => match first kept {
+            Some(Received(id: _, kind: held, handle: Some(handle))) if held == kind and handle.crosses() => return handle
+            else => {
+                self.lacking.store(true)
+                return self.voids.handle(kind)
+            }
+        }
+        os::RunnerReply.Revoked => fail sys::RunnerError.Revoked(sys::Revoked.Stale)
+        else => fail sys::RunnerError.Unknown
+    }
+} Outgoing.capability
+
 /// A reply of `bytes` and the handles beside them, drawn through `alloc`.
 fn encoded_of(bytes: Slice[u8], handles: Slice[sys::Handle], alloc: mem::Alloc) -> sys::Encoded {
     var reply = sys::Encoded.empty(alloc)
@@ -304,7 +365,7 @@ pub fn Replier.reply(self, request: u64, bytes: Slice[u8], handles: Slice[sys::H
     }
 } Replier.reply
 
-/// As `os::SENDING`, sends the one-way call of the protocol of hash `hash` that `bytes` and `handles` encode, the last handle naming the port it goes through, once the handler returns; as `os::WANTING`, succeeds when the last message was refused for want of credit. Revoked when the port is or does not carry the call.
+/// As `os::SENDING`, sends the one-way call of the protocol of hash `hash` that `bytes` and `handles` encode, the last handle naming the port it goes through, once the handler returns; as `os::WANTING`, succeeds when the last message was refused for want of credit; as `os::KEEPING`, has the instance keep the capability `handles` holds under the number `bytes` encode. Revoked when the port is or does not carry the call.
 pub fn Replier.send_to(
     self,
     port: u64,
@@ -314,6 +375,9 @@ pub fn Replier.send_to(
     ) fails sys::RunnerError limits stack 4_096 {
     let outcome = sys::reach(self, body: fn(outgoing: mem::Shared[Outgoing], record: u8) -> os::RunnerReply {
         let asked = outgoing.contents()
+        if port == os::KEEPING {
+            return asked.keep(bytes, handles)
+        }
         if port == os::SENDING {
             let reply = asked.send(hash, bytes, handles)
             asked.wanting.store(reply == os::RunnerReply.Unsent(os::SendError.Full))
@@ -331,6 +395,7 @@ pub fn Replier.send_to(
     }
 } Replier.send_to
 
+/// As `os::SYNCING`, tells whether the last checkpoint the component asked for is durable, once it ended; any other call is unknown.
 pub fn Replier.call(
     self,
     port: u64,
@@ -338,9 +403,33 @@ pub fn Replier.call(
     bytes: Slice[u8],
     handles: Slice[sys::Handle],
     alloc: mem::Alloc,
-    ) -> sys::Encoded fails sys::RunnerError limits stack 4_096 {
-    fail sys::RunnerError.Unknown
+    ) -> sys::Encoded fails sys::RunnerError uses wait limits stack 4_096 {
+    if port != os::SYNCING {
+        fail sys::RunnerError.Unknown
+    }
+    let asked = sys::reach(self, body: fn(outgoing: mem::Shared[Outgoing], record: u8) -> Option[task::Receiver[bool]] {
+        return match outgoing.contents().keeps {
+            true => Some(outgoing.contents().syncing.awaited(alloc))
+            false => None
+        }
+    })
+    let Some(keeping) = asked else {
+        fail sys::RunnerError.Revoked(sys::Revoked.Stale)
+    }
+    let durable = match keeping {
+        Some(ending) => try await told_of(take ending)
+        None => false
+    }
+    var reply = sys::Encoded.empty(alloc)
+    mem::wire::Codec[Result[bool, Never]].encode(Ok(durable), out: mut reply.bytes)
+    return reply
 } Replier.call
+
+/// What `ending` tells; false when nothing will.
+fn told_of(take ending: task::Receiver[bool]) -> bool fails task::Cancelled uses wait {
+    var receiver = ending
+    return try await mut receiver.receive() == Some(true)
+} told_of
 
 /// Has the driver publish the component's summary with the instance's record once the handler returns; one of more than `MOST_SUMMARY` bytes is refused.
 pub fn Replier.publish(self, summary: Slice[u8]) fails sys::RunnerError limits stack 4_096 {
@@ -358,11 +447,11 @@ pub fn Replier.publish(self, summary: Slice[u8]) fails sys::RunnerError limits s
     }
 } Replier.publish
 
-/// Asks for a checkpoint of the component once its handler returns; unknown when the instance keeps none.
+/// Asks for a checkpoint of the component once its handler returned; unknown when the instance keeps none.
 pub fn Replier.sync(self) fails sys::RunnerError limits stack 4_096 {
     let asked = sys::reach(self, body: fn(outgoing: mem::Shared[Outgoing], record: u8) -> bool {
         if outgoing.contents().keeps {
-            outgoing.contents().syncing.store(true)
+            outgoing.contents().syncing.ask()
         }
         return outgoing.contents().does(os::RunnerCall.Sync, able: outgoing.contents().keeps)
     })
@@ -371,12 +460,22 @@ pub fn Replier.sync(self) fails sys::RunnerError limits stack 4_096 {
     }
 } Replier.sync
 
+/// The capability the instance keeps for its component under the number `id`; unknown when it keeps none there.
 pub fn Replier.capability(self, id: u64) -> sys::Handle fails sys::RunnerError limits stack 4_096 {
-    fail sys::RunnerError.Unknown
+    let given = try sys::reach(self, body: fn(outgoing: mem::Shared[Outgoing], record: u8) -> sys::Handle fails sys::RunnerError {
+        return try outgoing.contents().capability(id)
+    })
+    let Some(handle) = given else {
+        fail sys::RunnerError.Revoked(sys::Revoked.Stale)
+    }
+    return handle
 } Replier.capability
 
-pub fn Replier.drop_capability(self, id: u64) fails sys::RunnerError limits stack 4_096 {
-    fail sys::RunnerError.Unknown
+/// Has the instance keep nothing for its component under the number `id` any more.
+pub fn Replier.drop_capability(self, id: u64) limits stack 4_096 {
+    discard sys::reach(self, body: fn(outgoing: mem::Shared[Outgoing], record: u8) {
+        outgoing.contents().kept.forget(id)
+    })
 } Replier.drop_capability
 
 pub fn Replier.resource(self, id: u64) -> sys::Held fails sys::RunnerError limits stack 8_192 {

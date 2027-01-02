@@ -80,33 +80,32 @@ Every effect a handler requests through its `sys::Cx` (`send`, `after`, `spawn`,
 
 ### Runner tables
 
-The runner keeps three tables per instance outside its state. Their ids are Inert, Copy and `Encode`, so the state keeps them across handler calls, hibernation and checkpoints (requires [N3](22-nan.md#n3), [N28](22-nan.md#n28)):
+The runner keeps two tables per instance outside its state. The state names their entries by number, across handler calls, hibernation and checkpoints (requires [N3](22-nan.md#n3)):
 
 | Table | Id | Entry | Added when |
 | --- | --- | --- | --- |
-| pending replies | `nanos::ReplyId[R, E]` | a request awaiting its reply | a handler receives a request ([replies](07-communication.md#replies)) |
-| received capabilities | `nanos::CapId[C]` | a capability that arrived in a message | a message carrying one is delivered ([capability transfer](07-communication.md#capability-transfer)) |
-| resources | `nanos::ResId[T]` | a linear resource: a register window, a DMA allocator, a shared interrupt, a `mem::Budget` | the Env is built from a grant conferring it |
+| pending replies | the request's number, a `u64` | a request awaiting its reply | the handler of a request postpones its reply ([replies](07-communication.md#replies)) |
+| kept capabilities | `sys::CapabilityId[C]`, its number of the component's choice | a capability that arrived in a message | a handler keeps it ([capability transfer](07-communication.md#capability-transfer)) |
 
-An id holds the incarnation, a slot and the slot's generation ([NaN 12 §Generational handles](https://github.com/nan-language/nan/blob/main/docs/spec/12-memory.md#generational-handles)). It is **stale** when its incarnation is not the instance's, when its slot has a newer generation, or when its entry's type differs from its type argument. Handlers use the tables through these `sys::Cx` operations:
+Handlers use the tables through these operations:
 
 | Operation | Arguments | Result | Failures |
 | --- | --- | --- | --- |
-| `reply` | `ReplyId[R, E]`, `Result[R, E]` | — | `port.stale` |
-| `capability` | `CapId[C]` | a copy of the capability | `instance.stale-capability` |
-| `drop_capability` | `CapId[C]` | — | — |
-| `resource` | `ResId[T]` | the resource by `mut`, for the handler call | `instance.stale-resource` |
-| `take_resource` | `ResId[T]` | the resource, leaving the entry vacant | `instance.stale-resource` |
-| `put_resource` | `ResId[T]`, the resource | — | `instance.stale-resource` |
+| `Cx.postpone` | — | the number of the request the handler answers, none for a one-way message | — |
+| `Cx.reply` | a request's number, the encoding of its reply | — | `Unknown` once the request has ended |
+| `os::keep_capability` | a `CapabilityId[C]`, a capability of type `C` | — | `Unknown` when the capability is not one that [travels](07-communication.md#capability-transfer), or the table holds 64 others |
+| `Cx.capability` | a `CapabilityId[C]` | a copy of the capability | `Unknown` when the table holds none of type `C` under the number, `Revoked` once it is revoked |
+| `Cx.drop_capability` | a `CapabilityId[C]` | — | — |
 
-A keyed task uses a resource the handler took and returns it in a message; `put_resource` fills a vacant entry again. Settlement releases a taken resource with its holder ([NaN 11 §Settlement](https://github.com/nan-language/nan/blob/main/docs/spec/11-errors-domains.md#settlement)).
+Each failure is a variant of `sys::RunnerError`. A capability kept under a number takes the place of the one before. What a handler keeps and drops holds from the handler on, and a trap discards it with the handler's held effects.
 
-| Event | Pending replies | Received capabilities | Resources |
-| --- | --- | --- | --- |
-| hibernation, revival | kept | kept | kept |
-| Env rebuild | kept | kept | kept, except those of grants no longer named, which are released |
-| live update | failed with `port.server-stopped` | kept | kept |
-| restart, stop, reboot | failed with `port.server-stopped` | dropped | released |
+| Event | Pending replies | Kept capabilities |
+| --- | --- | --- |
+| hibernation, revival, Env rebuild | kept | kept |
+| live update | failed with `port.server-stopped` | kept |
+| restart, stop, reboot | failed with `port.server-stopped` | dropped |
+
+Linear resources, such as the register windows and DMA rings of a driver, are fields of the component's Env, built from the grants conferring them and released with it (requires [N28](22-nan.md#n28)).
 
 ### System interfaces
 
@@ -192,7 +191,7 @@ An instance is `converged` in `/live` when `running` or `hibernated`, or `stoppe
 2. It waits for the running handler call to return.
 3. It checkpoints a dirty checkpointed instance.
 4. It cancels the keyed tasks with acknowledgement. When they have not all ended within 5 s, it abandons the domain from outside (requires [N2](22-nan.md#n2)).
-5. It fails pending requests with `port.server-stopped`, drops received capabilities, releases resources, then settles and frees the domain.
+5. It fails pending requests with `port.server-stopped`, drops kept capabilities, then settles and frees the domain, which releases the Env's resources.
 
 ### Trap handling
 
@@ -200,7 +199,7 @@ When a trap, a CPU exception ([faults](04-kernel.md#faults)) or a handler limit 
 
 1. The domain is settled, after [cut-off](15-devices.md#reset) for a driver.
 2. The runner discards the interrupted handler call's held effects. When a handler call was running, its message becomes a [dead letter](#dead-letters).
-3. It fails pending requests with `port.server-stopped`, or `device.reset` for a driver ([reset](15-devices.md#reset)), drops received capabilities and releases resources. The intake keeps its messages, but those the instance sent itself.
+3. It fails pending requests with `port.server-stopped`, or `device.reset` for a driver ([reset](15-devices.md#reset)), and drops kept capabilities. The intake keeps its messages, but those the instance sent itself.
 4. It emits `instance.trapped` with the trap kind (NaN's `trap.*`, `fault.integrity` or `instance.handler-limit`) and arms the instance's [flight recorder](17-observability.md#flight-recorders).
 5. It applies the restart policy.
 
@@ -241,7 +240,7 @@ A **checkpoint** is the state's `mem::wire` encoding, taken at quiescence and co
 | `time` | `WallTime` | when it was taken ([time](02-identifiers.md#time)) |
 | `state` | `mem::Bytes` | the encoding |
 
-`Cx.sync(done, failed)` takes a checkpoint when the handler returns, and appends the message `done` to the intake once its commit is durable, or `failed` when the checkpoint fails; in a volatile instance it appends `failed` at once (requires [N3](22-nan.md#n3)). The latest checkpoint at the start of a [live update](10-code.md#live-update) is kept beyond the last 3 until the update aborts or its probation ends, or, when a reboot ends that probation, until the instance's next start.
+`Cx.sync` takes a checkpoint when the handler returns (requires [N3](22-nan.md#n3)). `os::sync(cx, key, done, failed)` asks for one so and spawns the keyed task `key`, which posts the message `done` to the component once the checkpoint's commit is durable, or `failed` when the checkpoint fails; in a volatile instance it posts `failed` at once. The latest checkpoint at the start of a [live update](10-code.md#live-update) is kept beyond the last 3 while the update can be taken back, and dropped with the first checkpoint kept after that.
 
 The plan step `restore-checkpoint <moniker> <n>` has the runner read checkpoint n, stop the instance, add a copy of checkpoint n numbered after the highest kept, which becomes the instance's latest checkpoint, and start the instance from that copy; it fails with `instance.no-checkpoint` when n is not kept. When a specification is removed, its `/state/<moniker>/` subtree is kept 24 h, so a specification created again within that time restores its latest checkpoint.
 
@@ -254,17 +253,18 @@ The message a handler call was handling when its domain was abandoned is deliver
 | `seq` | `u64` | increasing per instance |
 | `incarnation` | `u64` | the incarnation that trapped |
 | `time` | `WallTime` | when it trapped |
-| `header` | `Array[u8, 24]` | the message's [header](07-communication.md#headers) |
+| `header` | `Array[u8, 24]` | the first 24 bytes of the message's [header](07-communication.md#headers) |
 | `sender` | `Option[Moniker]` | the sending instance, none for the core |
 | `operation` | `text::String` | the operation's name |
 | `message` | `Option[mem::Bytes]` | its `mem::wire` encoding, present when it holds at most 16 KiB, or at most 1 MiB while the [flight recorder](17-observability.md#flight-recorders) was armed; never for `console`, `keys` and `store`, whose messages may hold PINs and secrets |
+| `capabilities` | `mem::List[Travelling]` | the kinds of the capabilities the message carried, `Port`, `View`, `Instances`, `Egress`, `Listen` or `WallClock`, in the order of its encoding |
 | `kind` | `text::String` | the trap kind |
 | `report` | `text::String` | the trap report ([NaN 11 §Trap reports](https://github.com/nan-language/nan/blob/main/docs/spec/11-errors-domains.md#trap-reports)) or the [fault](04-kernel.md#faults) report |
 | `redeliveries` | `mem::List[Redelivery]` | each redelivery, `Redelivery {cause: Cause, outcome}`, its `outcome` `handled` or the `seq` of the dead letter it became |
 
 While the store takes none, the runner holds the last 16 of an instance, and the messages of the latest up to 1 MiB in all.
 
-The plan step `redeliver <moniker> <seq>` appends the message to the instance's intake under the plan's cause, with the redelivered flag of its header. It fails with `instance.no-dead-letter` when `seq` is not kept, and with `instance.dead-letter-empty` when the record has no `message`. A redelivered request has no caller, so its reply is discarded; its capability fields arrive as stale ids.
+The plan step `redeliver <moniker> <seq>` appends the message to the instance's intake under the plan's cause, with the redelivered flag of its header. It fails with `instance.no-dead-letter` when `seq` is not kept, and with `instance.dead-letter-empty` when the record has no `message`. A redelivered request has no caller, so its reply is discarded. Each capability the message carried is replaced by one of its kind that reaches nothing: its operations fail as those of a revoked one.
 
 ## Hibernation
 
@@ -293,7 +293,7 @@ It runs again once no pause holds it. The pauses of a plan end with the domain o
 
 ## Forks
 
-A **fork** is a copy of an instance that the runner makes at quiescence for a [preview](14-changes.md#preview) or a [replay](17-observability.md#replay). It encodes the state and decodes it into a new domain, under the instance's bundle or the bundle a replay names, with an Env of recording substitutes (requires [N27](22-nan.md#n27)). A fork handles only the calls the preview or replay gives it, within the instance's [handler limits](#handler-limits), with an Env like the instance's own, in which a grant revoked since confers nothing; the Env of a preview's fork is built from the specifications and grants of the preview's branch ([forked runs](14-changes.md#forked-runs)). Its held effects are recorded and never released. It never checkpoints, never appears in `/live`, and ends with its preview or replay. An instance holding a resource is never forked.
+A **fork** is a copy of an instance that the runner makes at quiescence for a [preview](14-changes.md#preview) or a [replay](17-observability.md#replay). It encodes the state and decodes it into a new domain, under the instance's bundle or the bundle a replay names, with an Env of recording substitutes (requires [N27](22-nan.md#n27)). A fork handles only the calls the preview or replay gives it, within the instance's [handler limits](#handler-limits), with an Env like the instance's own, in which a grant revoked since confers nothing; the Env of a preview's fork is built from the specifications and grants of the preview's branch ([forked runs](14-changes.md#forked-runs)). Its held effects are recorded and never released. It never checkpoints, never appears in `/live`, and ends with its preview or replay. An instance whose Env holds a linear resource is never forked.
 
 ## Jobs
 
@@ -387,7 +387,5 @@ A field whose grant is absent denies every operation (requires [N65](22-nan.md#n
 | `instance.not-running` | the operation needs a `running` instance | [Hibernation](#hibernation) |
 | `instance.reserved-moniker` | the moniker is that of a base instance, of an instance `devices` runs, or `auth` | [Instances](#instances) |
 | `instance.specification-too-large` | an instance specification's encoding takes more than 64 KiB | [Instance specifications](#instance-specifications) |
-| `instance.stale-capability` | a `CapId` is stale | [Runner tables](#runner-tables) |
-| `instance.stale-resource` | a `ResId` is stale, or its entry is vacant or occupied against the operation | [Runner tables](#runner-tables) |
 | `instance.supervisor-missing` | a plan leaves an instance without its supervisor | [Instances](#instances) |
 | `instance.volatile` | the operation needs a checkpointed instance | [Hibernation](#hibernation) |

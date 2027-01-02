@@ -6,7 +6,7 @@ This chapter defines protocols and their hashes, ports and their attenuation, wi
 
 A **protocol** is a NaN `protocol` item: a named set of operations, each with its head, contracts, digest and declared reversibility bound ([reversibility](14-changes.md#reversibility)) (requires [N4](22-nan.md#n4)). An operation without a result is **one-way**; an operation with a result type `R` and a failure type `E` is a **request**. A protocol has at most 256 operations, numbered in declaration order; admission refuses a larger one (`port.too-many-operations`).
 
-- The **message enum** of a protocol has one variant per operation, holding its arguments. A request's variant also holds the request's `nanos::ReplyId[R, E]`, and each capability argument arrives in it as a `nanos::CapId[C]` ([runner tables](06-execution.md#runner-tables)).
+- The **message enum** of a protocol has one variant per operation, holding its arguments, the capabilities among them.
 - An instance **serves** the protocol whose message enum is its component's `M`. Only an instance that serves a protocol receives messages from other instances.
 - An operation declared without `pub` is **internal**: only the serving instance sends it, through `Cx.send`, `Cx.after` and its keyed tasks' outboxes, and no port's mask holds it.
 - A protocol may declare the summary type that its servers publish ([held effects](06-execution.md#held-effects)).
@@ -16,7 +16,7 @@ The **protocol hash** covers each operation's name, kind and head, the schema ha
 
 ## Ports
 
-A **port** is a `nanos::Port[P]`: a Copy capability that sends messages of protocol `P` to one instance (requires [N27](22-nan.md#n27)). It holds its target instance, its protocol, an operation mask over `P`'s operations other than internal ones, and the credit of [Credits](#credits).
+A **port** is an `os::Port[P]`: a Copy capability that sends messages of protocol `P` to one instance (requires [N27](22-nan.md#n27)). It holds its target instance, its protocol, an operation mask over `P`'s operations other than internal ones, and the credit of [Credits](#credits).
 
 - The runner mints a port for each wire when it builds an Env, and for each `Port` grant that `grants` names. A wire mints its port only when the instance or the principal it acts for holds a grant covering the wire's target; a plan writing a wire that no grant covers is refused (`auth.denied`) ([Env construction](09-authority.md#env-construction)). Such a port is a **minted port**. A port derived from it by attenuation, or copied from it, shares its minted port. A wire's minted port lasts as long as the wire and its target: an Env rebuilt with the wire unchanged holds the same minted port, which a target moved to another bundle keeps serving while the check of [Wiring](#wiring) holds.
 - The mask of a minted port to a base instance lacks the operations that [base instances](20-base.md#common-rules) gives to other holders than the port's instance.
@@ -53,13 +53,12 @@ An instance also takes the calls of each protocol of the base bundle for which t
 | `Port.send` | a handler | its `Cx`, a one-way message | — | `port.full`, `port.revoked`, `port.stopped` |
 | `Port.post` | a task | a one-way message | — | `port.revoked`, `port.stopped`, cancellation |
 | `Port.call` | a task | a request | `R` | `E`, `port.revoked`, `port.stopped`, `port.server-stopped`, `port.malformed`, cancellation |
-| `Cx.reply` | a handler | a `ReplyId[R, E]`, a `Result[R, E]` | — | `port.stale` |
 
 - In NaN code each failure is the variant of the operation's error enum whose name is the code's in PascalCase (`ServerStopped` for `port.server-stopped`); `send` fails with `os::SendError {Full, Revoked, Stopped}`, and passes the message to the runner through `Cx.send_to` (requires [N3](22-nan.md#n3)).
 - `send` never waits. It fails at once when the port's message credit is exhausted, when the port is revoked or its mask lacks the operation, and when the target is `stopped`, `failed`, removed, or `stopping` other than for a restart. The message is held until the handler returns ([held effects](06-execution.md#held-effects)); a revocation after the check does not withdraw it.
 - `post` waits for credit, then returns once the message is in the target's intake. It is a cancellation point ([NaN 17 §Acknowledged cancellation](https://github.com/nan-language/nan/blob/main/docs/spec/17-suspension-io.md#acknowledged-cancellation)), acknowledged at once, and so is `call` (requires [N3](22-nan.md#n3)).
 - A message to a `starting`, `running`, `hibernated` or `updating` instance, or to one restarting, waits in its intake; one to a `hibernated` instance revives it ([lifecycle](06-execution.md#lifecycle)).
-- When the runner removes a message from the intake for a handler call, it decodes the message when encoded, adds a pending reply for a request and a received-capability entry for each capability argument, and returns a one-way message's credit.
+- When the runner removes a message from the intake for a handler call, it decodes the message when encoded, and returns a one-way message's credit.
 
 ## Calls
 
@@ -76,9 +75,9 @@ A request's deadline is the calling task's ([deadlines](08-scheduling.md#deadlin
 
 ## Replies
 
-A request reaches its server as its operation's variant, with a `ReplyId[R, E]` naming a new entry of the server's pending replies: the calling task, the request's deadline, its cause and its account. The entry is charged to the caller's budget. The server answers with `Cx.reply` in that handler call or in any that follows, its state keeping the id.
+A request reaches its server as its operation's variant. Its handler gives the reply as its result, or postpones it: `Cx.postpone` adds the request to the server's pending replies, an entry holding the calling task, the request's deadline, its cause and its account, charged to the caller's budget. The server then answers with `Cx.reply` in that handler call or in any that follows, its state keeping the request's number ([runner tables](06-execution.md#runner-tables)).
 
-The reply is held until the handler returns, then passes to the calling task as [transfer](#transfer) states, and the entry ends. A reply to an entry that has ended fails with `port.stale`.
+The reply is held until the handler returns, then passes to the calling task as [transfer](#transfer) states, and the entry ends. A reply to a request that has ended fails.
 
 ## Credits
 
@@ -101,14 +100,16 @@ An idle port costs nothing. A message costs one intake entry and two updates of 
 
 ## Headers
 
-Every message carries a 24-byte **header**, which the runner writes:
+Every message carries a 32-byte **header**, which the runner writes:
 
 | Field | Offset | Size | Meaning |
 | --- | --- | --- | --- |
 | `cause` | 0 | 8 | the [cause](17-observability.md#causes) of the handler call or task that sent it; bit 63 set when the cause is traced |
 | `deadline` | 8 | 8 | the deadline of the handler call or task that sent it ([deadlines](08-scheduling.md#deadlines)), in monotonic nanoseconds since boot ([time](02-identifiers.md#time)), 2^64 − 1 for none |
 | `account` | 16 | 4 | the [account](08-scheduling.md#accounting) its handling is charged to |
-| `flags` | 20 | 4 | bit 0: a request; bit 1: an encoded payload; bit 2: capability arguments; bit 3: redelivered; bits 16 to 23: the operation's number; other bits 0 |
+| `flags` | 20 | 4 | bit 0: a request; bit 1: an encoded payload; bit 2: capability arguments; bit 3: redelivered; other bits 0 |
+| `sender` | 24 | 4 | the slot of the instance, or the number of the session, that sent it; 0 for the core |
+| `caller` | 28 | 4 | the `sender` of the message whose handler call sent it, itself or through a keyed task; 0 for none |
 
 A keyed task sends with the cause and account of the handler call that spawned it; a job's `main` with the cause of its `run` step and the job's account. A handler call sends with those of the message it handles.
 
@@ -128,9 +129,9 @@ The base instances form one bundle, so their messages move. A transfer between b
 
 ## Capability transfer
 
-A capability argument travels with its message: sending copies it, and delivery adds an entry naming the same capability to the receiver's received-capability table, whose `CapId[C]` the variant holds ([runner tables](06-execution.md#runner-tables)) (requires [N4](22-nan.md#n4), [N27](22-nan.md#n27)). Revoking the capability revokes the received copy. A capability in a reply reaches the calling instance's table the same way. Between bundles the capability travels beside the encoding; between spaces the core adds the entry, as the [isolated transport](#isolated-transport) states (requires [N54](22-nan.md#n54)).
+A capability argument travels with its message, and one in a result with its reply: sending copies it, and revoking the capability revokes the copy (requires [N4](22-nan.md#n4), [N27](22-nan.md#n27)). A received capability lasts for the handler call that received it. A component that uses it longer, in another handler or a keyed task, has its instance keep it with `os::keep_capability` ([runner tables](06-execution.md#runner-tables)). Between bundles the capability travels beside the encoding; between spaces the core adds the entry, as the [isolated transport](#isolated-transport) states (requires [N54](22-nan.md#n54)).
 
-Only `Port`, `View`, `Instances`, `Egress`, `Listen`, `WallClock` and `sys::Clock` capabilities travel ([capability kinds](09-authority.md#capability-kinds)). Admission refuses a protocol with an argument of any other capability type (`port.capability-kind`). No received capability persists: a checkpoint or a dead letter holds only its id, stale after a restart.
+Only `Port`, `View`, `Instances`, `Egress`, `Listen` and `WallClock` capabilities travel ([capability kinds](09-authority.md#capability-kinds)). Admission refuses a protocol with an operation that takes or gives another (`port.capability-kind`). No received capability persists: a checkpoint holds the numbers of those kept, which name nothing after a restart, and a [dead letter](06-execution.md#dead-letters) the kinds of its message's.
 
 ## Isolated transport
 
@@ -138,7 +139,7 @@ Messages to and from an instance in an isolated space travel through the channel
 
 - **Handler calls.** The runner calls the instance's handlers down the link, each under the header of the message it handles (requires [N69](22-nan.md#n69)), and takes up it their replies and the messages the instance sends itself.
 - **Messages out.** A message through a port of an isolated instance goes up its link to the core, which charges the port's credit, checks its mask and the target's state as for any sender, gives it the header of the work that sent it (requires [N69](22-nan.md#n69)) and puts it in the target's intake; a reply goes back down. A call between instances of two isolated spaces thus crosses the core twice.
-- **Headers.** A header the core gives an isolated instance or job holds, in place of its flags, a tag: the SipHash-2-4 of its other fields and of the instance's slot, under a key drawn at each boot. Work sending under any other header, or without one, is the instance's own: its cause is the `start` cause of its incarnation, it is charged to the instance's account and has no deadline.
+- **Headers.** A header the core gives an isolated instance or job holds, in place of its flags and sender, a tag: the SipHash-2-4 of its other fields and of the instance's slot, under a key drawn at each boot. Work sending under any other header, or without one, is the instance's own: its cause is the `start` cause of its incarnation, it is charged to the instance's account and has no deadline.
 - **Payloads.** A message past 1 MiB moves by its frames ([transfers](05-memory.md#transfers)).
 - **Capabilities.** A capability argument of a message an isolated instance handles crosses into its space with the handler call, and one of a message or reply through a port of an isolated instance crosses with it (requires [N68](22-nan.md#n68)).
 - **Untrusted sides.** The core reads what a space sends as untrusted: a message it does not decode, or past 1 MiB without moving, breaches the link, an integrity fault of the instance ([faults](04-kernel.md#faults)).
@@ -153,7 +154,7 @@ Messages to and from an instance in an isolated space travel through the channel
 
 | Code | Meaning | Section |
 | --- | --- | --- |
-| `port.capability-kind` | a protocol has an argument of a capability type that never travels | [Capability transfer](#capability-transfer) |
+| `port.capability-kind` | an operation of a protocol takes or gives a capability of a kind that never travels | [Capability transfer](#capability-transfer) |
 | `port.deadline` | a call's deadline passed before its reply | [Calls](#calls) |
 | `port.full` | the sender's message credit for the port is exhausted, or 64 orders already wait for the instance's next quiescence | [Credits](#credits) |
 | `port.incompatible` | a wire fails the compatibility check, or its mask names an operation the client protocol lacks or keeps internal | [Wiring](#wiring) |
@@ -161,6 +162,5 @@ Messages to and from an instance in an isolated space travel through the channel
 | `port.no-target` | a wire's target has no specification | [Wiring](#wiring) |
 | `port.revoked` | the port is revoked, or its mask lacks the operation | [Sends](#sends) |
 | `port.server-stopped` | the server stopped, restarted or changed bundle before replying | [Calls](#calls) |
-| `port.stale` | a reply names a request that has ended | [Replies](#replies) |
 | `port.stopped` | the target is `stopped`, `failed`, removed, or `stopping` other than for a restart | [Sends](#sends) |
 | `port.too-many-operations` | a protocol has more than 256 operations | [Protocols](#protocols) |

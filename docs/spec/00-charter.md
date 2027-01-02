@@ -37,7 +37,7 @@ Every sentence is normative. A rule is a present-tense sentence with one meaning
 - Code font marks names, paths, monikers, codes, field names, commands and exact text.
 - Terms are bold where their owning chapter defines them, and linked to that definition at their first use in a section of another chapter.
 - "NaN nn §Section" cites section Section of chapter nn of the NaN specification, at <https://nanlang.org/spec/>. NaN terms keep NaN's meaning.
-- `nanos::` paths name the std items that the NaN OS targets add ([N1](22-nan.md#n1)), such as `nanos::World`, `nanos::Port` and `nanos::ReplyId`; the chapter that defines an item owns it.
+- `nanos::` paths name the std items that the NaN OS targets add ([N1](22-nan.md#n1)), such as `nanos::World`, and `os::` paths those of NaN OS's own package, such as `os::Port`; the chapter that defines an item owns it.
 - Fenced blocks are tagged:
   - `nan`: valid language-1 NaN;
   - `ebnf`: grammars, in NaN's EBNF dialect (NaN 00 §Grammar notation);

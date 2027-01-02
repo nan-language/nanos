@@ -1,0 +1,215 @@
+//! The tending of the streams of `/journal`: what the audit chain holds beyond its age and its share is dropped, and the entries each stream dropped are told of.
+
+/// The key of the keyed task tending the streams.
+const TENDING: u64 = 0x2_0000_0004
+
+/// How often the streams are tended, in milliseconds.
+const TEND_MS: u64 = 3_600_000
+
+/// The path below `/journal` of the record of what was told of dropped entries.
+const TRIMMED_PATH: Str = "/trimmed"
+
+/// The payload of `journal.trimmed`: the stream by its path relative to `/journal`, and the numbers of the first and of the last entry it dropped.
+pub closed struct Trimmed derives Render, Encode {
+    pub stream: text::String
+    pub from: u64
+    pub to: u64
+} Trimmed
+
+/// The record `/journal/trimmed`: by stream, the number of the earliest entry it kept when `journal` last told of those it dropped.
+pub closed struct TrimmedBelow derives Render, Encode {
+    pub streams: mem::Map[text::String, u64]
+} TrimmedBelow
+
+/// Tends the streams from a keyed task, now and then every `TEND_MS`.
+fn Recorder.declared(mut self, mut env: Env, mut cx: sys::Cx[Journal]) {
+    let tree = env.tree
+    let feed = env.feed
+    let retention = env.config.retention()
+    let system = env.system
+    let clock = env.clock
+    let wall = env.wall
+    let alloc = env.alloc
+    mut cx.spawn(key: TENDING, run: fn(out: sys::Outbox[Journal]) fails task::Cancelled uses wait limits stack 65_536 {
+        loop {
+            let told = try await tend(tree, retention, system, clock, wall, alloc)
+            if told > 0 {
+                try await tell_latest(tree, feed, alloc)
+                discard attempt await out.drained(events: told, lost: 0)
+            }
+            match attempt await clock.sleep(TEND_MS) {
+                Ok(_) => {
+                }
+                Err(_) => return
+            }
+        }
+    })
+} Recorder.declared
+
+/// Drops what the audit chain holds beyond what `retention` keeps of it, and appends a `journal.trimmed` for each stream that dropped entries since the last one, in one commit with the record of what was told; gives how many it appended.
+fn tend(
+    tree: store::service::View,
+    retention: Retention,
+    system: ident::Cause,
+    clock: sys::Clock,
+    wall: os::WallClock,
+    alloc: mem::Alloc,
+    ) -> u64 fails task::Cancelled uses wait {
+    let surplus = try await audit_surplus(tree, retention, now: wall.now(clock), alloc)
+    var below = try await told_below(tree, alloc)
+    var events = mem::List[mem::Bytes].empty(alloc)
+    for kept in Kept.every(alloc) {
+        var earliest = try await earliest_of(tree, kept, alloc)
+        if kept == Kept.Audit {
+            earliest = earliest.max(surplus.value_or(0))
+        }
+        let name = text::String.of(kept.name().as_str(), alloc)
+        let told = below.streams.get(name).value_or(1)
+        if earliest <= told {
+            continue
+        }
+        let trimmed = Trimmed(stream: text::String.of(name.as_str(), alloc), from: told, to: earliest - 1)
+        mut events.push(wire_of(journal_event("journal.trimmed", severity: Severity.Info, payload: payload_of(trimmed, alloc), now: now_ns(clock), cause: system, principal: ident::Principal(text: text::Fixed[64].of("system")), alloc), alloc))
+        discard mut below.streams.insert(take name, value: earliest)
+    }
+    let count = u64.widen(events.len())
+    if count == 0 {
+        return 0
+    }
+    var writes = mem::List[store::Write].empty(alloc)
+    match surplus {
+        Some(anchor) => mut writes.push(store::Write.Trim(path: Kept.Audit.path(alloc), below: anchor))
+        None => {
+        }
+    }
+    Kept.Events.append_to(mut writes, entries: take events, alloc)
+    let record = store::Value.Record(type: store::TypeRef.of("journal::TrimmedBelow", schema: mem::wire::Codec[TrimmedBelow].schema_hash(), alloc), bytes: wire_of(below, alloc), secret: false)
+    mut writes.push(store::Write.Put(path: ident::Path(text: text::String.of(TRIMMED_PATH, alloc)), value: take record))
+    try await commit(tree, take writes, alloc)
+    return count
+} tend
+
+/// What `journal` last told of dropped entries, nothing before it told of any.
+fn told_below(tree: store::service::View, alloc: mem::Alloc) -> TrimmedBelow fails task::Cancelled uses wait {
+    let node = match first attempt await tree.get(ident::Path(text: text::String.of(TRIMMED_PATH, alloc)), at: None, alloc) {
+        Ok(found) => found
+        Err(store::service::ViewError.Cancelled(cancelled)) => fail cancelled
+        Err(_) => return TrimmedBelow(streams: mem::Map.empty(alloc))
+    }
+    match node.value {
+        Some(raw) => match attempt mem::wire::Codec[TrimmedBelow].decode(raw.view(), alloc) {
+            Ok(below) => return below
+            Err(_) => {
+            }
+        }
+        None => {
+        }
+    }
+    return TrimmedBelow(streams: mem::Map.empty(alloc))
+} told_below
+
+/// The number of the earliest entry the stream `kept` keeps, or of its next one when it keeps none; 0 when `tree` gives no such stream.
+fn earliest_of(tree: store::service::View, kept: Kept, alloc: mem::Alloc) -> u64 fails task::Cancelled uses wait {
+    return match first attempt await tree.get(kept.path(alloc), at: None, alloc) {
+        Ok(node) => node.next.saturating_sub(node.size)
+        Err(store::service::ViewError.Cancelled(cancelled)) => fail cancelled
+        Err(_) => 0
+    }
+} earliest_of
+
+/// The number of the anchor the audit chain is to begin at, the records before it being its surplus at the wall time `now` under `retention`; `None` when it has none.
+fn audit_surplus(tree: store::service::View, retention: Retention, now: ident::WallTime, alloc: mem::Alloc) -> Option[u64] fails task::Cancelled uses wait {
+    return match first attempt await surplus_of(tree, retention, now, alloc) {
+        Ok(found) => found
+        Err(store::service::ViewError.Cancelled(cancelled)) => fail cancelled
+        Err(_) => None
+    }
+} audit_surplus
+
+fn surplus_of(tree: store::service::View, retention: Retention, now: ident::WallTime, alloc: mem::Alloc) -> Option[u64] fails store::service::ViewError uses wait {
+    let held = try await tree.count(Kept.Audit.path(alloc), from: None, to: None, alloc)
+    let stats = try await tree.stats(alloc)
+    let share = Kept.Audit.share_bytes(retention, capacity: stats.capacity)
+    var surplus = Surplus.of(now, hours: Kept.Audit.hours(retention), excess: held.bytes.saturating_sub(share))
+    var from: u64 = 1
+    loop {
+        let read = try await tree.read_stream(Kept.Audit.path(alloc), from, limit: AUDIT_PAGE, alloc)
+        for entry in read.entries {
+            let anchor = is_anchor(Untrusted.of(entry.value.view()), alloc)
+            if not mut surplus.takes(entry, anchor) {
+                return surplus.below
+            }
+        }
+        match read.next {
+            Some(next) => {
+                from = next
+            }
+            None => return surplus.below
+        }
+    }
+} surplus_of
+
+/// The search of the surplus of the audit chain from its earliest record: the UTC time in nanoseconds before which a record is past its age, the bytes the chain holds beyond its share, the bytes of the records taken, and the anchor found with the bytes before it.
+struct Surplus {
+    oldest: i64
+    excess: u64
+    taken: u64
+    below: Option[u64]
+    dropped: u64
+} Surplus
+
+/// A search at the wall time `now` in a chain kept `hours` hours that holds `excess` bytes beyond its share.
+fn Surplus.of(now: ident::WallTime, hours: u32, excess: u64) -> Surplus {
+    let age = i64.widen(hours) * 3_600 * 1_000_000_000
+    return Surplus(oldest: now.utc_ns.saturating_sub(age), excess: excess, taken: 0, below: None, dropped: 0)
+} Surplus.of
+
+/// Takes the next record of the chain, `entry`, whether the search goes on: each anchor past its age, and each until the excess is dropped, becomes the one the chain is to begin at.
+fn Surplus.takes(mut self, entry: store::StreamEntry, anchor: bool) -> bool {
+    if anchor {
+        let dated = entry.time != ident::WallTime.unknown()
+        if self.dropped < self.excess or (dated and entry.time.utc_ns < self.oldest) {
+            self.below = Some(entry.seq)
+            self.dropped = self.taken
+        } else if dated {
+            return false
+        }
+    }
+    self.taken += u64.widen(entry.value.len())
+    return true
+} Surplus.takes
+
+/// Whether the audit record `raw` is an anchor.
+fn is_anchor(raw: Untrusted[Slice[u8]], alloc: mem::Alloc) -> bool {
+    return match record_of(raw, alloc) {
+        Some(AuditRecord.Anchor(_)) => true
+        else => false
+    }
+} is_anchor
+
+/// The wall time `hours` hours after 1970.
+fn hours_on(hours: i64) -> ident::WallTime = ident::WallTime(utc_ns: hours.saturating_mul(3_600_000_000_000), uncertainty_ns: 0)
+
+/// Where a chain of 12 records of 100 bytes is to begin at hour 20, one taken each hour from the first on and each third an anchor, the time of the first `undated` unknown, when it is kept `hours` hours and holds `excess` bytes beyond its share.
+fn begins_at(hours: u32, excess: u64, undated: u64, alloc: mem::Alloc) -> Option[u64] {
+    var surplus = Surplus.of(hours_on(20), hours, excess)
+    for seq in 1..=12u64 {
+        let time = match seq <= undated {
+            true => ident::WallTime.unknown()
+            false => hours_on(i64.saturate(seq))
+        }
+        if not mut surplus.takes(store::StreamEntry(seq: seq, time: time, value: mem::Bytes.zeroed(100, alloc)), anchor: seq % 3 == 0) {
+            break
+        }
+    }
+    return surplus.below
+} begins_at
+
+test the_audit_chain_drops_whole_prefixes_ending_at_an_anchor for Surplus.takes {
+    let alloc = testing::world().alloc
+    let young = begins_at(hours: 18, excess: 0, undated: 0, alloc)
+    let aged = begins_at(hours: 12, excess: 0, undated: 0, alloc)
+    let large = begins_at(hours: 100, excess: 250, undated: 0, alloc)
+    let undated = begins_at(hours: 15, excess: 0, undated: 3, alloc)
+    expect young.is_none() and aged == Some(6) and large == Some(6) and undated.is_none()
+} the_audit_chain_drops_whole_prefixes_ending_at_an_anchor

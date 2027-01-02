@@ -145,7 +145,7 @@ A **mapped blob** is a store [blob](11-store.md#nodes) read in place, without a 
 
 ## Hibernation memory
 
-[Hibernation](06-execution.md#hibernation) leaves an instance its intake, its runner tables and its pending `after` messages, at most 2 KiB besides its waiting messages and its published summary; the runner builds its Env again at revival ([Env construction](09-authority.md#env-construction)). It keeps the hibernation image as follows:
+[Hibernation](06-execution.md#hibernation) leaves an instance its intake, its runner tables and its pending `after` messages, at most 2 KiB besides its waiting messages, its published summary and the capabilities it keeps; the runner builds its Env again at revival ([Env construction](09-authority.md#env-construction)). It keeps the hibernation image as follows:
 
 - It compresses the image in the LZ4 block format, and keeps it uncompressed when compression does not shrink it.
 - It keeps the image in the hibernation cell of the instance's pool while that cell stays within a sixteenth of the pool and the pool's level is below 3. Otherwise it keeps no copy in RAM: hibernation has checkpointed the state, so the latest [checkpoint](06-execution.md#checkpoints) stands as the image.

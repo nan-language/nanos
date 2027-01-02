@@ -113,7 +113,8 @@ A **forked run** runs, one level deep, a `call` or `redeliver` step's message, o
 - A call a fork makes to another instance through a port is refused, and a message its handler sends one goes nowhere: its step takes its operation's declared class, its effects being `Declared`.
 - A request whose handler postpones its reply gets it from what its instance does next, which no fork runs: its step takes its operation's declared class, its effects are `Declared`, and the apply waits for the reply.
 - A trap or an `Unhealthy` reply is a fault of the effect set and ends the run.
-- An instance holding a resource is never forked: a step targeting it takes its operation's declared class, and its effects are `Declared`.
+- A fork lacks the capabilities its instance [keeps](06-execution.md#runner-tables): a step whose handler takes one has its operation's declared class, and its effects are `Declared`.
+- An instance whose Env holds a linear resource is never forked: a step targeting it takes its operation's declared class, and its effects are `Declared`.
 - A fork's Env is built from the specifications and grants of the preview branch. One that a start would refuse with `instance.env-incomplete`, `port.no-target` or `port.incompatible` ([starting](06-execution.md#starting)) fails the preview with that code; any other code keeping a fork from being built is a fault of the effect set.
 - The forks' encoded states and the recorded inputs of one plan total at most 1 MiB (`PlanConfig.preview_bytes`); beyond, the preview fails with `plan.preview-too-large`.
 
@@ -123,7 +124,7 @@ A forked run records what its handler is given that the apply's may not be, and 
 | --- | --- |
 | reads of the clock and of the wall clock | one reading of each, which every read of the handler call gives |
 | random draws | the first 16 words of 8 bytes |
-| replies, summaries and checkpoints asked of the runner | whether the runner took each of the first 64 |
+| replies, summaries, checkpoints and kept capabilities asked of the runner | its answer to each of the first 64 |
 
 A handler never waits, so it reads neither the store nor `/live`: what its keyed tasks read reaches it in messages, each a handler call of its own. A handler taking more than is recorded parts from its fork at apply (`plan.diverged`).
 

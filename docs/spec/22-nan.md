@@ -34,7 +34,7 @@ This chapter defines the features NaN OS requires of NaN beyond language 1 as th
 **A runner seam.**
 
 - **Language 1:** components run only under `host::Runner`, which is `component.unavailable` on machine targets (NaN 26 §Runner). Only std's runner creates `sys::Cx`. Its only operations are `send`, `after`, `spawn` and `cancel` (NaN 26 §Component context, NaN 26 §Keyed tasks).
-- **NaN OS requires:** a runner seam on machine and nanos targets. NaN OS's runner holds the state and the Env, mints a `sys::Cx` per handler call, decides when keyed tasks start, and encodes and decodes the state at quiescence. The `sys::Cx` it mints also has the operations `send_to`, `reply`, `publish`, `sync`, `capability`, `drop_capability`, `resource`, `take_resource` and `put_resource`, which NaN OS's runner implements.
+- **NaN OS requires:** a runner seam on machine and nanos targets. NaN OS's runner holds the state and the Env, mints a `sys::Cx` per handler call, decides when keyed tasks start, and encodes and decodes the state at quiescence. The `sys::Cx` it mints also has the operations `send_to`, `postpone`, `reply`, `publish`, `sync`, `capability` and `drop_capability`, which NaN OS's runner implements.
 - **Chapters:** [04](04-kernel.md), [06](06-execution.md), [07](07-communication.md), [14](14-changes.md).
 - **Issue:** [nan-language/nan#6](https://github.com/nan-language/nan/issues/6).
 
@@ -332,7 +332,7 @@ This chapter defines the features NaN OS requires of NaN beyond language 1 as th
 **Linear resources of components.**
 
 - **Language 1:** a component's Env and messages cannot be linear (NaN 26 §Components).
-- **NaN OS requires:** either a linear Env the runner consumes through abandon methods, or runner-held linear resources that a handler reaches through Inert ids.
+- **NaN OS requires:** a linear Env, which the runner consumes through abandon methods.
 - **Chapters:** [06](06-execution.md), [09](09-authority.md), [15](15-devices.md).
 - **Issue:** [nan-language/nan#30](https://github.com/nan-language/nan/issues/30).
 

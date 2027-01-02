@@ -96,7 +96,7 @@ A **driver** is an [instance](06-execution.md#instances) of the component its en
 
 A `PlatformDevice` holds the windows of its `_CRS` or `reg`, the interrupt lines of its `_CRS` or `interrupts`, and a DMA allocator when the firmware describes it as a DMA master.
 
-The windows, interrupt bindings (`hw::IrqShared`) and DMA rings (`hw::DmaShared`) are entries of the driver's resource table ([runner tables](06-execution.md#runner-tables)) (requires [N28](22-nan.md#n28)). A window needs no trusted premise: the device capability vouches that it decodes only its device (requires [N13](22-nan.md#n13)).
+The windows, interrupt bindings (`hw::IrqShared`) and DMA rings (`hw::DmaShared`) are linear fields of the driver's Env ([runner tables](06-execution.md#runner-tables)) (requires [N28](22-nan.md#n28)). A window needs no trusted premise: the device capability vouches that it decodes only its device (requires [N13](22-nan.md#n13)).
 
 `devices` binds a driver by these steps:
 
@@ -142,13 +142,13 @@ A **device protocol** is a [protocol](07-communication.md#protocols) that driver
 | `read` | `unit: u16`, `block: u64`, `count: u32` | `Untrusted[Bytes]` of `count` blocks | `device.out-of-range`, `device.too-large`, `device.io`, `device.timeout`, `device.reset` | `none` |
 | `write` | `unit: u16`, `block: u64`, `data: Bytes`, `fua: bool` | — | those of `read`, `device.unaligned`, `device.read-only` | `irreversible{erase}` |
 | `flush` | `unit: u16` | — | `device.io`, `device.timeout`, `device.reset` | `none` |
-| `discard` | `unit: u16`, `block: u64`, `count: u32` | — | `device.out-of-range`, `device.unsupported`, `device.io`, `device.reset` | `irreversible{erase}` |
+| `discard_blocks` | `unit: u16`, `block: u64`, `count: u32` | — | `device.out-of-range`, `device.unsupported`, `device.io`, `device.reset` | `irreversible{erase}` |
 
 `BlockInfo` holds `units: u16`, `block_bytes: u32` (512 or 4,096), `blocks: u64`, `max_transfer_bytes: u32` (a multiple of `block_bytes`, at least 64 KiB), `zone_blocks: u32` (0 on a unit that is not zoned), the flags `cache`, `fua`, `discards` and `read_only`, and `storage`, the [kind](01-machines.md#measured-facts) of the device.
 
 - A transfer above `max_transfer_bytes` fails with `device.too-large`, and `data` of partial blocks with `device.unaligned`.
 - Requests complete in any order. A `write` is durable when it completes with `fua`, or once a `flush` sent after its completion completes; without a volatile cache, every write is durable at completion.
-- On a zoned unit a write starts at its zone's write pointer (`device.unaligned`), and a `discard` of exactly one zone resets it.
+- On a zoned unit a write starts at its zone's write pointer (`device.unaligned`), and a `discard_blocks` of exactly one zone resets it.
 - Driver rules: one queue pair per CPU when the device offers that many, else shared round-robin; one MSI-X vector per queue, bound to its CPU; completions by interrupt with device coalescing of at most 100 µs, never polled. A request not completed in 30 s is aborted and fails with `device.timeout`; a failed abort resets the controller, failing its other requests with `device.reset`. No runtime suspend; under `PowerPolicy.Auto` the driver enables the device's link power management (requires [N35](22-nan.md#n35)).
 
 ### Console

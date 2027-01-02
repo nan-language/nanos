@@ -1,0 +1,212 @@
+//! The exports of `/journal`: a range of a stream's entries as a blob of the numbered dir `/journal/exports`, under the origin labels of who wrote them.
+
+/// The path of the dir of the exports below `/journal`.
+const EXPORTS_DIR: Str = "/exports"
+
+/// How many exports `/journal/exports` keeps.
+const EXPORTS_KEPT: u32 = 4
+
+/// How long it keeps one, in seconds.
+const EXPORT_AGE_S: u64 = 86_400
+
+/// The bytes from which on what an export gathered goes to its draft.
+const EXPORT_PIECE: usize = 65_536
+
+/// The most authors an export names, as many as an origin set holds.
+const MOST_AUTHORS: usize = 64
+
+/// What `export` wrote: the path of its blob, the numbers of the first and of the last entry it holds, and its bytes.
+pub closed struct Exported derives Render, Encode {
+    pub path: ident::Path
+    pub from: u64
+    pub to: u64
+    pub size_bytes: u64
+} Exported
+
+/// Why `export` failed: the stream does not keep the range, or the store did not take the blob, with its code.
+pub closed enum ExportFailure derives Eq, Render, Encode {
+    NotRetained
+    Unwritten(code: text::String)
+} ExportFailure
+
+/// The declaration of the dir of the exports.
+fn exports_declared() -> store::Declaration {
+    return store::Declaration.Dir(store::DirDecl(element: None, ephemeral: false, secret: false, numbered: true, keep: Some(store::Keep(count: EXPORTS_KEPT, age_s: Some(EXPORT_AGE_S)))))
+} exports_declared
+
+pub fn Recorder.export(
+    mut self,
+    take stream: text::String,
+    take from: u64,
+    take to: Option[u64],
+    mut env: Env,
+    mut cx: sys::Cx[Journal],
+    ) -> Exported fails ExportFailure {
+    let alloc = env.alloc
+    let Some(kept) = Kept.named(stream.as_str(), alloc) else {
+        fail ExportFailure.NotRetained
+    }
+    let Some(request) = mut cx.postpone() else {
+        fail ExportFailure.NotRetained
+    }
+    let tree = env.tree
+    mut cx.spawn(key: SERVING + request, run: fn(out: sys::Outbox[Journal]) fails task::Cancelled uses wait limits stack 65_536 {
+        let outcome: Result[Exported, ExportFailure] = match first attempt await written_out(tree, kept, from, to, alloc) {
+            Ok(Some(exported)) => Ok(take exported)
+            Ok(None) => Err(ExportFailure.NotRetained)
+            Err(store::service::ViewError.Cancelled(cancelled)) => fail cancelled
+            Err(failure) => Err(ExportFailure.Unwritten(code: text::String.of(failure.code().as_str(), alloc)))
+        }
+        discard attempt await out.answered(request, reply: reply_of(outcome, alloc))
+    })
+    fail ExportFailure.NotRetained
+} Recorder.export
+
+/// Writes the entries of the stream `kept` from number `from` to number `to`, or to the latest, as a new blob of `/journal/exports` through `tree`: the `mem::wire` encoding of their list, those of the audit chain from the latest anchor at or before `from`; `None` when the stream does not keep them all.
+fn written_out(
+    tree: store::service::View,
+    kept: Kept,
+    from: u64,
+    to: Option[u64],
+    alloc: mem::Alloc,
+    ) -> Option[Exported] fails store::service::ViewError uses wait {
+    let node = try await tree.get(kept.path(alloc), at: None, alloc)
+    let end = match to {
+        Some(last) => last.saturating_add(1)
+        None => node.next
+    }
+    if from < node.next - node.size or end > node.next or from >= end {
+        return None
+    }
+    let begin = match kept == Kept.Audit {
+        true => try await anchor_before(tree, from, alloc)
+        false => from
+    }
+    let draft = try await tree.draft(alloc)
+    var authors = mem::List[ident::OriginLabel].empty(alloc)
+    var piece = mem::Bytes.empty(alloc)
+    mem::wire::Codec[u64].encode(end - begin, out: mut piece)
+    var at = begin
+    while at < end {
+        let read = try await tree.read_stream(kept.path(alloc), from: at, limit: u32.saturate(end - at), alloc)
+        if read.lost > 0 or read.entries.len() == 0 {
+            return None
+        }
+        for entry in read.entries {
+            kept.add_authors(mut authors, value: Untrusted.of(entry.value.view()), alloc)
+            mem::wire::Codec[store::StreamEntry].encode(entry, out: mut piece)
+            at = entry.seq + 1
+            if piece.len() >= EXPORT_PIECE or at == end {
+                try await tree.draft_append(draft, bytes: take piece, alloc)
+                piece = mem::Bytes.empty(alloc)
+            }
+        }
+    }
+    let closed = try await tree.draft_close(draft, expected: None, alloc)
+    let path = try await add_export(tree, blob: closed.id, take authors, alloc)
+    return match path {
+        Some(added) => Some(Exported(path: take added, from: begin, to: end - 1, size_bytes: closed.size))
+        None => None
+    }
+} written_out
+
+/// The number of the latest anchor the audit stream holds at or before number `from`, of its earliest entry when no anchor precedes it.
+fn anchor_before(tree: store::service::View, from: u64, alloc: mem::Alloc) -> u64 fails store::service::ViewError uses wait {
+    var end = from + 1
+    loop {
+        let page = end.saturating_sub(u64.widen(AUDIT_PAGE)).max(1)
+        let read = try await tree.entries(Kept.Audit.path(alloc), from: page, end, alloc)
+        var index = read.entries.len()
+        while index > 0 {
+            index -= 1
+            if is_anchor(Untrusted.of(read.entries[index].value.view()), alloc) {
+                return read.entries[index].seq
+            }
+        }
+        if page == 1 or read.lost > 0 {
+            return match read.entries.len() > 0 {
+                true => read.entries[0].seq
+                false => end
+            }
+        }
+        end = page
+    }
+} anchor_before
+
+/// Adds the blob `blob` to `/journal/exports` under the origin labels `authors`, giving its path; `None` when the dir no longer holds it.
+fn add_export(tree: store::service::View, blob: ident::HashValue, take authors: mem::List[ident::OriginLabel], alloc: mem::Alloc) -> Option[ident::Path] fails store::service::ViewError uses wait {
+    let writer = try await tree.acting(ident::Principal(text: text::Fixed[64].of("system")), author: store::service::Author.Instance(ident::Moniker(text: text::Fixed[59].of("journal"))), origins: take authors, alloc)
+    var writes = mem::List[store::Write].empty(alloc)
+    mut writes.push(store::Write.Add(path: ident::Path(text: text::String.of(EXPORTS_DIR, alloc)), value: store::Value.Blob(blob)))
+    let transaction = store::Transaction(base: None, reads: mem::List.empty(alloc), expects: mem::List.empty(alloc), writes: take writes, key: None, plan: None, intent: None)
+    discard try await writer.commit(take transaction, typed: true, alloc)
+    let children = try await tree.children(ident::Path(text: text::String.of(EXPORTS_DIR, alloc)), alloc)
+    var index = children.len()
+    while index > 0 {
+        index -= 1
+        if children[index].hash == Some(blob) {
+            return Some(ident::Path(text: text::String.of(children[index].path.text.as_str(), alloc)))
+        }
+    }
+    return None
+} add_export
+
+/// Adds to `authors`, as origin labels, who wrote the entry `value` of the stream, unless they are there: the instance whose log record, fault or event it is when no base one, and the principal an event was recorded for when not `system`.
+fn Kept.add_authors(self, mut authors: mem::List[ident::OriginLabel], value: Untrusted[Slice[u8]], alloc: mem::Alloc) {
+    match self {
+        Kept.Events => match attempt mem::wire::Codec[Event].decode(value, alloc) {
+            Ok(event) => {
+                add_instance(mut authors, writer: event.source)
+                add_author(mut authors, writer: event.principal)
+            }
+            Err(_) => {
+            }
+        }
+        Kept.Log => match attempt mem::wire::Codec[LogRecord].decode(value, alloc) {
+            Ok(logged) => add_instance(mut authors, writer: logged.source)
+            Err(_) => {
+            }
+        }
+        Kept.Faults => match attempt mem::wire::Codec[FaultRecord].decode(value, alloc) {
+            Ok(fault) => add_instance(mut authors, writer: fault.moniker)
+            Err(_) => {
+            }
+        }
+        else => {
+        }
+    }
+} Kept.add_authors
+
+/// Adds the label of the instance `writer` to `authors` as `add_author` does, unless it is a base one.
+fn add_instance(mut authors: mem::List[ident::OriginLabel], writer: ident::Moniker) {
+    if not os::is_base(writer) {
+        add_author(mut authors, writer: ident::Principal.of_instance(writer))
+    }
+} add_instance
+
+/// Adds the label of the author `writer`, which `system` has not, to `authors` unless it is there or `authors` holds `MOST_AUTHORS`.
+fn add_author(mut authors: mem::List[ident::OriginLabel], writer: ident::Principal) {
+    let Some(label) = writer.label() else {
+        return
+    }
+    if authors.len() < MOST_AUTHORS and authors.position(fn(each: ident::OriginLabel) => each == label).is_none() {
+        mut authors.push(take label)
+    }
+} add_author
+
+/// Adds to `authors` who wrote an event of `source` recorded for `principal`.
+fn add_event(mut authors: mem::List[ident::OriginLabel], source: Str, principal: Str, alloc: mem::Alloc) {
+    let event = Event(time_ns: 1, source: ident::Moniker(text: text::Fixed[59].of(source)), kind: text::String.of("feeds.fetched", alloc), severity: Severity.Info, cause: ident::Cause(bits: 1), principal: ident::Principal(text: text::Fixed[64].of(principal)), payload: payload_of(1u64, alloc))
+    Kept.Events.add_authors(mut authors, value: Untrusted.of(wire_of(event, alloc).view()), alloc)
+} add_event
+
+test exports_name_who_wrote_their_entries for Kept.add_authors {
+    let alloc = testing::world().alloc
+    var authors = mem::List[ident::OriginLabel].empty(alloc)
+    add_event(mut authors, source: "journal", principal: "system", alloc)
+    expect authors.len() == 0
+    add_event(mut authors, source: "app.feeds", principal: "agent.ops", alloc)
+    add_event(mut authors, source: "link", principal: "agent.ops", alloc)
+    expect authors.len() == 2
+    expect authors[0].text.as_str() == "principal.inst.app.feeds" and authors[1].text.as_str() == "principal.agent.ops"
+} exports_name_who_wrote_their_entries

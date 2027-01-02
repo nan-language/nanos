@@ -204,7 +204,7 @@ For an instance, each `write_all`, `remove` and release of a writing `File` is o
 | --- | --- | --- | --- | --- |
 | `get` | path, at: `Option[CommitId]` | `Node` | `store.not-found`, `store.thinned`, `store.unversioned`, `store.erased`, `store.corrupt` | `none` |
 | `list` | path, at, after: `Option[text::String]`, limit: `u32` | `Listing` | as `get`, `store.kind` | `none` |
-| `count` | path, at, from, to: `Option[text::String]` | `Count { children: u64, bytes: u64 }` | as `list` | `none` |
+| `count` | path, at, from, to: `Option[text::String]` | `Count { children: u64, bytes: u64 }`, of a stream the entries it keeps and their bytes | as `list` | `none` |
 | `scan` | path, at, from, to, limit | `Scanned { nodes: mem::List[Node], next: Option[text::String] }`, the nodes with their values | as `list` | `none` |
 | `read` | path, at, offset: `u64`, length: `u32`, verify: `bool` | blob bytes, `Untrusted` | as `get`, `store.kind` | `none` |
 | `map` | path, at, offset, length | a read-only mapping ([05-memory.md](05-memory.md#mapped-blobs)) | as `read` | `none` |
