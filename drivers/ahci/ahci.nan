@@ -1,7 +1,9 @@
 //! The `ahci` driver: an AHCI controller serving `Block`, a unit per port holding an ATA disk, in port order, one command in flight per port, completed by MSI interrupt. A command not completed in 30 s is aborted by a reset of its port and fails with `device.timeout`; when the port does not come back, the controller is reset, its other requests failing with `device.reset`.
 
-/// The keys of the keyed tasks: the one turning interrupts into completions, and those timing each unit's command, the unit's number added.
+/// The keys of the keyed tasks: the one turning interrupts into completions, the one following whether the controller's link saves power, and those timing each unit's command, the unit's number added.
 const INTERRUPTS: u64 = 1
+
+const LINKING: u64 = 2
 
 const TIMING: u64 = 0x100
 
@@ -88,15 +90,16 @@ const TABLE_ALIGN: u64 = 128
 
 contribute devices::drivers ahci = devices::Registration(name: text::Fixed[20].of("ahci"), matches: devices::matches(devices::DeviceMatch.PciClass(class: 0x01_0601, mask: 0xFF_FFFF), rest: devices::DeviceMatch.None), class: devices::Class.Block, component: text::Fixed[48].of("drivers::ahci::Ahci"), priority: 0)
 
-/// What the driver serves: `Block`'s operations, its controller's completions, and the ends of its commands' time.
+/// What the driver serves: `Block`'s operations, its controller's completions, the ends of its commands' time, and the changes of whether its link saves power.
 pub protocol AhciDevice {
-    pub fn info(unit: u16) -> devices::BlockInfo fails devices::DeviceError limits irreversible(emit, actuate, erase, spend)
-    pub fn read(unit: u16, block: u64, count: u32) -> Untrusted[mem::Bytes] fails devices::DeviceError limits irreversible(emit, actuate, erase, spend)
-    pub fn write(unit: u16, block: u64, data: mem::Bytes, fua: bool) fails devices::DeviceError limits irreversible(emit, actuate, erase, spend)
-    pub fn flush(unit: u16) fails devices::DeviceError limits irreversible(emit, actuate, erase, spend)
-    pub fn discard_blocks(unit: u16, block: u64, count: u32) fails devices::DeviceError limits irreversible(emit, actuate, erase, spend)
-    fn completed() limits irreversible(emit, actuate, erase, spend)
-    fn expired(unit: u16, handed: u64) limits irreversible(emit, actuate, erase, spend)
+    pub fn info(unit: u16) -> devices::BlockInfo fails devices::DeviceError limits traceless
+    pub fn read(unit: u16, block: u64, count: u32) -> Untrusted[mem::Bytes] fails devices::DeviceError limits traceless
+    pub fn write(unit: u16, block: u64, data: mem::Bytes, fua: bool) fails devices::DeviceError limits irreversible(erase)
+    pub fn flush(unit: u16) fails devices::DeviceError limits traceless
+    pub fn discard_blocks(unit: u16, block: u64, count: u32) fails devices::DeviceError limits irreversible(erase)
+    fn completed() limits traceless
+    fn expired(unit: u16, handed: u64) limits traceless
+    fn relinked() limits traceless
 } AhciDevice
 
 /// The HBA's generic host control.
@@ -147,7 +150,7 @@ pub open linear struct Disk derives Send {
     segments: dma::Buffers[Segment]
 } Disk
 
-/// The driver's Env: its function, its window over the HBA's generic host control, its disks in port order, its interrupt, the signal that interrupt posts, its clock, its alarm, the meter its transfers are charged through, the controller's counts and its cell.
+/// The driver's Env: its function, its window over the HBA's generic host control, its disks in port order, its interrupt, the signal that interrupt posts, its clock, its alarm, the meter its transfers are charged through, the controller's counts, whether its link saves power, and its cell.
 pub open linear struct AhciEnv derives Send {
     function: hw::PciFunction
     abar: hw::Mmio[Hba]
@@ -158,6 +161,7 @@ pub open linear struct AhciEnv derives Send {
     alarm: devices::Alarm
     meter: os::Meter
     tally: devices::Tally
+    link: devices::LinkPower
     alloc: mem::Alloc
 } AhciEnv
 
@@ -189,7 +193,7 @@ impl Ahci: sys::Component[AhciEnv, AhciDevice]
 
 impl Ahci: sys::Resume[AhciEnv, AhciDevice]
 
-/// The Env over the attached function `attached`: its ABAR mapped, AHCI mode on, each port holding an ATA disk set up and identified, its memory in the function's DMA space, and the controller's interrupt on CPU 0; the code of its failure when the controller does not allow it or holds no disk, the function then handed back.
+/// The Env over the attached function `attached`: its ABAR mapped, AHCI mode on, each port holding an ATA disk set up and identified, its memory in the function's DMA space, and the controller's interrupt on the CPU its tally places it on; the code of its failure when the controller does not allow it or holds no disk, the function then handed back.
 pub fn AhciEnv.of(
     take attached: devices::Attached,
     clock: sys::Clock,
@@ -197,7 +201,7 @@ pub fn AhciEnv.of(
     meter: os::Meter,
     alloc: mem::Alloc,
     ) -> Result[AhciEnv, devices::Code] {
-    let devices::Attached(function: function, space: space, external: external, tally: tally) = attached
+    let devices::Attached(function: function, space: space, external: external, tally: tally, link: link) = attached
     var held = function
     let Ok(window) = attempt hw::Mmio[Hba].of_bar(mut held, index: 5, offset: 0) else {
         take held.release()
@@ -223,7 +227,7 @@ pub fn AhciEnv.of(
         return Err(devices::Code.Unhealthy)
     }
     let signal = mem::Shared.of(hw::Signal[Unit].empty(), alloc)
-    let irq = match vectors::vector_of(mut held, index: 0, cpu: 0, signal, tally) {
+    let irq = match vectors::vector_of(mut held, index: 0, cpu: None, signal, tally) {
         Ok(shared) => shared
         Err(code) => {
             release(take held, take abar, take disks, clock)
@@ -232,12 +236,12 @@ pub fn AhciEnv.of(
     }
     mut abar.write(Hba.is, value: 0xFFFF_FFFF)
     mut abar.write(Hba.ghc, value: mut abar.read(Hba.ghc) | INTERRUPT_ENABLE)
-    return Ok(AhciEnv(function: take held, abar: take abar, disks: take disks, irq: take irq, signal: take signal, clock: clock, alarm: take alarm, meter: meter, tally: take tally, alloc: alloc))
+    return Ok(AhciEnv(function: take held, abar: take abar, disks: take disks, irq: take irq, signal: take signal, clock: clock, alarm: take alarm, meter: meter, tally: take tally, link: take link, alloc: alloc))
 } AhciEnv.of
 
 /// Stops the ports, then releases the interrupt, the window and the buffers, and hands the function back.
 pub fn AhciEnv.abandon(take self) {
-    let AhciEnv(function: function, abar: abar, disks: disks, irq: irq, signal: _, clock: clock, alarm: _, meter: _, tally: _, alloc: _) = self
+    let AhciEnv(function: function, abar: abar, disks: disks, irq: irq, signal: _, clock: clock, alarm: _, meter: _, tally: _, link: _, alloc: _) = self
     discard take irq.uninstall()
     release(take function, take abar, take disks, clock)
 } AhciEnv.abandon
@@ -263,7 +267,7 @@ fn free_disk(take disk: Disk, clock: sys::Clock) {
 } free_disk
 
 /// Clears the port's start and FIS receive bits and waits until its command list and FIS receive stop running.
-fn stop(mut regs: hw::Mmio[Port], clock: sys::Clock) {
+fn stop(mut regs: hw::Mmio[Port], clock: sys::Clock) limits traceless {
     mut regs.write(Port.cmd, value: mut regs.read(Port.cmd) & ~RUN)
     var until = deadline(clock, ms: STOP_MS)
     while (mut regs.read(Port.cmd) & RUNNING) != 0 and not passed(clock, until) {
@@ -275,7 +279,7 @@ fn stop(mut regs: hw::Mmio[Port], clock: sys::Clock) {
 } stop
 
 /// Has the port receive FISes into memory from bus address `at`, its command list there and its received-FIS area after it, clears its errors and interrupts, enables its interrupts, and waits until its device is not busy: whether it got so.
-fn receive(mut regs: hw::Mmio[Port], at: u64, clock: sys::Clock) -> bool {
+fn receive(mut regs: hw::Mmio[Port], at: u64, clock: sys::Clock) -> bool limits traceless {
     let fis = at + LIST_BYTES
     mut regs.write(Port.clb, value: u32.truncate(at))
     mut regs.write(Port.clbu, value: u32.truncate(at >> 32))
@@ -295,7 +299,7 @@ fn receive(mut regs: hw::Mmio[Port], at: u64, clock: sys::Clock) -> bool {
 } receive
 
 /// Resets the disk's port with a COMRESET, which aborts its command, then starts it again once its device answers: whether it did.
-fn Disk.restart(mut self, clock: sys::Clock) -> bool {
+fn Disk.restart(mut self, clock: sys::Clock) -> bool limits traceless {
     stop(mut self.regs, clock)
     mut self.segments.complete()
     let control = mut self.regs.read(Port.sctl) & ~DETECTION
@@ -318,7 +322,7 @@ fn Disk.restart(mut self, clock: sys::Clock) -> bool {
 } Disk.restart
 
 /// Resets the controller, then each disk's port: whether every one came back.
-fn AhciEnv.restart(mut self) -> bool {
+fn AhciEnv.restart(mut self) -> bool limits traceless {
     mut self.abar.write(Hba.ghc, value: HBA_RESET)
     let until = deadline(self.clock, ms: ANSWER_MS)
     while (mut self.abar.read(Hba.ghc) & HBA_RESET) != 0 {
@@ -456,7 +460,7 @@ fn issue(
     sectors: u32,
     bytes: u32,
     write: bool,
-    ) {
+    ) limits traceless {
     let table = usize.widen(disk.table / 4)
     let list = usize.widen(disk.list / 4)
     let base = disk.area.bus_addr().value
@@ -494,7 +498,7 @@ fn issue(
     mut disk.regs.write(Port.ci, value: 1)
 } issue
 
-fn put(mut disk: Disk, at: usize, bits: u32) {
+fn put(mut disk: Disk, at: usize, bits: u32) limits traceless {
     mut disk.area.write_release_at(Area.words, index: at, value: bits)
 } put
 
@@ -506,13 +510,20 @@ pub fn Ahci.start(mut env: AhciEnv) -> Ahci {
     return Ahci(waiting: mem::List.empty(env.alloc), handed: take handed, lost: false)
 } Ahci.start
 
-/// Once started, turns each interrupt into a completion.
+/// Once started, turns each interrupt into a completion, and has the controller's link save power as `devices` says.
 pub fn Ahci.resume(mut self, reason: sys::ResumeReason, mut env: AhciEnv, mut cx: sys::Cx[AhciDevice]) {
     let signal = env.signal.share()
     let clock = env.clock
     mut cx.spawn(key: INTERRUPTS, run: fn[take signal](out: sys::Outbox[AhciDevice]) fails task::Cancelled uses wait limits stack 8_192 {
         try await devices::relay(signal, clock, post: fn() -> bool fails task::Cancelled uses wait {
             return (attempt await out.completed()).is_ok()
+        })
+    })
+    links::apply(env.link, function: mut env.function)
+    let link = env.link.share()
+    mut cx.spawn(key: LINKING, run: fn[take link](out: sys::Outbox[AhciDevice]) fails task::Cancelled uses wait limits stack 8_192 {
+        try await links::follow(link, post: fn() -> bool fails task::Cancelled uses wait {
+            return (attempt await out.relinked()).is_ok()
         })
     })
 } Ahci.resume
@@ -604,8 +615,13 @@ fn Ahci.queue_request(
     mut self.submit(mut env, mut cx)
 } Ahci.queue_request
 
+/// Has the device's link save power while it is idle or not, as `devices` now says.
+fn Ahci.relinked(mut self, mut env: AhciEnv, mut cx: sys::Cx[AhciDevice]) {
+    links::apply(env.link, function: mut env.function)
+} Ahci.relinked
+
 /// Clears the controller's and its ports' interrupt status, answers each issued command its disk has completed, then issues the next ones; raises the alarm instead when the interrupt storms.
-fn Ahci.completed(mut self, mut env: AhciEnv, mut cx: sys::Cx[AhciDevice]) {
+fn Ahci.completed(mut self, mut env: AhciEnv, mut cx: sys::Cx[AhciDevice]) limits traceless {
     if env.irq.storming() {
         env.alarm.raise(mut cx, key: INTERRUPTS, vector: 0)
         return
@@ -721,7 +737,7 @@ fn AhciEnv.refuse(self, take waiting: Waiting, error: devices::DeviceError, mut 
 } AhciEnv.refuse
 
 /// Issues the first waiting request of each unit with no command on its disk, its time then starting.
-fn Ahci.submit(mut self, mut env: AhciEnv, mut cx: sys::Cx[AhciDevice]) {
+fn Ahci.submit(mut self, mut env: AhciEnv, mut cx: sys::Cx[AhciDevice]) limits traceless {
     for unit in 0..<env.disks.len() {
         let Some(chosen) = self.next_of(unit) else {
             continue
@@ -785,7 +801,7 @@ fn outcome(failed: bool) -> Result[Unit, devices::DeviceError] {
 } outcome
 
 /// What a read of `count` blocks of unit `unit` ends with: the blocks it moved.
-fn read_outcome(failed: bool, mut env: AhciEnv, unit: usize, count: u32) -> Result[Untrusted[mem::Bytes], devices::DeviceError] {
+fn read_outcome(failed: bool, mut env: AhciEnv, unit: usize, count: u32) -> Result[Untrusted[mem::Bytes], devices::DeviceError] limits traceless {
     if failed {
         return Err(devices::DeviceError.Io)
     }

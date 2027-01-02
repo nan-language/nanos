@@ -6,8 +6,8 @@ This chapter defines the frame allocator, pools, mappings, cells and limits, res
 
 **RAM** is the machine's usable memory as [NaN 24 §Anchor](https://github.com/nan-language/nan/blob/main/docs/spec/24-kernel.md#anchor) defines it. The **frame allocator** holds every region that `k.regions()` returns as frames of 4 KiB, 2 MiB and 1 GiB ([NaN 24 §Physical memory](https://github.com/nan-language/nan/blob/main/docs/spec/24-kernel.md#physical-memory)), per NUMA node; a machine whose firmware reports no nodes has one node.
 
-- Frame metadata takes 16 bytes per 64 KiB of memory and is built for each GiB when that GiB is first used.
-- The frame allocator gives frames to page tables, IOMMU tables, [pools](#pools) and [reserved instances](#reserved-instances). Every frame is zeroed between two owners. Each CPU keeps up to 16 zeroed 4 KiB frames for page tables, which it refills as it goes idle.
+- The records of its free frames lie in the [core pool](#pools).
+- The frame allocator gives frames to page tables, IOMMU tables, [pools](#pools) and [reserved instances](#reserved-instances). Every frame is zeroed between two owners.
 
 An idle frame allocator costs nothing.
 
@@ -43,7 +43,7 @@ Memory quotas are NaN cells only ([NaN 12 §Budgets](https://github.com/nan-lang
 node pool              root cell of the pool's store
 ├── lent               all the pool but half its watermark
 │   ├── hibernation    hibernation images, at most a sixteenth of the pool
-│   ├── app            an instance: InstanceSpec.budget.limit, with its intake cell
+│   ├── app            an instance: InstanceSpec.budget.limit
 │   ├── app.mail       an instance that app supervises, whose cell is no part of app's
 │   ├── store          its own cell, with its store cache cell and blob cache cell
 │   └── agent.ops      a principal's sessions: its memory budget
@@ -53,12 +53,12 @@ node pool              root cell of the pool's store
 
 - The half watermark the lent cell leaves is for what the core draws on the pool itself, as the stacks of [the tasks relaying calls](#stacks): instances and sessions cannot take it.
 - An instance's cell has the limit of its specification's `budget` ([`/sys`](13-tree.md#sys)). It is split from a pool's lent cell ([Pools](#pools)). What bounds the memory of the instances a program creates is the budget of its `Instance` grant ([caveats](09-authority.md#caveats)).
-- The runner draws the intake entries and encodings of an instance's waiting messages ([credits](07-communication.md#credits)) through an intake cell split from the sender's cell, so the sender's limit bounds them.
+- The encodings of an instance's waiting messages ([credits](07-communication.md#credits)) are drawn through the sender's cell, so the sender's limit bounds them; those an instance in an isolated space sends are drawn as the stacks of [the tasks relaying them](#stacks) are, and its credits bound them.
 - A draw is charged to every cell of its chain, and a draw exceeding any limit of the chain is exhaustion where it is made ([NaN 12 §Budgets](https://github.com/nan-language/nan/blob/main/docs/spec/12-memory.md#budgets)).
 - The limits of the cells of one pool may sum to more than the pool's memory.
 - A changed limit takes effect at the instance's next start, revival or update, when the core splits its new cell.
 - An active instance holds at least one chunk; a hibernated one holds at most 2 KiB ([hibernation memory](#hibernation-memory)).
-- A principal's sessions draw through one **principal cell**, split when its first session opens, whose limit is `SessionBudget.memory_bytes` of its [session budget](18-link.md#budgets), or the pool's size when that is `None`. Each session's cell is split from it, and previews and other work charged to the session draw through the session's cell.
+- A principal's sessions draw through one **principal cell**, split when its first session opens, whose limit is `SessionBudget.memory_bytes` of its [session budget](18-link.md#budgets), or the pool's size when that is `None`. Each session's cell is split from it, and previews and other work charged to the session draw through the session's cell, but for [forked runs](14-changes.md#forked-runs): each draws through a cell with the limit of its instance's, split from the same pool.
 - The memory of an [account](08-scheduling.md#accounting) is the charge of its instance's or session's cell.
 
 The `budget` field of an instance specification:
@@ -84,9 +84,9 @@ The limits of reserved instances sum to at most RAM minus the core reserve: a pl
 
 ## Core reserve
 
-The **core reserve** is 8 MiB + 256 KiB per CPU + RAM ÷ 256 + the frame metadata. The core sets it aside at [start](04-kernel.md#start-sequence) step 3: the frame metadata, frames for page tables and IOMMU tables, and the core pool, of 4 MiB + 256 KiB per CPU + RAM ÷ 256. Only the core draws from it. Page tables beyond its frames come from the frame allocator's free memory; when it has none, the instance whose start needs them fails to start as [starting](06-execution.md#starting) states for a refused draw.
+The **core reserve** is 8 MiB + 256 KiB per CPU + RAM ÷ 256. The core sets it aside at [start](04-kernel.md#start-sequence) step 3: 4 MiB of frames for page tables and IOMMU tables, and the core pool, of 4 MiB + 256 KiB per CPU + RAM ÷ 256. Only the core draws from it. Page tables beyond its frames come from the frame allocator's free memory; when it has none, the instance whose start needs them fails to start as [starting](06-execution.md#starting) states for a refused draw.
 
-On the sandbox, with 4 CPUs and 512 MiB, the core reserve is 8 MiB + 1 MiB + 2 MiB + 128 KiB.
+On the sandbox, with 4 CPUs and 512 MiB, the core reserve is 8 MiB + 1 MiB + 2 MiB.
 
 A draw that the core pool or NaN's boot heap refuses halts the core. While either has an eighth of its size free or less, the core therefore refuses with [`budget.memory-pressure`](18-link.md#codes) every creation, job and fork, and every start but those of reserved instances.
 
@@ -140,7 +140,7 @@ A **mapped blob** is a store [blob](11-store.md#nodes) read in place, without a 
 [Transfer](07-communication.md#transfer) and the [isolated transport](07-communication.md#isolated-transport) carry messages; their memory is charged as follows:
 
 - Within a bundle, a message's value moves ([NaN 11 §Domain memory](https://github.com/nan-language/nan/blob/main/docs/spec/11-errors-domains.md#domain-memory)). Each chunk the value alone occupies, as every allocation larger than 64 KiB does, passes with its charge to the receiver's domain and cell when the message is delivered (requires [N7](22-nan.md#n7)). A chunk the value shares with other allocations passes to the innermost domain holding both instances and stays charged to the sender's cell while any of its allocations lives.
-- Between bundles or spaces, a waiting message's intake entry and encoding are drawn through the sender's intake cell and released when a handler call takes the message, whose decoded value is drawn through the receiver's cell. The frames of a core transfer are charged to the sender's cell and pass to the receiver's when a handler call takes the message.
+- Between bundles or spaces, a waiting message's encoding, charged as [cells and limits](#cells-and-limits) states, is released when a handler call takes the message, whose decoded value is drawn through the receiver's cell. The frames of a core transfer are charged to the sender's cell and pass to the receiver's when a handler call takes the message.
 - A channel's frames are charged to its sender's cell for as long as the channel exists.
 
 ## Hibernation memory
@@ -168,13 +168,11 @@ pub closed struct MemorySummary derives Encode {
     pub boot_heap: u64
     /// Usable memory that no region or frame covers.
     pub excluded: u64
-    /// The frame allocator's metadata.
-    pub frame_metadata: u64
     /// Frames of page tables and IOMMU tables.
     pub page_tables: u64
     /// The core pool, drawn or not.
     pub core: u64
-    /// Chunks of the intake cells.
+    /// Encodings of messages waiting in intakes.
     pub intakes: u64
     /// Hibernation images kept in RAM.
     pub hibernation: u64
@@ -184,7 +182,7 @@ pub closed struct MemorySummary derives Encode {
     pub blob_cache: u64
     /// Reserved regions not drawn, the frames set aside for the runs of the `nan` job, and those lent to isolated spaces.
     pub reserved: u64
-    /// Chunks drawn through instance, principal and session cells, the caches and intake cells excepted.
+    /// Chunks drawn through instance, principal and session cells, the caches and waiting encodings excepted.
     pub accounts: u64
     /// Free frames, and the memory of node and extra pools their root cells have not drawn.
     pub free: u64

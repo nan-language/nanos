@@ -39,7 +39,7 @@ A **base instance** is an instance whose component is linked into the [kernel im
 5. `store` mounts its volume ([mounting and recovery](12-store-format.md#mounting-and-recovery)), committing genesis on an empty store ([genesis](13-tree.md#genesis)).
 6. The runner restarts `keys` from its checkpoint; `journal`, then `policy`, start.
 7. `boot` starts: it records the boot's outcome in the boot record and `/sys/boot`, and in `trial` mode runs the health gate ([health gate](03-boot.md#health-gate)).
-8. The core loads the admitted bundles that contribute `drivers` entries ([registries](10-code.md#registries)), none of an agent in recovery mode, and `devices` brings each device to its binding ([the device manager](15-devices.md#the-device-manager)).
+8. The core loads the admitted bundles that contribute `drivers` entries ([registries](10-code.md#registries)), none of an agent in recovery mode, each driver with a configuration record, which it could not read before `store` ran, has its Env rebuilt with it, and `devices` brings each device to its binding ([the device manager](15-devices.md#the-device-manager)).
 9. `net` starts on a machine with `nic` or a vsock device; `link` opens its transports, and `console` starts.
 10. `supervisor` reconciles `/sys/instances`, starting independent instances in parallel.
 

@@ -221,7 +221,10 @@ fn Base.host(
     take hosting: runner::Hosting,
     ) -> Result[runner::Ended, sys::Trap] fails task::Cancelled uses wait {
     let Some(isolated) = hosting.isolation() else {
-        return try await self.loading.host(take image, code, component, take world, take hosting)
+        let Some(path) = claimed_path(world) else {
+            return try await self.loading.host(take image, code, component, take world, take hosting)
+        }
+        return try await self.host_driver(path, take image, code, component, take world, take hosting)
     }
     let Some(spaces) = self.spaces else {
         take hosting.close()
@@ -229,6 +232,40 @@ fn Base.host(
     }
     return try await spaces.host(take image, code, component, isolated, take world, take hosting)
 } Base.host
+
+/// Hosts an instance of a bundle's driver in the shared space, offering it the hardware of the device at `path`, claimed before it starts, in place of its claim.
+fn Base.host_driver(
+    self,
+    path: devices::BusPath,
+    take image: mem::Bytes,
+    code: ident::HashValue,
+    component: Str,
+    take world: nanos::World,
+    take hosting: runner::Hosting,
+    ) -> Result[runner::Ended, sys::Trap] fails task::Cancelled uses wait {
+    let exec = world.exec
+    let alloc = world.alloc
+    let abandoner = hosting.abandoner()
+    defer take hosting.close()
+    let claimed = match try await self.claimed(path, abandoner, alloc) {
+        Some(hardware) => hardware
+        None => return Ok(runner::Ended.EnvIncomplete)
+    }
+    undefer hosting
+    let task::Channel(sender: asked, receiver: asking) = task::Channel[task::Sender[Option[devices::Claimed]]].bounded(1, alloc)
+    let offered = devices::MintedHardware.of(take asked, alarm: self.alarm(path, abandoner), alloc)
+    var given = world
+    defer take offered.close()
+    mut nanos::Cap[devices::Hardware].put(mut given.caps, key: "device", capability: offered.mint())
+    let loading = self.loading
+    let entry = text::String.of(component, alloc)
+    return try await task::race(exec, left: fn[take image, take entry, take given, take hosting]() -> Result[runner::Ended, sys::Trap] fails task::Cancelled uses wait limits stack 98_304 {
+        return try await loading.host(take image, code, component: entry.as_str(), world: take given, take hosting)
+    }, right: fn[take claimed, take asking]() -> Result[runner::Ended, sys::Trap] fails task::Cancelled uses wait limits stack 16_384 {
+        try await devices::offer(take claimed, asked: take asking, release: release_claimed)
+        return Ok(runner::Ended.Stopped)
+    })
+} Base.host_driver
 
 /// The instances of a driver of state S serving P on a PCI function, whose Env is Env.
 struct FunctionDriver[S: sys::Component[Env, P] and Encode, Env: Any and Send, P: sys::Protocol and Send] {
@@ -246,9 +283,9 @@ fn FunctionDriver.serve(
     let Some(path) = claimed_path(world) else {
         return runner::Ended.EnvIncomplete
     }
-    match try await base.claimed(path, serving, alloc) {
+    match try await base.claimed(path, abandoner: serving.abandoner, alloc) {
         Some(devices::Claimed.Pci(attached)) => {
-            match build(take attached, clock: world.clock, alarm: base.alarm(path, serving), meter: base.meter, alloc) {
+            match build(take attached, clock: world.clock, alarm: base.alarm(path, abandoner: serving.abandoner), meter: base.meter, alloc) {
                 Ok(env) => return try await runner::Driven[S, Env, P].run(take env, exec: world.exec, alloc, take serving, release)
                 Err(code) => return runner::Ended.Unloadable(code: code.text())
             }
@@ -292,7 +329,7 @@ fn Base.serve_platform(self, component: Str, take world: nanos::World, take serv
     let Some(path) = claimed_path(world) else {
         return runner::Ended.EnvIncomplete
     }
-    let Some(devices::Declared(resources: resources, tally: tally)) = try await self.claimed_platform(path, serving, alloc) else {
+    let Some(devices::Declared(resources: resources, tally: tally)) = try await self.claimed_platform(path, abandoner: serving.abandoner, alloc) else {
         return runner::Ended.EnvIncomplete
     }
     let Some(port) = first_ports(resources) else {
@@ -302,8 +339,18 @@ fn Base.serve_platform(self, component: Str, take world: nanos::World, take serv
         let Some(line) = routed_line(resources, isa: self.isa) else {
             return runner::Ended.EnvIncomplete
         }
-        let regs = trusted "devices declared the genesis::UART_DRIVER's I/O window as the firmware's _CRS gives it, the keeper refuses a window overlapping another device's, and devices binds one driver per device" { hw::Ports[drivers::uart::Regs].map(port: port) }
-        let Some(env) = drivers::uart::UartEnv.of(take regs, line: line.line, edge: line.edge, active_low: line.active_low, clock: world.clock, alarm: self.alarm(path, serving), take tally, alloc) else {
+        let settings: Option[devices::LineSettings] = match mut serving.take_config() {
+            Some(record) => match attempt mem::wire::Codec[devices::LineSettings].decode(record.view(), alloc) {
+                Ok(configured) => Some(configured)
+                Err(_) => return runner::Ended.EnvIncomplete
+            }
+            None => None
+        }
+        var regs = trusted "devices declared the genesis::UART_DRIVER's I/O window as the firmware's _CRS gives it, the keeper refuses a window overlapping another device's, and devices binds one driver per device" { hw::Ports[drivers::uart::Regs].map(port: port) }
+        defer take regs.unmap()
+        try await drivers::uart::drain(mut regs, clock: world.clock)
+        undefer regs
+        let Some(env) = drivers::uart::UartEnv.of(take regs, settings, line: line.line, edge: line.edge, active_low: line.active_low, clock: world.clock, alarm: self.alarm(path, abandoner: serving.abandoner), take tally, alloc) else {
             return runner::Ended.EnvIncomplete
         }
         return try await runner::Driven[drivers::uart::Uart, drivers::uart::UartEnv, drivers::uart::UartDevice].run(take env, exec, alloc, take serving, release: drivers::uart::UartEnv.abandon)
@@ -318,7 +365,7 @@ fn Base.serve_crb(self, take world: nanos::World, take serving: runner::Serving)
     let Some(path) = claimed_path(world) else {
         return runner::Ended.EnvIncomplete
     }
-    let Some(devices::Declared(resources: resources, tally: tally)) = try await self.claimed_platform(path, serving, alloc) else {
+    let Some(devices::Declared(resources: resources, tally: tally)) = try await self.claimed_platform(path, abandoner: serving.abandoner, alloc) else {
         return runner::Ended.EnvIncomplete
     }
     let Some(base) = first_window(resources) else {
@@ -867,38 +914,23 @@ fn claimed_path(world: nanos::World) -> Option[devices::BusPath] {
     return devices::BusPath.of_text(named.as_str())
 } claimed_path
 
-/// The alarm of the driver of the device at `path`, which abandons the domain `serving` runs.
-fn Base.alarm(self, path: devices::BusPath, serving: runner::Serving) -> devices::Alarm {
-    return devices::Alarm.of(root: self.root, path, abandoner: serving.abandoner.share())
+/// The alarm of the driver of the device at `path`, whose domain `abandoner` abandons.
+fn Base.alarm(self, path: devices::BusPath, abandoner: mem::Shared[sys::Abandoner]) -> devices::Alarm {
+    return devices::Alarm.of(root: self.root, path, abandoner: abandoner.share())
 } Base.alarm
 
-/// The hardware of the device at `path` for the driver `serving` serves, whose domain the keeper abandons at a DMA fault, `None` when a driver holds it or the keeper holds no such device.
-fn Base.claimed(self, path: devices::BusPath, serving: runner::Serving, alloc: mem::Alloc) -> Option[devices::Claimed] fails task::Cancelled uses wait {
-    let ordered = match first attempt await self.claims.claim(path, abandoner: serving.abandoner.share(), alloc, release: release_claimed) {
-        Ok(receiver) => receiver
+/// The hardware of the device at `path` for its driver, whose domain `abandoner` abandons, as the keeper does at a DMA fault; `None` when a driver holds it or the keeper holds no such device.
+fn Base.claimed(self, path: devices::BusPath, abandoner: mem::Shared[sys::Abandoner], alloc: mem::Alloc) -> Option[devices::Claimed] fails task::Cancelled uses wait {
+    return match first attempt await self.claims.claim(path, abandoner: abandoner.share(), alloc, release: release_claimed) {
+        Ok(claimed) => claimed
         Err(devices::RootError.Cancelled(cancelled)) => fail cancelled
-        Err(_) => return None
-    }
-    var receiver = ordered
-    let received = attempt await mut receiver.receive()
-    let drained = attempt await take receiver.drain(visit: release_claimed)
-    let claimed = match received {
-        Ok(Some(given)) => given
-        Ok(None) => None
-        Err(cancelled) => fail cancelled
-    }
-    match drained {
-        Ok(_) => return claimed
-        Err(cancelled) => {
-            release_claimed(take claimed)
-            fail cancelled
-        }
+        Err(_) => None
     }
 } Base.claimed
 
-/// The platform device at `path` for the driver `serving` serves, `None` as `claimed` gives none, or when a PCI function sits there, which returns to the keeper.
-fn Base.claimed_platform(self, path: devices::BusPath, serving: runner::Serving, alloc: mem::Alloc) -> Option[devices::Declared] fails task::Cancelled uses wait {
-    match try await self.claimed(path, serving, alloc) {
+/// The platform device at `path` for its driver, whose domain `abandoner` abandons, `None` as `claimed` gives none, or when a PCI function sits there, which returns to the keeper.
+fn Base.claimed_platform(self, path: devices::BusPath, abandoner: mem::Shared[sys::Abandoner], alloc: mem::Alloc) -> Option[devices::Declared] fails task::Cancelled uses wait {
+    match try await self.claimed(path, abandoner, alloc) {
         Some(devices::Claimed.Platform(declared)) => return Some(take declared)
         Some(devices::Claimed.Pci(attached)) => {
             release_attached(take attached)
@@ -919,7 +951,7 @@ fn release_claimed(take claimed: Option[devices::Claimed]) {
 
 /// Hands an attached function back to the keeper, cut off.
 fn release_attached(take attached: devices::Attached) {
-    let devices::Attached(function: function, space: _, external: _, tally: _) = attached
+    let devices::Attached(function: function, space: _, external: _, tally: _, link: _) = attached
     take function.release()
 } release_attached
 
@@ -1075,7 +1107,7 @@ fn run_base(
         discard s.spawn(fn[take signal, take inputs]() fails task::Cancelled uses wait limits stack 8_192 {
             try await keeper::relay_interrupts(signal, take inputs)
         })
-        discard s.spawn(fn[take genesis, take resources, take account_orders, take gauges, take tracing, take arming_orders, take grants_in, take switch_orders]() fails task::Cancelled uses wait limits stack 65_536 {
+        discard s.spawn(fn[take genesis, take resources, take account_orders, take gauges, take tracing, take arming_orders, take grants_in, take switch_orders]() fails task::Cancelled uses wait limits stack 81_920 {
             var switching = Some(take switch_orders)
             discard try await runner::run(take genesis, components: base, journal: rings, machine: take resources, accounting: take account_orders, config, postings: posted, logs: logs.split(), gauges, tracings: take tracing, arming: take arming_orders, granting: take grants_in, body: fn[mut switching](core: runner::Core) fails task::Cancelled uses wait {
                 discard attempt await core.control.start(genesis::moniker("supervisor"), alloc: config.alloc)
@@ -1356,6 +1388,45 @@ linear struct Given {
     loader: sys::load::Loader
     runs: task::Receiver[code::Run]
 } Given
+
+/// Whether `claimed` holds hardware, which returns to the keeper.
+fn is_hardware(take claimed: Option[devices::Claimed]) -> bool {
+    let held = claimed.is_some()
+    release_claimed(take claimed)
+    return held
+} is_hardware
+
+test a_driver_takes_its_hardware_once for release_claimed {
+    let world = testing::world()
+    let alloc = world.alloc
+    let task::Channel(sender: orders, receiver: unserved) = task::Channel[devices::RootOrder].bounded(1, alloc)
+    discard unserved
+    let root = devices::MintedRoot.of(orders, alloc)
+    defer take root.close()
+    let path = devices::BusPath.Acpi(hid: text::Fixed[8].of("PNP0501"), uid: 0)
+    let task::Channel(sender: asked, receiver: asking) = task::Channel[task::Sender[Option[devices::Claimed]]].bounded(1, alloc)
+    let alarm = devices::Alarm.of(root: root.mint(claim: false), path, abandoner: mem::Shared.of(sys::Abandoner.new(), alloc))
+    let offered = devices::MintedHardware.of(take asked, take alarm, alloc)
+    let hardware = offered.mint()
+    let clock = world.clock
+    let tally = devices::Tallies.of(Array[u32, 1].filled(0).view(), seed: 0, alloc).at(path, alloc)
+    let claimed = devices::Claimed.Platform(devices::Declared(resources: mem::List.empty(alloc), tally: take tally))
+    let taken = try await task::race(world.exec, left: fn[take offered]() -> Array[bool, 3] fails task::Cancelled uses wait limits stack 16_384 {
+        defer take offered.close()
+        var found = Array[bool, 3].filled(false)
+        found[0] = is_hardware(try await hardware.claim(alloc, release: release_claimed))
+        found[1] = is_hardware(try await hardware.claim(alloc, release: release_claimed))
+        undefer offered
+        take offered.close()
+        found[2] = is_hardware(try await hardware.claim(alloc, release: release_claimed))
+        return found
+    }, right: fn[take claimed, take asking]() -> Array[bool, 3] fails task::Cancelled uses wait limits stack 16_384 {
+        try await devices::offer(take claimed, asked: take asking, release: release_claimed)
+        try await clock.sleep(1_000)
+        return Array[bool, 3].filled(true)
+    })
+    expect taken[0] and not taken[1] and not taken[2]
+} a_driver_takes_its_hardware_once
 
 test supervisor_starts_from_the_image_genesis for boot_genesis {
     let world = testing::world()

@@ -10,7 +10,7 @@ The **device manager** is the [base instance](20-base.md#base-instances) `device
 2. The device tree, on AArch64 machines booted without ACPI: nodes with `compatible`, `reg`, `interrupts` and `iommus`, and `/chosen` with `stdout-path`.
 3. PCIe, through the ECAM windows of MCFG or of `pci-host-ecam-generic` nodes. `devices` scans every bus below each host bridge, depth first, reading each function's identifiers, BARs and capabilities, and keeps the bus numbers and BAR addresses the firmware assigned; a function with an unassigned memory BAR gets status `failed(device.bar-unassigned)` (requires [N32](22-nan.md#n32)). A machine without ECAM has no PCI devices.
 
-The AML evaluator is the instance `devices.aml`, which holds the AML table bytes, given by `devices` at each of its starts, and no device capability. It evaluates only `\_S5`, `_PRT` and `_CRS`, and reads `_HID`, `_CID`, `_UID` and `_ADR` when they are data objects. An evaluation that reaches an operation region, runs more than 100,000 AML opcodes or allocates more than 1 MiB fails, and the device it describes gets status `failed(device.aml)`.
+The AML evaluator is the instance `devices.aml`, which holds the AML table bytes, given by `devices` at each of its starts, and no device capability. It evaluates only `\_S5`, `_PRT`, `_CRS`, `_HID`, `_CID`, `_UID`, `_ADR`, `_STA`, `_SEG`, `_BBN`, `_PXM` and `_DSD`. An evaluation that reaches an operation region, runs more than 100,000 AML opcodes or allocates more than 1 MiB fails, and the device it describes gets status `failed(device.aml)`.
 
 With native PCIe hot plug, a presence change on a downstream port makes `devices` rescan below it: a new function is added and matched; a removed function is cut off ([reset](#reset)) and its record deleted.
 
@@ -88,15 +88,16 @@ A **driver** is an [instance](06-execution.md#instances) of the component its en
 
 | `PciFunction` part | Rule |
 | --- | --- |
-| configuration | reads anywhere in the function's configuration space; writes anywhere except the protected registers: the command register's I/O space, memory space and bus master bits, the BARs, the expansion ROM BAR, the MSI and MSI-X capabilities, the power management control register, the ATS and ACS capabilities, and a bridge's bus number and window registers. A protected write fails with `device.config-protected`. |
+| configuration | reads anywhere in the function's configuration space, which the driver never writes |
 | BAR windows | an uncached `hw::Mmio` window per memory BAR and an `hw::Ports` window per I/O BAR, as large as the BAR decodes, without the pages of the MSI-X table and pending bit array |
 | vectors | the vectors `devices` allocated ([interrupts and polling](#interrupts-and-polling)) |
 | DMA allocator | buffers for the function ([DMA and IOMMU](#dma-and-iommu)) |
 | reset | a function level reset when the function supports one, else `device.unsupported` |
+| link power | the power management of the PCI Express link to the function, when its port has any (requires [N35](22-nan.md#n35)) |
 
 A `PlatformDevice` holds the windows of its `_CRS` or `reg`, the interrupt lines of its `_CRS` or `interrupts`, and a DMA allocator when the firmware describes it as a DMA master.
 
-The windows, interrupt bindings (`hw::IrqShared`) and DMA rings (`hw::DmaShared`) are linear fields of the driver's Env ([runner tables](06-execution.md#runner-tables)) (requires [N28](22-nan.md#n28)). A window needs no trusted premise: the device capability vouches that it decodes only its device (requires [N13](22-nan.md#n13)).
+The windows, interrupt bindings (`hw::IrqShared`) and DMA rings (`hw::DmaShared`) are linear fields of the driver's Env ([runner tables](06-execution.md#runner-tables)) (requires [N28](22-nan.md#n28), and [N75](22-nan.md#n75) for the driver of a bundle). The Env of a bundle's driver receives the device capability itself, whose `claim` gives its caller the function or the platform device, once: a keyed task of the driver takes it and holds what it makes of it. What nobody took returns to the kernel when the instance ends. A window needs no trusted premise: the device capability vouches that it decodes only its device (requires [N13](22-nan.md#n13)).
 
 `devices` binds a driver by these steps:
 
@@ -163,7 +164,7 @@ A **device protocol** is a [protocol](07-communication.md#protocols) that driver
 - The `_reserved` operations form the **reserved lane** of the `console` [base instance](20-base.md#base-instances); operation masks keep every other holder off it. Reserved output goes ahead of queued output, at the end of the current line or after 256 bytes without a line feed. From the driver's start on, input is kept for the reserved lane, between its reads too, and never goes to `read`, until a `read_reserved` whose `max` is 0. That read is answered only at the lane's next one, so a restart of the driver, which keeps input for the lane again, fails it with `device.reset` and its caller leaves the input to `read` anew.
 - Input goes to the oldest read of its lane whose caller still waits; the bytes of one given up stay for the next.
 - `write` replies once its bytes are queued, and waits while 64 KiB are queued.
-- Driver rules: receive and transmit by interrupt, the receive FIFO interrupting at 8 bytes and on timeout; never polled or suspended. Line settings stay as the firmware left them unless the driver's configuration record (`/sys/config/<moniker>`) sets `baud`, `data_bits`, `parity` and `stop_bits`.
+- Driver rules: receive and transmit by interrupt, the receive FIFO interrupting at 8 bytes and on timeout; never polled or suspended. Line settings stay as the firmware left them unless the driver's configuration record (`/sys/config/<moniker>`), `LineSettings { baud: u32, data_bits: u8, parity: Parity, stop_bits: u8 }`, sets them: a rate that divides 115,200, 5 to 8 data bits, the parity `None`, `Odd` or `Even`, and 1 or 2 stop bits.
 
 ### Entropy
 
@@ -228,7 +229,7 @@ On a machine without `iommu`, bus addresses are physical, every driver's record 
 ## Interrupts and polling
 
 - `devices` requests a device's vectors from the core ([vectors](04-kernel.md#vectors)): with MSI-X, one per queue, at most one per CPU plus one; else one MSI vector; else its INTx line as `_PRT` or the device tree routes it, level-triggered and possibly shared. A platform device gets its firmware-described lines. Each MSI-X vector targets one CPU (requires [N21](22-nan.md#n21)).
-- A driver in the shared space installs an interrupt fn on each vector with `hw::IrqShared.install` ([NaN 24 §Locks](https://github.com/nan-language/nan/blob/main/docs/spec/24-kernel.md#locks)). The interrupt fn quiets the device and posts an `hw::Signal` ([NaN 24 §Signals](https://github.com/nan-language/nan/blob/main/docs/spec/24-kernel.md#signals)); a keyed task of the driver waits on the signal and sends the driver a message. A driver in an isolated space receives its interrupts as doorbells ([interrupts and vectors](04-kernel.md#vectors)), so it binds only to a device with MSI or MSI-X.
+- A driver in the shared space installs an interrupt fn on each vector with `hw::IrqShared.install` ([NaN 24 §Locks](https://github.com/nan-language/nan/blob/main/docs/spec/24-kernel.md#locks)). The interrupt fn quiets the device and posts an `hw::Signal` ([NaN 24 §Signals](https://github.com/nan-language/nan/blob/main/docs/spec/24-kernel.md#signals)); a keyed task of the driver waits on the signal and sends the driver a message. A driver in an isolated space receives its interrupts as doorbells ([interrupts and vectors](04-kernel.md#vectors)), so it binds only to a device with MSI or MSI-X (requires [N76](22-nan.md#n76)).
 - A shared INTx line stays masked until the interrupt fn of every driver sharing it has run (requires [N21](22-nan.md#n21)).
 - A vector raising more than 100,000 interrupts in 1 s is masked, `device.interrupt-storm` is emitted, and the driver is cut off and restarted (requires [N33](22-nan.md#n33)).
 - A device with no request pending raises no interrupt except to deliver input: `Console` bytes, `Nic` frames and link changes.
@@ -283,7 +284,7 @@ Unbinding and the policy `Off` stop the driver at quiescence ([lifecycle](06-exe
 | `write` | `path: text`, `data: Bytes` | — | `device.no-space`, `device.in-use`, `device.bad-volume`, `device.io` | `irreversible{erase}` |
 | `overwrite` | `path: text`, `offset: u64`, `data: Bytes` | — | `device.not-found`, `device.out-of-range`, `device.in-use`, `device.bad-volume`, `device.io` | `irreversible{erase}` |
 | `remove` | `path: text` | — | `device.not-found`, `device.in-use`, `device.bad-volume`, `device.io` | `irreversible{erase}` |
-| `allocate` | `path: text`, `bytes: u64` | — | `device.exists`, `device.no-space`, `device.bad-volume`, `device.io` | `irreversible{actuate}` |
+| `allocate` | `path: text`, `bytes: u64` | — | `device.exists`, `device.no-space`, `device.bad-volume`, `device.io` | `irreversible{erase}` |
 | `extent` | `path: text` | `first: u64`, `blocks: u64` (volume blocks) | `device.not-found`, `device.not-contiguous`, `device.bad-volume` | `none` |
 | `free` | — | `bytes: u64` | `device.bad-volume`, `device.io` | `none` |
 
@@ -315,7 +316,6 @@ Unbinding and the policy `Off` stop the driver at quiescence ([lifecycle](06-exe
 | `device.bar-unassigned` | the firmware left a memory BAR unassigned | [Discovery](#device-discovery) |
 | `device.aml` | an AML evaluation the device needs failed | [Discovery](#device-discovery) |
 | `device.driver-mismatch` | the named entry matches none of the device's identifiers | [Matching](#matching) |
-| `device.config-protected` | a configuration write to a protected register | [Drivers](#driver-instances) |
 | `device.no-vectors` | no vector is left for the device | [Drivers](#driver-instances) |
 | `device.start-timeout` | the driver gave no `Health` reply within 5 s | [Drivers](#driver-instances) |
 | `device.unhealthy` | the driver trapped or replied `Unhealthy` at start | [Drivers](#driver-instances) |

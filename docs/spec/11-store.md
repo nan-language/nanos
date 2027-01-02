@@ -40,7 +40,7 @@ Hashes are NaN hash values ([NaN 29 §Hash values](https://github.com/nan-langua
 
 A dir's **entry digest** covers its children in the order the dir lists them. Each child gives an entry hash, of `entry`, LF, its name as wire text, its kind as one byte (1 record, 2 blob, 3 dir, 4 stream) and its hash. A dir without children has the hash of `run` and LF as digest. Otherwise its entry hashes are cut into runs after each hash whose last byte is below 16 and after the last one; each run gives the hash of `run`, LF and its hashes; run hashes are cut the same way, level by level, while more than one remains, and the one left is the digest.
 
-The **root hash** of a commit is the hash of a dir holding only its `data` and `sys`. The store computes it for branch heads at each [index flush](12-store-format.md#index-flushes) and on request only.
+The **root hash** of a commit is the hash of a dir holding only its `data` and `sys`. The store computes it for branch heads at each [index flush](12-store-format.md#index-flushes) only.
 
 ## Versions
 

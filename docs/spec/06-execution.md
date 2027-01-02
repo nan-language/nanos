@@ -105,7 +105,7 @@ Each failure is a variant of `sys::RunnerError`. A capability kept under a numbe
 | live update | failed with `port.server-stopped` | kept |
 | restart, stop, reboot | failed with `port.server-stopped` | dropped |
 
-Linear resources, such as the register windows and DMA rings of a driver, are fields of the component's Env, built from the grants conferring them and released with it (requires [N28](22-nan.md#n28)).
+Linear resources, such as the register windows and DMA rings of a driver, are fields of the component's Env, built from the grants conferring them and released with it (requires [N28](22-nan.md#n28), and [N75](22-nan.md#n75) for the component of a bundle).
 
 ### System interfaces
 

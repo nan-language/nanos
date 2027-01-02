@@ -164,7 +164,7 @@ Entries fill the node from its end downwards. A leaf entry is a key length (2 by
 | `declared` | `u32` | type id of the declared type when it differs from `type`, else 0 |
 | `secret` | `u64` | secret id, 0 for none |
 | `expires` | `i64` | expiry in UTC nanoseconds, 0 for none |
-| `hash` | `Option[HashValue]` | the node's hash, once computed |
+| `hash` | `Option[HashValue]` | the [hash](11-store.md#identity) of a versioned record whose bytes a value record holds |
 | `held` | `bool` | the node is held beyond its dir's `keep` |
 | `content` | `Content` | `Inline(mem::Bytes)`, record bytes up to 1 KiB of a principal other than an agent or a child principal; `Value(pointer)`; `Blob { id: HashValue, size: u64 }`; `Dir { id: u64, declaration: mem::Bytes, digest: Option[HashValue], next: u64 }`, `next` being the number the next `Add` to a numbered dir names; `Stream { id: u64, declaration: mem::Bytes, next: u64, entries: u64, bytes: u64 }` |
 
@@ -212,10 +212,11 @@ A **log flush** writes one or more batches and makes them durable with a device 
 An **index flush** writes the index nodes changed since the previous one and a flush record. It starts when 8 MiB of log follow the latest flush record's replay position or the index nodes changed since take 8 MiB of memory, 30 s after the earliest log batch written since that record, under memory pressure of level 1 or more ([05-memory.md](05-memory.md#pressure)), and before power off and reboot ([08-scheduling.md](08-scheduling.md#power-off-and-reboot)); it never starts when the log has not grown. A log flush starts only when its batches leave at most 16 MiB of log after the latest durable flush record, and a transaction only when changed index nodes take less than 16 MiB of memory; each otherwise waits for the index flush in progress, so recovery from the latest durable flush record replays 16 MiB at most.
 
 1. Delete the branches whose expiry has passed, [thin](11-store.md#thinning), and visit what is [due](#the-catalog): remove expired nodes, drop the oldest entries of streams and forget request keys ([11-store.md](11-store.md#expectations-and-request-keys)).
-2. Apply the pending reference count changes.
-3. Write the dirty nodes of the trees of each branch changed since the previous flush. The branch's latest recorded commit becomes a **flush commit**, whose versioned tree its commit entry records and whose root hash is computed, reusing the digests of unchanged dirs. Write likewise the versioned tree of a head pinned since.
-4. Write the dirty nodes of the machine tree, then of the catalog and of the item table, and perform a log flush; the replay position is the next log batch.
-5. Write the flush record to ring slot (flush − 1) mod 64 and flush the device cache.
+2. Compute the [root hash](11-store.md#identity) of the latest recorded commit of each branch changed since the previous flush, reusing the digests of unchanged dirs and keeping those of the others in their entries.
+3. Apply the pending reference count changes.
+4. Write the dirty nodes of the trees of each of these branches. Its latest recorded commit becomes a **flush commit**, whose versioned tree and root hash its commit entry records. Write likewise the versioned tree of a head pinned since.
+5. Write the dirty nodes of the machine tree, then of the catalog and of the item table, and perform a log flush; the replay position is the next log batch.
+6. Write the flush record to ring slot (flush − 1) mod 64 and flush the device cache.
 
 A device failure at any step fails the index flush with `store.io` and leaves the store read-only. A commit other than a flush commit is read through the tree of the latest flush commit before it of its [line](11-store.md#lines) and the commit records written since, one flush interval at most. The flush record:
 

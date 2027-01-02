@@ -713,3 +713,39 @@ This chapter defines the features NaN OS requires of NaN beyond language 1 as th
 - **NaN OS requires:** each line of a space reaching the core under the header of the task logging it.
 - **Chapters:** [17](17-observability.md).
 - **Issue:** [nan-language/nan#336](https://github.com/nan-language/nan/issues/336).
+
+## N75
+
+**Linear Envs of bundles' components.**
+
+- **Language 1:** the Env of a component that a `nanos` bundle exports is not linear (NaN 27 §Entry).
+- **NaN OS requires:** the Env of a bundle's driver holding the windows, interrupt bindings and DMA rings of its device, as that of a driver of the kernel image does.
+- **Chapters:** [06](06-execution.md), [09](09-authority.md), [15](15-devices.md).
+- **Issue:** [nan-language/nan#375](https://github.com/nan-language/nan/issues/375).
+
+## N76
+
+**Devices of a space's instances.**
+
+- **Language 1:** nothing gives an isolated space the register windows, DMA buffers and interrupts of a PCI function (NaN 14 §Jobs).
+- **NaN OS requires:** a function's memory windows mapped into the space of the instance driving it, its DMA buffers among the space's frames, and its message-signalled interrupts ringing the space's doorbells, all ended with the instance.
+- **Chapters:** [04](04-kernel.md), [15](15-devices.md).
+- **Issue:** [nan-language/nan#376](https://github.com/nan-language/nan/issues/376).
+
+## N77
+
+**Compensations of a protocol's schema.**
+
+- **Language 1:** a protocol's operation names the one that undoes it, which its `sys::ProtocolSchema` does not hold (NaN 10 §Compensation, NaN 26 §Protocols).
+- **NaN OS requires:** for an operation, the one that undoes it and the values of its request and reply that the undoing call takes, in the schema of its protocol.
+- **Chapters:** [14](14-changes.md).
+- **Issue:** [nan-language/nan#377](https://github.com/nan-language/nan/issues/377).
+
+## N78
+
+**Classes of encoded calls.**
+
+- **Language 1:** the digest of a function that encodes a call to an operation does not state the operation's class (NaN 26 §Wire encoding).
+- **NaN OS requires:** a handler that sends another instance a call having the class of the call's operation, or a lower one its own limits clause states as a premise of the trust ledger.
+- **Chapters:** [14](14-changes.md).
+- **Issue:** [nan-language/nan#379](https://github.com/nan-language/nan/issues/379).

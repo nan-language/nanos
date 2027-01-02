@@ -49,6 +49,7 @@ These configuration records have the types their owning chapters define:
 | `/sys/config/clock` | `ClockConfig` | [20-base.md](20-base.md#clock) |
 | `/sys/config/console` | `ConsoleConfig` | [20-base.md](20-base.md#console) |
 | `/sys/config/devices` | `DevicesConfig`, the desired bindings | [15-devices.md](15-devices.md#the-device-manager) |
+| `/sys/config/devices.uart<n>` | `LineSettings` | [15-devices.md](15-devices.md#console) |
 | `/sys/config/infer` | `InferConfig` | [20-base.md](20-base.md#infer) |
 | `/sys/config/journal` | `JournalConfig` | [17-observability.md](17-observability.md#the-journal-and-its-streams) |
 | `/sys/config/link` | `LinkConfig` | [18-link.md](18-link.md#configuration) |

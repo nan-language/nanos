@@ -34,16 +34,16 @@ pub closed struct IrreversibleKinds derives Copy, Eq, Encode {
 ### Declared classes
 
 - Code: the reversibility field of a NaN digest ([NaN 10 §Reserved field](https://github.com/nan-language/nan/blob/main/docs/spec/10-effects-digests.md#reserved-field)) holds each function's class, joined over its calls as the other digest facts are (requires [N16](22-nan.md#n16)).
-- Primitives: std fixes the class of each target-dependent operation per target. On `x86_64-nanos`, store writes are `recorded`; `Clock`, `Random` and `Log` operations are `none`; `Egress` sends are `irreversible{emit}`; a `KeyUse` erase is `irreversible{erase}`; a send through a `Port[P]` has the class P declares for its operation; a message an instance sends itself, through `Cx.send`, `Cx.after` or its keyed tasks' outboxes, has the class its own protocol declares for that message's operation (requires [N16](22-nan.md#n16)).
+- Primitives: std fixes the class of each target-dependent operation per target. On `x86_64-nanos`, store writes are `recorded`; `Clock`, `Random` and `Log` operations are `none`; `Egress` sends are `irreversible{emit}`; a `KeyUse` erase is `irreversible{erase}`; a send through a `Port[P]` has the class P declares for its operation (requires [N78](22-nan.md#n78)); a message an instance sends itself, through `Cx.send`, `Cx.after` or its keyed tasks' outboxes, has the class its own protocol declares for that message's operation (requires [N16](22-nan.md#n16)).
 - Protocols: each protocol operation declares the greatest class its implementations reach; admission refuses an implementation whose digest exceeds it (requires [N4](22-nan.md#n4), [N16](22-nan.md#n16)).
 - Devices: each operation of a device protocol declares its class as a premise sealed by a `vendor.*` or `human.*` [principal](09-authority.md#principals) (requires [N15](22-nan.md#n15), [N16](22-nan.md#n16)).
-- Encapsulation: an operation declares a class lower than that of the operations it calls only as a premise sealed in the same way, stating that its own mechanism undoes their effects; the declaration is then a trust escape. The store's `commit` is `recorded` although it writes blocks through `Block.write`, which is `irreversible{erase}` (requires [N15](22-nan.md#n15), [N16](22-nan.md#n16)).
+- Encapsulation: an operation declares a class lower than that of the operations it calls only as a premise sealed in the same way, stating that its own mechanism undoes their effects; the declaration is then a trust escape. The store's `commit` is `recorded` although it writes blocks through `Block.write`, which is `irreversible{erase}` (requires [N15](22-nan.md#n15), [N16](22-nan.md#n16), [N78](22-nan.md#n78)).
 
 A declared class bounds every execution of an operation; a preview observes one execution, whose class may be lower (a store write that lands in an `ephemeral` dir is `none`). Admission records the declared class of every operation of a [bundle](10-code.md#artefacts-and-bundles) ([admission](10-code.md#admission)).
 
 ### Compensations
 
-A **compensation** is a sealed claim that an operation B of a protocol undoes an operation A of a protocol, with a pure function from A's request and reply to B's request (requires [N16](22-nan.md#n16)). Undo calls the compensations of delivered irreversible effects ([undo](#undo)).
+A **compensation** is a sealed claim that an operation B of a protocol undoes an operation A of a protocol, with a pure function from A's request and reply to B's request (requires [N16](22-nan.md#n16), [N77](22-nan.md#n77)). Undo calls the compensations of delivered irreversible effects ([undo](#undo)).
 
 ## Plans and steps
 
@@ -275,7 +275,7 @@ pub closed struct Costs derives Encode {
 - `faults`: traps and `Unhealthy` replies of forked runs, the report giving the trap kind and site or the reason.
 - `approvals`: the policy's `ask`, `notify` and `deny` decisions with the deciding rule, among them the rule of two ([rule of two](19-oversight.md#rule-of-two)).
 - `cuts`: each open [session](18-link.md#connections-and-sessions) whose transport a step can cut ([provisional commits](#provisional-commits)).
-- `costs`: the CPU time and energy of applying, estimated from the forked runs, the change of memory charged, and the store bytes written, history included.
+- `costs`: the CPU time and energy of applying, estimated from the [forked runs](#forked-runs); the change of what the instances' cells are charged, by the growth of a called instance's state and, for an activation, from the charge before it to the most its forked run's cell was charged, or to 0 for a `Stop`; and the store bytes written, history included.
 
 The link prints an effect set as records in field order: a `plan` summary, then `step`, `change`, `activation`, `widening`, `delivery`, `fault`, `approval`, `cut` and `cost` records, each element's first field being its record's subject and `cost` having none. A plan whose step 2 targets an instance step 1 reconfigures has two spans:
 

@@ -36,20 +36,24 @@ const SECTOR_BYTES: u64 = 512
 /// The keys of the keyed tasks timing each queue's request, the queue's number added; those turning its interrupts into completions add it to `INTERRUPTS`.
 const TIMING: u64 = 0x100
 
+/// The key of the keyed task following whether the device's link saves power.
+const LINKING: u64 = 0x200
+
 /// How long the device has to complete a request.
 const REQUEST_MS: u64 = 30_000
 
 contribute devices::drivers virtio_blk = devices::Registration(name: text::Fixed[20].of("virtio-blk"), matches: devices::matches(devices::DeviceMatch.PciDevice(vendor: 0x1AF4, device: 0x1042), rest: devices::DeviceMatch.None), class: devices::Class.Block, component: text::Fixed[48].of("drivers::virtio::Blk"), priority: 0)
 
-/// What the driver serves: `Block`'s operations, the completions of its queues, and the ends of their requests' time.
+/// What the driver serves: `Block`'s operations, the completions of its queues, the ends of their requests' time, and the changes of whether its link saves power.
 pub protocol BlkDevice {
-    pub fn info(unit: u16) -> devices::BlockInfo fails devices::DeviceError limits irreversible(emit, actuate, erase, spend)
-    pub fn read(unit: u16, block: u64, count: u32) -> Untrusted[mem::Bytes] fails devices::DeviceError limits irreversible(emit, actuate, erase, spend)
-    pub fn write(unit: u16, block: u64, data: mem::Bytes, fua: bool) fails devices::DeviceError limits irreversible(emit, actuate, erase, spend)
-    pub fn flush(unit: u16) fails devices::DeviceError limits irreversible(emit, actuate, erase, spend)
-    pub fn discard_blocks(unit: u16, block: u64, count: u32) fails devices::DeviceError limits irreversible(emit, actuate, erase, spend)
-    fn completed(queue: u16) limits irreversible(emit, actuate, erase, spend)
-    fn expired(queue: u16, handed: u64) limits irreversible(emit, actuate, erase, spend)
+    pub fn info(unit: u16) -> devices::BlockInfo fails devices::DeviceError limits traceless
+    pub fn read(unit: u16, block: u64, count: u32) -> Untrusted[mem::Bytes] fails devices::DeviceError limits traceless
+    pub fn write(unit: u16, block: u64, data: mem::Bytes, fua: bool) fails devices::DeviceError limits irreversible(erase)
+    pub fn flush(unit: u16) fails devices::DeviceError limits traceless
+    pub fn discard_blocks(unit: u16, block: u64, count: u32) fails devices::DeviceError limits irreversible(erase)
+    fn completed(queue: u16) limits traceless
+    fn expired(queue: u16, handed: u64) limits traceless
+    fn relinked() limits traceless
 } BlkDevice
 
 /// The device-specific configuration: the capacity in sectors, the block size when offered, and the count of queues when several are offered.
@@ -84,7 +88,7 @@ pub open linear struct Lane derives Send {
     signal: mem::Shared[hw::Signal[Unit]]
 } Lane
 
-/// The driver's Env: the unit's geometry, the features it accepted, its function, its common configuration, its queues, the CPU each handler runs on, its clock, its alarm, the meter its transfers are charged through, the device's counts and its cell.
+/// The driver's Env: the unit's geometry, the features it accepted, its function, its common configuration, its queues, the CPU each handler runs on, its clock, its alarm, the meter its transfers are charged through, the device's counts, whether its link saves power, and its cell.
 pub open linear struct BlkEnv derives Send {
     info: devices::BlockInfo
     features: u32
@@ -96,6 +100,7 @@ pub open linear struct BlkEnv derives Send {
     alarm: devices::Alarm
     meter: os::Meter
     tally: devices::Tally
+    link: devices::LinkPower
     alloc: mem::Alloc
 } BlkEnv
 
@@ -141,7 +146,7 @@ pub fn BlkEnv.of(
     meter: os::Meter,
     alloc: mem::Alloc,
     ) -> Result[BlkEnv, devices::Code] {
-    let devices::Attached(function: function, space: space, external: external, tally: tally) = attached
+    let devices::Attached(function: function, space: space, external: external, tally: tally, link: link) = attached
     var held = function
     let Some(found) = located(held, kind: BLOCK_TYPE) else {
         release(take held, common: None, notify: None, queue: None)
@@ -183,7 +188,7 @@ pub fn BlkEnv.of(
     var lanes = mem::List[Lane].empty(alloc)
     var refusal = devices::Code.Unhealthy
     for index in 0..<wanted {
-        match lane_of(mut held, common: mut regs, found, index: u16.fit(index), space, external, tally, heap, alloc) {
+        match lane_of(mut held, common: mut regs, found, index: u16.fit(index), cpu: vectors::cpu_of(index, count: wanted), space, external, tally, heap, alloc) {
             Ok(lane) => mut lanes.push(take lane)
             Err(code) => {
                 refusal = code
@@ -200,15 +205,16 @@ pub fn BlkEnv.of(
     }
     ready(mut regs)
     let info = devices::BlockInfo(units: 1, block_bytes: block_bytes, blocks: sectors * SECTOR_BYTES / u64.widen(block_bytes), max_transfer_bytes: TRANSFER_BYTES, zone_blocks: 0, cache: (accepted & FLUSH) != 0, fua: false, discards: false, read_only: (accepted & READ_ONLY) != 0, storage: os::Storage.Virtual)
-    return Ok(BlkEnv(info: info, features: accepted, function: take held, common: take regs, lanes: take lanes, here: hw::PerCpu.of(init: fn(cpu: u32) => cpu, alloc), clock: clock, alarm: take alarm, meter: meter, tally: take tally, alloc: alloc))
+    return Ok(BlkEnv(info: info, features: accepted, function: take held, common: take regs, lanes: take lanes, here: hw::PerCpu.of(init: fn(cpu: u32) => cpu, alloc), clock: clock, alarm: take alarm, meter: meter, tally: take tally, link: take link, alloc: alloc))
 } BlkEnv.of
 
-/// Queue `index` enabled with its buffers in `space`, those of its requests mapped only while each is on the device when it is `external`, and an interrupt on CPU `index`; the code of its failure, nothing enabled, when the device has no such queue, or no vector or doorbell for it.
+/// Queue `index` enabled with its buffers in `space`, those of its requests mapped only while each is on the device when it is `external`, and an interrupt on CPU `cpu`, or on the one its tally places it on when that is `None`; the code of its failure, nothing enabled, when the device has no such queue, or no vector or doorbell for it.
 fn lane_of(
     mut function: hw::PciFunction,
     mut common: hw::Mmio[Common],
     found: Places,
     index: u16,
+    cpu: Option[u32],
     space: hw::IoSpace,
     external: bool,
     tally: devices::Tally,
@@ -219,7 +225,7 @@ fn lane_of(
         return Err(devices::Code.Unhealthy)
     }
     let signal = mem::Shared.of(hw::Signal[Unit].empty(), alloc)
-    let irq = match vectors::vector_of(mut function, index, cpu: u32.widen(index), signal, tally) {
+    let irq = match vectors::vector_of(mut function, index, cpu, signal, tally) {
         Ok(shared) => shared
         Err(code) => return Err(code)
     }
@@ -240,7 +246,7 @@ fn lane_of(
 
 /// Resets the device, then releases the interrupts, the windows and the buffers, and hands the function back.
 pub fn BlkEnv.abandon(take self) {
-    let BlkEnv(info: _, features: _, function: function, common: common, lanes: lanes, here: _, clock: _, alarm: _, meter: _, tally: _, alloc: _) = self
+    let BlkEnv(info: _, features: _, function: function, common: common, lanes: lanes, here: _, clock: _, alarm: _, meter: _, tally: _, link: _, alloc: _) = self
     var regs = common
     reset(mut regs)
     for lane in take lanes {
@@ -272,7 +278,7 @@ fn BlkEnv.restart(mut self) -> bool {
 } BlkEnv.restart
 
 /// Empties the queue's ring and enables it as queue `index` again, the request it held ended.
-fn Lane.rearm(mut self, mut common: hw::Mmio[Common], index: u16) {
+fn Lane.rearm(mut self, mut common: hw::Mmio[Common], index: u16) limits traceless {
     mut self.complete()
     mut self.queue.write_release(Queue.avail_index, value: 0)
     mut self.queue.write_release(Queue.used_index, value: 0)
@@ -297,7 +303,7 @@ pub fn Blk.start(mut env: BlkEnv) -> Blk {
     return Blk(tracks: take tracks, lost: false)
 } Blk.start
 
-/// Once started, turns each queue's interrupts into its completions.
+/// Once started, turns each queue's interrupts into its completions, and has the device's link save power as `devices` says.
 pub fn Blk.resume(mut self, reason: sys::ResumeReason, mut env: BlkEnv, mut cx: sys::Cx[BlkDevice]) {
     let clock = env.clock
     for index in 0..<env.lanes.len() {
@@ -309,6 +315,13 @@ pub fn Blk.resume(mut self, reason: sys::ResumeReason, mut env: BlkEnv, mut cx: 
             })
         })
     }
+    links::apply(env.link, function: mut env.function)
+    let link = env.link.share()
+    mut cx.spawn(key: LINKING, run: fn[take link](out: sys::Outbox[BlkDevice]) fails task::Cancelled uses wait limits stack 8_192 {
+        try await links::follow(link, post: fn() -> bool fails task::Cancelled uses wait {
+            return (attempt await out.relinked()).is_ok()
+        })
+    })
 } Blk.resume
 
 pub fn Blk.info(mut self, take unit: u16, mut env: BlkEnv, mut cx: sys::Cx[BlkDevice]) -> devices::BlockInfo fails devices::DeviceError {
@@ -396,8 +409,13 @@ fn Blk.queue_request(
     mut self.submit(lane, mut env, mut cx)
 } Blk.queue_request
 
+/// Has the device's link save power while it is idle or not, as `devices` now says.
+fn Blk.relinked(mut self, mut env: BlkEnv, mut cx: sys::Cx[BlkDevice]) {
+    links::apply(env.link, function: mut env.function)
+} Blk.relinked
+
 /// Answers the request queue `queue` completed, then hands it its next; raises the alarm instead when the queue's interrupt storms.
-fn Blk.completed(mut self, take queue: u16, mut env: BlkEnv, mut cx: sys::Cx[BlkDevice]) {
+fn Blk.completed(mut self, take queue: u16, mut env: BlkEnv, mut cx: sys::Cx[BlkDevice]) limits traceless {
     let lane = usize.widen(queue)
     if lane >= self.tracks.len() {
         return
@@ -537,7 +555,7 @@ fn Blk.submit(mut self, lane: usize, mut env: BlkEnv, mut cx: sys::Cx[BlkDevice]
 } Blk.submit
 
 /// Hands the device a request of `shape` on this queue: its header, the data it moves, then its status byte; the available index after it.
-fn Lane.hand(mut self, shape: Shape, take data: Option[mem::Bytes], index: u16) -> u16 {
+fn Lane.hand(mut self, shape: Shape, take data: Option[mem::Bytes], index: u16) -> u16 limits traceless {
     mut self.header.submit()
     mut self.segments.submit()
     match data {
@@ -595,7 +613,7 @@ fn outcome(status: u8) -> Result[Unit, devices::DeviceError] {
 } outcome
 
 /// What a read of `count` blocks on queue `lane` whose device wrote `status` ends with: the blocks it moved.
-fn read_outcome(status: u8, mut env: BlkEnv, lane: usize, count: u32) -> Result[Untrusted[mem::Bytes], devices::DeviceError] {
+fn read_outcome(status: u8, mut env: BlkEnv, lane: usize, count: u32) -> Result[Untrusted[mem::Bytes], devices::DeviceError] limits traceless {
     let Ok(_) = outcome(status) else {
         return Err(devices::DeviceError.Io)
     }

@@ -80,9 +80,9 @@ NaN's runtime owns each CPU's interface to its interrupt controller: the local A
 | timer, IPIs, spurious | the runtime's | the virtual timer, the SGIs | NaN's runtime |
 | devices | every other vector from 32 | every other interrupt from 32, and LPIs | the core's `irq` |
 
-- `irq` allocates each device vector that `devices` requests ([interrupts and polling](15-devices.md#interrupts-and-polling)) on one CPU (requires [N21](22-nan.md#n21)): the CPU named for a per-CPU queue, or else the CPU of the device's NUMA node holding the fewest device vectors.
+- `irq` allocates each device vector that `devices` requests ([interrupts and polling](15-devices.md#interrupts-and-polling)) on one CPU (requires [N21](22-nan.md#n21)): the CPU named for a per-CPU queue, or else the CPU of the device's NUMA node holding the fewest device vectors. A PCI function lies on the node of its root bridge's proximity domain (`_PXM`); a device whose node is unknown or holds no CPU takes the CPU holding the fewest of all. The line of a platform device interrupts the boot CPU.
 - It programs the source: an I/O APIC redirection entry, an MSI or MSI-X message, a GICv3 route or an ITS mapping.
-- A driver in an isolated space receives only message-signalled interrupts: the core's interrupt fn rings the driver's doorbell from `routes` and completes the interrupt (requires [N23](22-nan.md#n23), [N54](22-nan.md#n54)).
+- A driver in an isolated space receives only message-signalled interrupts: the core's interrupt fn rings the driver's doorbell from `routes` and completes the interrupt (requires [N23](22-nan.md#n23), [N54](22-nan.md#n54), [N76](22-nan.md#n76)).
 
 An interrupt costs one seam entry; an idle device costs nothing.
 
@@ -108,7 +108,7 @@ A **space** is an address space: the **shared space**, whose code runs in ring 0
 
 - An isolated space has a root of its own, mapping only its user window and the entry trampoline ([split tables](#split-tables)).
 - The **user window** starts at B, the first 512 GiB boundary above the highest physical address the shared space maps, and ends at 2^47 on x86_64 and at 2^48 on AArch64. A machine whose B lies above 2^46 lacks `user-mode`.
-- The window holds the code areas of the space's bundles (user, read-execute or read-only), its domains' chunks ([mappings](05-memory.md#mappings)), mapped blobs (read-only), its doorbell frame, the frames of its [channels](07-communication.md#isolated-transport) and the MMIO windows of its drivers (uncached). Nothing in it is both writable and executable.
+- The window holds the code areas of the space's bundles (user, read-execute or read-only), its domains' chunks ([mappings](05-memory.md#mappings)), mapped blobs (read-only), its doorbell frame, the frames of its [channels](07-communication.md#isolated-transport) and the MMIO windows of its drivers (uncached) (requires [N76](22-nan.md#n76)). Nothing in it is both writable and executable.
 - The shared space uses PCID 0, ASID 0 on AArch64. Each CPU gives tags 1 to 63 to the isolated spaces it ran most recently, and reassigns the least recently used tag after invalidating its translations (requires [N61](22-nan.md#n61)). On a machine without `pcid`, every switch between spaces flushes the CPU's non-global translations.
 
 ### Split tables
@@ -137,7 +137,7 @@ Code of an isolated space runs on **space threads**: kernel threads that `sched`
 
 - A space thread leaves user mode by the system call seam, an exception or an interrupt, whose landing fns are those of `entry` ([NaN 24 §User exceptions and syscalls](https://github.com/nan-language/nan/blob/main/docs/spec/24-kernel.md#user-exceptions-and-syscalls)). A timer interrupt preempts a space thread as it preempts a task.
 - While a space thread runs user code, the core denies user mode the time-stamp counter (CR4.TSD) or the generic counter (CNTKCTL_EL1) (requires [N11](22-nan.md#n11)), so user code reads time only through `now`, at its clock's [resolution](08-scheduling.md#resolution).
-- Each space has a **doorbell frame**, shared with the core, holding one bit per doorbell of the space, at most 32,768: the core sets a bit when its doorbell rings, and the runtime clears it. The core gives a doorbell to each side of a channel the space holds and to each vector of the space's drivers (requires [N59](22-nan.md#n59)).
+- Each space has a **doorbell frame**, shared with the core, holding one bit per doorbell of the space, at most 32,768: the core sets a bit when its doorbell rings, and the runtime clears it. The core gives a doorbell to each side of a channel the space holds and to each vector of the space's drivers (requires [N59](22-nan.md#n59), [N76](22-nan.md#n76)).
 - A **handle** is a capability of an instance of the space, named by its slot in the space's handle table, which the core keeps (requires [N27](22-nan.md#n27), [N54](22-nan.md#n54)).
 - Every exception raised in user mode is an [integrity fault](#integrity-faults).
 

@@ -28,7 +28,8 @@ pkg fn Store.hash_in[D: disk::Device](
     let Content.Dir(id: id, declaration: declaration, digest: _, next: _) = entry.content else {
         fail StoreError.Corrupt
     }
-    let digest = try await mut self.digest_in(device, snapshot, dir: id, tree, alloc)
+    var digested = mem::List[Digested].empty(alloc)
+    let digest = try await mut self.digest_in(device, snapshot, dir: id, tree, mut digested, alloc)
     return dir_hash(declaration.view(), digest, alloc)
 } Store.hash_in
 
@@ -63,13 +64,16 @@ pkg fn Store.known_hash[D: disk::Device](
     }
     let type = try await mut self.type_of(device, id: entry.type, alloc)
     let record = try await mut self.record_bytes(device, entry, alloc)
-    return Some(record_hash(type, value: record.view(), alloc))
+    return Some(record_hash(type, stored: record.view(), secret: entry.secret != 0, alloc))
 } Store.known_hash
 
-/// The hash of a record of type `type` whose value is `value`.
-pkg fn record_hash(type: TypeRef, value: Slice[u8], alloc: mem::Alloc) -> ident::HashValue {
+/// The hash of a record of type `type` whose stored bytes are `stored`: for a secret record, of these alone.
+pkg fn record_hash(type: TypeRef, stored: Slice[u8], secret: bool, alloc: mem::Alloc) -> ident::HashValue {
+    if secret {
+        return ident::HashValue.of_object(ident::Kind.Secret, bytes: stored)
+    }
     var bytes = copied_bytes(type.schema.bytes.view(), alloc)
-    mut bytes.append(value)
+    mut bytes.append(stored)
     return ident::HashValue.of_object(ident::Kind.Record, bytes: bytes.view())
 } record_hash
 
@@ -80,36 +84,91 @@ fn dir_hash(declaration: Slice[u8], digest: ident::HashValue, alloc: mem::Alloc)
     return ident::HashValue.of_object(ident::Kind.Dir, bytes: bytes.view())
 } dir_hash
 
-/// A dir whose entry digest is being computed: its children read through the snapshot, the next to hash, the entry hashes of those hashed, and its declaration.
+/// A dir whose entry digest is being computed: the children read last and the next of them to hash, the key the rest are read from, `None` once all are read, the runs of the children hashed, and its declaration.
 struct Digesting {
+    dir: u64
     children: mem::List[Child]
     next: usize
-    level: mem::List[ident::HashValue]
+    rest: Option[mem::Bytes]
+    runs: Runs
     declaration: mem::Bytes
 } Digesting
 
-/// The entry digest of dir `dir` of `tree` read through `snapshot`: its entry hashes in name order, cut into runs after each hash whose last byte is below 16 and after the last, level by level until one remains. A child dir whose entry holds no digest has its own computed first, the dirs under way waiting on a stack.
+fn Digesting.of(dir: u64, take declaration: mem::Bytes, alloc: mem::Alloc) -> Digesting {
+    return Digesting(dir: dir, children: mem::List.empty(alloc), next: 0, rest: Some(dir_prefix(dir, alloc)), runs: Runs.empty(alloc), declaration: take declaration)
+} Digesting.of
+
+/// The child dir `name` of dir `dir`, whose entry digest was computed.
+pkg struct Digested {
+    dir: u64
+    name: mem::Bytes
+    digest: ident::HashValue
+} Digested
+
+/// Hashes cut into the runs of one level: those of the run being filled, and the hashes of the runs cut.
+struct Runs {
+    run: mem::Bytes
+    level: mem::List[ident::HashValue]
+} Runs
+
+fn Runs.empty(alloc: mem::Alloc) -> Runs = Runs(run: mem::Bytes.empty(alloc), level: mem::List.empty(alloc))
+
+/// Adds `hash` to the run being filled, which a hash whose last byte is below 16 ends.
+fn Runs.add(mut self, hash: ident::HashValue) {
+    mut self.run.append(hash.bytes.view())
+    if hash.bytes[32] < 16 {
+        mut self.cut()
+    }
+} Runs.add
+
+/// Ends the run being filled, when it holds a hash.
+fn Runs.cut(mut self) {
+    if self.run.len() > 0 {
+        mut self.level.push(ident::HashValue.of_object(ident::Kind.Run, bytes: self.run.view()))
+        mut self.run.truncate(0)
+    }
+} Runs.cut
+
+/// The digest of the hashes added: the hash of an empty run when there are none, else the runs cut level by level until one remains.
+fn Runs.digest(mut self, alloc: mem::Alloc) -> ident::HashValue {
+    mut self.cut()
+    if self.level.len() == 0 {
+        return ident::HashValue.of_object(ident::Kind.Run, bytes: b"")
+    }
+    while self.level.len() > 1 {
+        var above = Runs.empty(alloc)
+        for hash in self.level {
+            mut above.add(hash)
+        }
+        mut above.cut()
+        self.level = above.level
+    }
+    return self.level[0]
+} Runs.digest
+
+/// The entry digest of dir `dir` of `tree` read through `snapshot`: its entry hashes in name order, cut into runs after each hash whose last byte is below 16 and after the last, level by level until one remains. A child dir whose entry holds no digest is digested first and added to `digested`, the dirs under way waiting on a stack.
 pkg fn Store.digest_in[D: disk::Device](
     mut self,
     device: D,
     snapshot: Snapshot,
     dir: u64,
     tree: u8,
+    mut digested: mem::List[Digested],
     alloc: mem::Alloc,
     ) -> ident::HashValue fails StoreError uses wait {
     var stack = mem::List[Digesting].empty(alloc)
-    mut stack.push(Digesting(children: try await mut self.snapshot_children(device, snapshot, dir, alloc), next: 0, level: mem::List.empty(alloc), declaration: mem::Bytes.empty(alloc)))
+    mut stack.push(Digesting.of(dir, declaration: mem::Bytes.empty(alloc), alloc))
     loop {
         let Some(top) = mut stack.pop() else {
             fail StoreError.Corrupt
         }
         var digesting = top
+        try await mut self.read_on(device, snapshot, tree, mut digesting, alloc)
         if digesting.next < digesting.children.len() {
             let child = digesting.children[digesting.next]
-            let found = try await mut self.known_hash(device, entry: child.entry, tree, alloc)
-            match found {
+            match try await mut self.known_hash(device, entry: child.entry, tree, alloc) {
                 Some(hash) => {
-                    mut digesting.level.push(entry_hash(child.name.view(), kind: child.entry.kind, hash, alloc))
+                    mut digesting.runs.add(entry_hash(child.name.view(), kind: child.entry.kind, hash, alloc))
                     digesting.next += 1
                     mut stack.push(take digesting)
                 }
@@ -117,24 +176,50 @@ pkg fn Store.digest_in[D: disk::Device](
                     let Content.Dir(id: id, declaration: declaration, digest: _, next: _) = child.entry.content else {
                         fail StoreError.Corrupt
                     }
-                    let nested = Digesting(children: try await mut self.snapshot_children(device, snapshot, dir: id, alloc), next: 0, level: mem::List.empty(alloc), declaration: copied_bytes(declaration.view(), alloc))
+                    let nested = Digesting.of(id, declaration: copied_bytes(declaration.view(), alloc), alloc)
                     mut stack.push(take digesting)
                     mut stack.push(take nested)
                 }
             }
             continue
         }
-        let digest = digest_of(digesting.level.view(), alloc)
+        let digest = mut digesting.runs.digest(alloc)
         let Some(above) = mut stack.pop() else {
             return digest
         }
         var parent = above
         let child = parent.children[parent.next]
-        mut parent.level.push(entry_hash(child.name.view(), kind: child.entry.kind, hash: dir_hash(digesting.declaration.view(), digest, alloc), alloc))
+        mut parent.runs.add(entry_hash(child.name.view(), kind: child.entry.kind, hash: dir_hash(digesting.declaration.view(), digest, alloc), alloc))
+        mut digested.push(Digested(dir: parent.dir, name: copied_bytes(child.name.view(), alloc), digest: digest))
         parent.next += 1
         mut stack.push(take parent)
     }
 } Store.digest_in
+
+/// Reads the next children of `digesting`, a page at a time, once those read are hashed.
+fn Store.read_on[D: disk::Device](
+    mut self,
+    device: D,
+    snapshot: Snapshot,
+    tree: u8,
+    mut digesting: Digesting,
+    alloc: mem::Alloc,
+    ) fails StoreError uses wait {
+    if digesting.next < digesting.children.len() {
+        return
+    }
+    let Some(low) = mut digesting.rest.extract() else {
+        return
+    }
+    var window = Window.of(ChildDir(tree: tree, dir: digesting.dir), alloc)
+    window.low = low
+    let children = try await mut self.children_in(device, snapshot, window, limit: LEAVES_AT_ONCE, now_ns: 0, alloc)
+    if children.len() == LEAVES_AT_ONCE {
+        digesting.rest = Some(key_after(entry_key(digesting.dir, name: children[children.len() - 1].name.view(), alloc).view(), alloc))
+    }
+    digesting.children = children
+    digesting.next = 0
+} Store.read_on
 
 /// The entry hash of a child named `name` of kind `kind` and hash `hash`.
 fn entry_hash(name: Slice[u8], kind: u8, hash: ident::HashValue, alloc: mem::Alloc) -> ident::HashValue {
@@ -144,29 +229,31 @@ fn entry_hash(name: Slice[u8], kind: u8, hash: ident::HashValue, alloc: mem::All
     return ident::HashValue.of_object(ident::Kind.Entry, bytes: bytes.view())
 } entry_hash
 
-/// The entry digest of the entry hashes `level`: the hash of an empty run when there are none, else the runs cut level by level until one remains.
-fn digest_of(level: Slice[ident::HashValue], alloc: mem::Alloc) -> ident::HashValue {
-    if level.len() == 0 {
-        return ident::HashValue.of_object(ident::Kind.Run, bytes: b"")
-    }
-    var hashes = runs_of_level(level, alloc)
-    loop {
-        if hashes.len() == 1 {
-            return hashes[0]
+/// Computes the entry digests that the dirs of each head with a recorded commit due lack, which their entries then hold, and gives the root hash of each such commit: the hash of a dir of empty declaration holding only its `data` and `sys`.
+pkg fn Store.digest_heads[D: disk::Device](mut self, device: D, alloc: mem::Alloc) -> mem::Map[u64, ident::HashValue] fails StoreError uses wait {
+    let declaration = wire_of(Declaration.Dir(DirDecl(element: None, ephemeral: false, secret: false, numbered: false, keep: None)), alloc)
+    var roots = mem::Map[u64, ident::HashValue].empty(alloc)
+    for at in 0..<self.heads.len() {
+        if self.heads[at].due == 0 {
+            continue
         }
-        hashes = runs_of_level(hashes.view(), alloc)
+        let view = self.view_of(head: at, tree: TREE_VERSIONED, alloc)
+        var digested = mem::List[Digested].empty(alloc)
+        let digest = try await mut self.digest_in(device, snapshot: view, dir: TOP_DIR, tree: TREE_VERSIONED, mut digested, alloc)
+        for found in take digested {
+            let Digested(dir: dir, name: name, digest: computed) = found
+            let place = Place(head: at, tree: TREE_VERSIONED, dir: dir, name: take name)
+            let Some(held) = try await mut self.entry_at(device, place, alloc) else {
+                fail StoreError.Corrupt
+            }
+            var entry = held
+            entry.content = redigested(take entry.content, digest: Some(computed))
+            discard try await mut self.put_entry(device, place, entry: Some(take entry), alloc)
+        }
+        discard mut roots.insert(self.heads[at].due, value: dir_hash(declaration.view(), digest, alloc))
     }
-} digest_of
-
-/// The root hash of the head of the branch at `head`: the hash of a dir of empty declaration holding only its `data` and `sys`.
-pub fn Store.root_hash[D: disk::Device](mut self, device: D, branch: Str, alloc: mem::Alloc) -> ident::HashValue fails StoreError uses wait {
-    let head = try self.head_named(branch)
-    let view = self.view_of(head, tree: TREE_VERSIONED, alloc)
-    let digest = try await mut self.digest_in(device, snapshot: view, dir: TOP_DIR, tree: TREE_VERSIONED, alloc)
-    var bytes = wire_of(Declaration.Dir(DirDecl(element: None, ephemeral: false, secret: false, numbered: false, keep: None)), alloc)
-    mut bytes.append(digest.bytes.view())
-    return ident::HashValue.of_object(ident::Kind.Dir, bytes: bytes.view())
-} Store.root_hash
+    return roots
+} Store.digest_heads
 
 /// The wire bytes of the record of `entry`, held inline or in a value record.
 pkg fn Store.record_bytes[D: disk::Device](mut self, device: D, entry: NodeEntry, alloc: mem::Alloc) -> mem::Bytes fails StoreError uses wait {
@@ -190,20 +277,6 @@ fn Store.value_bytes[D: disk::Device](mut self, device: D, pointer: Slice[u8], a
     let record = try await mut self.record_at(device, address: entry.address, pointer: named, alloc)
     return accepted_bytes(record.payload.view(), alloc)
 } Store.value_bytes
-
-/// The hashes of one level of runs: each run of hashes, cut after each hash whose last byte is below 16 and after the last, hashed as `run`, a line feed and its hashes.
-fn runs_of_level(hashes: Slice[ident::HashValue], alloc: mem::Alloc) -> mem::List[ident::HashValue] {
-    var level = mem::List[ident::HashValue].empty(alloc)
-    var run = mem::Bytes.empty(alloc)
-    for at in 0..<hashes.len() {
-        mut run.append(hashes[at].bytes.view())
-        if hashes[at].bytes[32] < 16 or at + 1 == hashes.len() {
-            mut level.push(ident::HashValue.of_object(ident::Kind.Run, bytes: run.view()))
-            mut run.truncate(0)
-        }
-    }
-    return level
-} runs_of_level
 
 /// The text a name's bytes spell, empty when they are not UTF-8.
 fn text_of(name: Slice[u8], alloc: mem::Alloc) -> text::String {

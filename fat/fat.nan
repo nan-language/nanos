@@ -1,37 +1,37 @@
-//! The `fat` component: the boot volume through the `boot-volume` role, its requests served one at a time by a keyed task holding the mounted volume, a file whose extent it gave held in use. Each operation reaches the volume's device, so it declares the class NaN gives a register access.
+//! The `fat` component: the boot volume through the `boot-volume` role, its requests served one at a time by a keyed task holding the mounted volume, a file whose extent it gave held in use.
 
-/// The keys of the keyed tasks: the mount, and the one serving the request under way.
-const MOUNTING: u64 = 1
-
-const SERVING: u64 = 2
+/// The key of the keyed task holding the volume.
+const SERVING: u64 = 1
 
 /// What `fat` serves: `devices::Fat`'s operations, and the messages its keyed tasks post.
 pub protocol FatFiles {
-    pub fn list(path: text::String) -> mem::List[devices::FatEntry] fails devices::FatError limits irreversible(emit, actuate, erase, spend)
-    pub fn read(path: text::String, offset: u64, count: u32) -> Untrusted[mem::Bytes] fails devices::FatError limits irreversible(emit, actuate, erase, spend)
-    pub fn write(path: text::String, data: mem::Bytes) fails devices::FatError limits irreversible(emit, actuate, erase, spend)
-    pub fn overwrite(path: text::String, offset: u64, data: mem::Bytes) fails devices::FatError limits irreversible(emit, actuate, erase, spend)
-    pub fn remove(path: text::String) fails devices::FatError limits irreversible(emit, actuate, erase, spend)
-    pub fn allocate(path: text::String, bytes: u64) fails devices::FatError limits irreversible(emit, actuate, erase, spend)
-    pub fn extent(path: text::String) -> devices::Extent fails devices::FatError limits irreversible(emit, actuate, erase, spend)
-    pub fn free() -> u64 fails devices::FatError limits irreversible(emit, actuate, erase, spend)
-    fn mounted(volume: Option[Volume]) limits irreversible(emit, actuate, erase, spend)
-    fn served(request: u64, reply: mem::Bytes, volume: Volume, held: Option[text::String]) limits irreversible(emit, actuate, erase, spend)
+    pub fn list(path: text::String) -> mem::List[devices::FatEntry] fails devices::FatError limits traceless
+    pub fn read(path: text::String, offset: u64, count: u32) -> Untrusted[mem::Bytes] fails devices::FatError limits traceless
+    pub fn write(path: text::String, data: mem::Bytes) fails devices::FatError limits irreversible(erase)
+    pub fn overwrite(path: text::String, offset: u64, data: mem::Bytes) fails devices::FatError limits irreversible(erase)
+    pub fn remove(path: text::String) fails devices::FatError limits irreversible(erase)
+    pub fn allocate(path: text::String, bytes: u64) fails devices::FatError limits irreversible(erase)
+    pub fn extent(path: text::String) -> devices::Extent fails devices::FatError limits traceless
+    pub fn free() -> u64 fails devices::FatError limits traceless
+    fn mounted(bad: bool) limits traceless
+    fn served(request: Option[u64], reply: mem::Bytes, held: Option[text::String]) limits traceless
 } FatFiles
 
 /// The bytes the calls to the volume draw at most at once.
 const CALL_BYTES: usize = 1_048_576
 
-/// The Env of `fat`: the port of the `boot-volume` role, its cell, and the cell its calls to the volume draw through, whose chunks never hold the cache's blocks.
+/// The Env of `fat`: the port of the `boot-volume` role, its cell, the cell its calls to the volume draw through, whose chunks never hold the cache's blocks, and the channel of the jobs handed to the keyed task holding the volume, whose receiver that task takes as it starts.
 pub closed linear struct Env {
     pub volume: os::Port[devices::Block]
     pub alloc: mem::Alloc
     pub calls: mem::Budget
+    pub jobs: task::Sender[Queued]
+    pub handed: Option[task::Receiver[Queued]]
 } Env
 
 impl Env: nanos::Environment
 
-/// A request waiting for the volume.
+/// What is done on the volume: a request, or the drop of its cache.
 pub closed enum Job derives Encode {
     List(path: text::String)
     Read(path: text::String, offset: u64, count: u32)
@@ -41,16 +41,17 @@ pub closed enum Job derives Encode {
     Allocate(path: text::String, bytes: u64)
     Extent(path: text::String)
     Free
+    DropCache
 } Job
 
+/// A job waiting for the volume, with the request it answers.
 pub closed struct Queued derives Encode {
-    pub request: u64
+    pub request: Option[u64]
     pub job: Job
 } Queued
 
-/// The state of `fat`: the mounted volume while no request holds it, the requests waiting, whether one is under way, whether the volume failed validation, and the paths of the files held in use.
+/// The state of `fat`: the jobs waiting, whether the mount or one is under way, whether the volume failed validation, and the paths of the files held in use.
 pub closed struct Files derives Encode {
-    pub volume: Option[Volume]
     pub queued: mem::List[Queued]
     pub serving: bool
     pub bad: bool
@@ -60,6 +61,8 @@ pub closed struct Files derives Encode {
 impl Files: sys::Component[Env, FatFiles]
 
 impl Files: sys::Resume[Env, FatFiles]
+
+impl Files: sys::Pressure[Env, FatFiles]
 
 /// The storage behind the `boot-volume` role's port, its unit 0.
 pub closed struct Wired derives Copy {
@@ -74,11 +77,12 @@ pub fn Env.build(take world: nanos::World) -> Env fails nanos::CapError {
     let Some(port) = os::Port[devices::Block].of(handle) else {
         fail nanos::CapError.Missing
     }
-    return Env(volume: port, alloc: world.alloc, calls: world.alloc.split(CALL_BYTES))
+    let task::Channel(sender: jobs, receiver: handed) = task::Channel[Queued].bounded(1, alloc: world.alloc)
+    return Env(volume: port, alloc: world.alloc, calls: world.alloc.split(CALL_BYTES), jobs: take jobs, handed: Some(take handed))
 } Env.build
 
 pub fn Env.abandon(take self) {
-    let Env(volume: _, alloc: _, calls: calls) = self
+    let Env(volume: _, alloc: _, calls: calls, jobs: _, handed: _) = self
     take calls.close()
 } Env.abandon
 
@@ -124,28 +128,62 @@ pub fn Wired.flush(self, alloc: mem::Alloc) fails Failure uses wait {
     }
 } Wired.flush
 
-pub fn Files.start(mut env: Env) -> Files = Files(volume: None, queued: mem::List.empty(env.alloc), serving: true, bad: false, in_use: mem::List.empty(env.alloc))
+pub fn Files.start(mut env: Env) -> Files = Files(queued: mem::List.empty(env.alloc), serving: true, bad: false, in_use: mem::List.empty(env.alloc))
 
-/// Once started, mounts the volume: validates its geometry and frees the clusters no entry reaches.
+/// Once started, has a keyed task mount the volume, which validates its geometry and frees the clusters no entry reaches, then serve the jobs it is handed.
 pub fn Files.resume(mut self, reason: sys::ResumeReason, mut env: Env, mut cx: sys::Cx[FatFiles]) {
+    let Some(handed) = mut env.handed.extract() else {
+        return
+    }
     let disk = Wired(disk: env.volume, calls: env.calls.alloc())
     let alloc = env.alloc
-    mut cx.spawn(key: MOUNTING, run: fn(out: sys::Outbox[FatFiles]) fails task::Cancelled uses wait limits stack 32_768 {
+    mut cx.spawn(key: SERVING, run: fn[take handed](out: sys::Outbox[FatFiles]) fails task::Cancelled uses wait limits stack 32_768 {
+        var jobs = handed
         let mounted = match first attempt await mount(disk, alloc) {
             Ok(volume) => Some(take volume)
             Err(Failure.Cancelled(cancelled)) => fail cancelled
             Err(_) => None
         }
-        discard attempt await out.mounted(volume: take mounted)
+        discard attempt await out.mounted(bad: mounted.is_none())
+        let Some(volume) = mounted else {
+            return
+        }
+        var held = volume
+        loop {
+            let Some(Queued(request: request, job: job)) = try await mut jobs.receive() else {
+                return
+            }
+            let Served(reply: reply, held: path) = try await serve(mut held, disk, take job, alloc)
+            discard attempt await out.served(request, take reply, held: take path)
+        }
     })
 } Files.resume
 
-fn Files.mounted(mut self, take volume: Option[Volume], mut env: Env, mut cx: sys::Cx[FatFiles]) {
+/// Serves the requests that came meanwhile, or fails them when the volume failed validation.
+fn Files.mounted(mut self, take bad: bool, mut env: Env, mut cx: sys::Cx[FatFiles]) {
     self.serving = false
-    self.bad = volume.is_none()
-    self.volume = volume
-    mut self.next_job(mut env, mut cx)
+    self.bad = bad
+    if not bad {
+        mut self.next_job(mut env)
+        return
+    }
+    while self.queued.len() > 0 {
+        let waiting = mut self.queued.remove(0)
+        let refused: Result[Unit, devices::FatError] = Err(devices::FatError.BadVolume)
+        var reply = mem::Bytes.empty(env.alloc)
+        mem::wire::Codec[Result[Unit, devices::FatError]].encode(refused, out: mut reply)
+        mut answer(mut cx, request: waiting.request, take reply, alloc: env.alloc)
+    }
 } Files.mounted
+
+/// Has the cache dropped, which a volume that failed validation does not have.
+pub fn Files.pressure(mut self, level: u8, mut env: Env, mut cx: sys::Cx[FatFiles]) {
+    if self.bad {
+        return
+    }
+    mut self.queued.push(Queued(request: None, job: Job.DropCache))
+    mut self.next_job(mut env)
+} Files.pressure
 
 pub fn Files.list(mut self, take path: text::String, mut env: Env, mut cx: sys::Cx[FatFiles]) -> mem::List[devices::FatEntry] fails devices::FatError {
     try mut self.queue(Job.List(path: take path), mut env, mut cx)
@@ -229,17 +267,16 @@ fn Files.holds(self, path: text::String) -> bool {
     return false
 } Files.holds
 
-/// Answers the request served, takes the volume back and serves the next.
+/// Answers the request served and has the next job done.
 fn Files.served(
     mut self,
-    take request: u64,
+    take request: Option[u64],
     take reply: mem::Bytes,
-    take volume: Volume,
     take held: Option[text::String],
     mut env: Env,
     mut cx: sys::Cx[FatFiles],
     ) {
-    discard attempt mut cx.reply(request, reply: sys::Encoded(bytes: take reply, handles: mem::List.empty(env.alloc)))
+    mut answer(mut cx, request, take reply, alloc: env.alloc)
     match held {
         Some(path) => {
             if not self.holds(path) {
@@ -249,9 +286,8 @@ fn Files.served(
         None => {
         }
     }
-    self.volume = Some(take volume)
     self.serving = false
-    mut self.next_job(mut env, mut cx)
+    mut self.next_job(mut env)
 } Files.served
 
 /// Postpones a request until a keyed task has served it; fails at once on a volume that failed validation.
@@ -262,28 +298,29 @@ fn Files.queue(mut self, take job: Job, mut env: Env, mut cx: sys::Cx[FatFiles])
     let Some(request) = mut cx.postpone() else {
         fail devices::FatError.Io
     }
-    mut self.queued.push(Queued(request: request, job: take job))
-    mut self.next_job(mut env, mut cx)
+    mut self.queued.push(Queued(request: Some(request), job: take job))
+    mut self.next_job(mut env)
 } Files.queue
 
-/// Hands the volume and the first waiting request to a keyed task while none is under way.
-fn Files.next_job(mut self, mut env: Env, mut cx: sys::Cx[FatFiles]) {
+/// Hands the first waiting job to the keyed task holding the volume while none is under way.
+fn Files.next_job(mut self, mut env: Env) {
     if self.serving or self.queued.len() == 0 {
         return
     }
-    let Some(volume) = mut self.volume.extract() else {
-        return
-    }
-    let Queued(request: request, job: job) = mut self.queued.remove(0)
     self.serving = true
-    let disk = Wired(disk: env.volume, calls: env.calls.alloc())
-    let alloc = env.alloc
-    mut cx.spawn(key: SERVING, run: fn[take volume, take job](out: sys::Outbox[FatFiles]) fails task::Cancelled uses wait limits stack 32_768 {
-        var held = volume
-        let Served(reply: reply, held: path) = try await serve(mut held, disk, take job, alloc)
-        discard attempt await out.served(request, take reply, volume: take held, held: take path)
-    })
+    discard env.jobs.offer(mut self.queued.remove(0))
 } Files.next_job
+
+/// Gives `reply` to the caller of `request`, when there is one.
+fn answer(mut cx: sys::Cx[FatFiles], request: Option[u64], take reply: mem::Bytes, alloc: mem::Alloc) {
+    match request {
+        Some(number) => {
+            discard attempt mut cx.reply(number, reply: sys::Encoded(bytes: take reply, handles: mem::List.empty(alloc)))
+        }
+        None => {
+        }
+    }
+} answer
 
 /// Mounts the volume behind `disk`'s unit 0 and frees its lost clusters.
 pub fn mount[D: Storage](disk: D, alloc: mem::Alloc) -> Volume fails Failure uses wait {
@@ -293,13 +330,13 @@ pub fn mount[D: Storage](disk: D, alloc: mem::Alloc) -> Volume fails Failure use
     return volume
 } mount
 
-/// A request served: the encoding of its reply, and the path of the file it holds in use from then on.
+/// A job done: the encoding of its reply, and the path of the file it holds in use from then on.
 pub closed struct Served {
     pub reply: mem::Bytes
     pub held: Option[text::String]
 } Served
 
-/// Serves one request on the volume: an extent given holds its file in use.
+/// Does one job on the volume: an extent given holds its file in use.
 pub fn serve[D: Storage](mut volume: Volume, disk: D, take job: Job, alloc: mem::Alloc) -> Served fails task::Cancelled uses wait {
     var bytes = mem::Bytes.empty(alloc)
     var held: Option[text::String] = None
@@ -339,6 +376,7 @@ pub fn serve[D: Storage](mut volume: Volume, disk: D, take job: Job, alloc: mem:
             let outcome = attempt await volume.free_bytes(disk, alloc)
             mem::wire::Codec[Result[u64, devices::FatError]].encode(try settled(take outcome), out: mut bytes)
         }
+        Job.DropCache => mut volume.drop_cache()
     }
     return Served(reply: take bytes, held: take held)
 } serve

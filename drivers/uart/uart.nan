@@ -1,7 +1,10 @@
-//! The `uart` driver: a 16550 serving `Console`, receiving and transmitting by interrupt on its platform line, its line settings as the firmware left them.
+//! The `uart` driver: a 16550 serving `Console`, receiving and transmitting by interrupt on its platform line, its line settings those its configuration record gives, or as the firmware left them without one.
 
 /// The keys of the keyed tasks: the one turning interrupts into messages.
 const INTERRUPTS: u64 = 1
+
+/// The boot CPU, which takes the interrupts of platform lines.
+const BOOT_CPU: u32 = 0
 
 /// The most bytes one write carries, the most queued, and the most a reserved write goes behind on the line it interrupts.
 const MOST_WRITE: usize = 4_096
@@ -18,10 +21,15 @@ const MOST_DRAINED: usize = 256
 /// The bytes a transmit FIFO takes once empty.
 const FIFO_BYTES: usize = 16
 
-/// The line status bits: a byte received, and the transmit FIFO empty.
+/// The line status bits: a byte received, the transmit FIFO empty, and the last byte sent.
 const DATA_READY: u8 = 0x01
 
 const TRANSMIT_EMPTY: u8 = 0x20
+
+const TRANSMITTED: u8 = 0x40
+
+/// The most the bytes of a full transmit FIFO take, at 1,200 baud.
+const DRAINING_MS: u32 = 150
 
 /// The interrupts the driver enables: bytes received or the receive FIFO timed out, and the transmit FIFO empty.
 const RECEIVED: u8 = 0x01
@@ -34,6 +42,18 @@ const FIFO_CONTROL: u8 = 0x87
 /// DTR and RTS raised, and OUT2, which connects the UART's interrupt to its line.
 const MODEM_CONTROL: u8 = 0x0B
 
+/// The line control bits: a second stop bit, a parity bit, that it makes the count of ones even, and the first two registers the divisor of the rate.
+const TWO_STOPS: u8 = 0x04
+
+const PARITY: u8 = 0x08
+
+const EVEN: u8 = 0x10
+
+const RATE_LATCH: u8 = 0x80
+
+/// The rate a divisor of 1 gives.
+const BASE_BAUD: u32 = 115_200
+
 contribute devices::drivers uart = devices::Registration(name: text::Fixed[20].of("uart"), matches: devices::matches(devices::DeviceMatch.AcpiId(text::Fixed[8].of("PNP0501")), rest: devices::DeviceMatch.None), class: devices::Class.Console, component: text::Fixed[48].of("drivers::uart::Uart"), priority: 0)
 
 /// The registers of a 16550, from its first port.
@@ -41,17 +61,18 @@ pub registers Regs {
     data: u8 at 0 read write
     interrupts: u8 at 1 write
     fifo: u8 at 2 write
+    line_control: u8 at 3 write
     modem: u8 at 4 write
     line_status: u8 at 5 read
 } Regs
 
 /// What the driver serves: `Console`'s operations, and the interrupts its keyed task reports.
 pub protocol UartDevice {
-    pub fn write(data: mem::Bytes) fails devices::DeviceError limits irreversible(emit, actuate, erase, spend)
-    pub fn read(max: u32) -> Untrusted[mem::Bytes] fails devices::DeviceError limits irreversible(emit, actuate, erase, spend)
-    pub fn write_reserved(data: mem::Bytes) fails devices::DeviceError limits irreversible(emit, actuate, erase, spend)
-    pub fn read_reserved(max: u32) -> Untrusted[mem::Bytes] fails devices::DeviceError limits irreversible(emit, actuate, erase, spend)
-    fn interrupted() limits irreversible(emit, actuate, erase, spend)
+    pub fn write(data: mem::Bytes) fails devices::DeviceError limits irreversible(emit)
+    pub fn read(max: u32) -> Untrusted[mem::Bytes] fails devices::DeviceError limits traceless
+    pub fn write_reserved(data: mem::Bytes) fails devices::DeviceError limits irreversible(emit)
+    pub fn read_reserved(max: u32) -> Untrusted[mem::Bytes] fails devices::DeviceError limits traceless
+    fn interrupted() limits traceless
 } UartDevice
 
 /// What the UART's interrupt fn holds: its ports, the signal the driver's keyed task waits on, and its counts.
@@ -108,9 +129,43 @@ impl Uart: sys::Component[UartEnv, UartDevice]
 
 impl Uart: sys::Resume[UartEnv, UartDevice]
 
-/// The Env over the UART at `regs` on the platform `line`: its FIFOs on and cleared, DTR, RTS and OUT2 raised, and its receive interrupt enabled once the line is installed under the storm limit; `None` when the line is refused.
+/// Waits until the UART at `ports` has sent the bytes it holds, for 150 ms at most.
+pub fn drain(mut ports: hw::Ports[Regs], clock: sys::Clock) fails task::Cancelled uses wait {
+    for _ in 0..<DRAINING_MS {
+        if (mut ports.read(Regs.line_status) & TRANSMITTED) != 0 {
+            return
+        }
+        try await clock.sleep(1)
+    }
+} drain
+
+/// The line control register for the characters of `settings`.
+fn line_control(settings: devices::LineSettings) -> u8 {
+    var control = settings.data_bits - 5
+    if settings.stop_bits == 2 {
+        control = control | TWO_STOPS
+    }
+    return match settings.parity {
+        devices::Parity.None => control
+        devices::Parity.Odd => control | PARITY
+        devices::Parity.Even => control | PARITY | EVEN
+    }
+} line_control
+
+/// Gives the line of the UART at `ports` the rate and the characters of `settings`.
+fn set_line(mut ports: hw::Ports[Regs], settings: devices::LineSettings) {
+    let divisor = BASE_BAUD / settings.baud
+    let control = line_control(settings)
+    mut ports.write(Regs.line_control, value: control | RATE_LATCH)
+    mut ports.write(Regs.data, value: u8.truncate(divisor))
+    mut ports.write(Regs.interrupts, value: u8.truncate(divisor >> 8))
+    mut ports.write(Regs.line_control, value: control)
+} set_line
+
+/// The Env over the UART at `regs` on the platform `line`: its line as `settings` says, or as it is without any, its FIFOs on and cleared, DTR, RTS and OUT2 raised, and its receive interrupt enabled once the line is installed under the storm limit; `None` when the line is refused.
 pub fn UartEnv.of(
     take regs: hw::Ports[Regs],
+    settings: Option[devices::LineSettings],
     line: u32,
     edge: bool,
     active_low: bool,
@@ -121,6 +176,11 @@ pub fn UartEnv.of(
     ) -> Option[UartEnv] {
     var ports = regs
     mut ports.write(Regs.interrupts, value: 0)
+    match settings {
+        Some(wanted) => set_line(mut ports, settings: wanted)
+        None => {
+        }
+    }
     mut ports.write(Regs.fifo, value: FIFO_CONTROL)
     mut ports.write(Regs.modem, value: MODEM_CONTROL)
     let signal = mem::Shared.of(hw::Signal[Unit].empty(), alloc)
@@ -132,6 +192,7 @@ pub fn UartEnv.of(
             return None
         }
     }
+    tally.bind(BOOT_CPU)
     mut irq.limit(per_second: devices::STORM_LIMIT)
     enable(irq, enabled: RECEIVED)
     return Some(UartEnv(irq: take irq, signal: take signal, clock: clock, alarm: take alarm, tally: take tally, alloc: alloc))
@@ -297,7 +358,7 @@ fn Uart.next_output(self) -> Output {
 } Uart.next_output
 
 /// Drains the receive FIFO, sends `next` when the transmit FIFO is empty, then enables the receive interrupt, and the transmit one while output of the `pending` bytes is left.
-fn Chip.exchange(mut self, next: Output, pending: usize) -> Exchanged limits notrap, terminates, noalloc {
+fn Chip.exchange(mut self, next: Output, pending: usize) -> Exchanged limits notrap, terminates, noalloc, traceless {
     var done = Exchanged(bytes: Array[u8, MOST_DRAINED].filled(0), received: 0, sent: false)
     for at in 0..<MOST_DRAINED {
         if (mut self.regs.read(Regs.line_status) & DATA_READY) == 0 {
@@ -428,3 +489,9 @@ fn heard(reader: Reader, bytes: mem::Bytes, given_up: u64, mut told: text::Strin
     mut told.append(", ")
     return reader.request != given_up
 } heard
+
+test line_settings_give_their_line_control for line_control {
+    let usual = line_control(devices::LineSettings(baud: 9_600, data_bits: 8, parity: devices::Parity.None, stop_bits: 1))
+    let longest = line_control(devices::LineSettings(baud: 9_600, data_bits: 7, parity: devices::Parity.Even, stop_bits: 2))
+    expect usual == 0x03 and longest == 0x1E
+} line_settings_give_their_line_control
