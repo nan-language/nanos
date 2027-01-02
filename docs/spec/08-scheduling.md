@@ -7,7 +7,7 @@ This chapter defines run queues, CPU classes, shares and reservations, deadlines
 Each CPU has one run queue (requires [N8](22-nan.md#n8)). It holds **entities**, one per [account](#accounting) with ready work on that CPU, and an entity runs its ready work in FIFO order.
 
 - A **dispatch** is one handler call of an [instance](06-execution.md#instances) by the [runner](06-execution.md#runner). It is ready work of the account its message carries.
-- A task is ready work of the account it was spawned under: a keyed task, the account of the dispatch that spawned it; a [job](06-execution.md#jobs)'s tasks, the job's account. Core tasks form an entity charged to no account, which runs after `latency` entities and before all others.
+- A task is ready work of the account it was spawned under: a keyed task, the account of the dispatch that spawned it (requires [N80](22-nan.md#n80)); a [job](06-execution.md#jobs)'s tasks, the job's account. Core tasks form an entity charged to no account, which runs after `latency` entities and before all others.
 - A [space thread](04-kernel.md#user-entry) is ready work of the account of the domain its last `run` named.
 - At each scheduling point of a CPU, when the running work ends or waits, a slice ends or a woken entity preempts, the [kernel policy](04-kernel.md#kernel-policies) `sched.pick` chooses the entity to run.
 
@@ -47,10 +47,10 @@ pub closed struct Share derives Copy, Eq, Encode {
 
 - By default the class is `Normal` (`Share.class`), the weight 100 (`Share.weight`), there is no reservation (`Share.runtime_us` and `Share.period_us` are 0) and no energy budget (`Share.energy_mj_per_h` is 0).
 - An instance's share is the `share` field of its specification ([`/sys`](13-tree.md#sys)); a session's account takes the share of its principal's `Session` grant ([sessions as authority](09-authority.md#sessions-as-authority)), which the principal's sessions hold together: on each CPU, the entities of its sessions divide the grant's weight equally (requires [N38](22-nan.md#n38)).
-- Each account's executor carries its share. `Executor.split(Share)` returns a `CpuBudget` whose weight, reservation runtime and energy budget it moves from the splitting account's share, returns them when the `CpuBudget` closes, and fails when the splitting account lacks them (requires [N8](22-nan.md#n8)).
+- Each account's executor carries its share. Work on an executor that a program splits from its own ([NaN 16 §Executors](https://github.com/nan-language/nan/blob/main/docs/spec/16-concurrency.md#executors)) is charged to the program's account and runs within its share: in its class, and dividing its weight with the account's other executors that have ready work on the CPU (requires [N80](22-nan.md#n80)).
 - A **reservation** is the `runtime_us` of CPU time in every `period_us` that a `latency` share gives.
 
-A reservation is admitted when its instance starts or its `Session` grant is written, on one CPU: the one whose admitted reservations use the smallest fraction of it, the lowest numbered on ties, provided the reservations admitted there then use at most 80% of it. The [preview](14-changes.md#preview) of the plan reports the CPU it gets; a plan whose reservation fits on no CPU is refused ([`budget.over-reservation`](18-link.md#codes)). The `latency` work of the account, or of the principal's sessions together, runs only on that CPU (requires [N38](22-nan.md#n38)), and the reservation ends when its instance stops or its grant ends.
+A reservation is admitted when its instance starts or its `Session` grant is written, on one CPU: the one whose admitted reservations use the smallest fraction of it, the lowest numbered on ties, provided the reservations admitted there then use at most 80% of it. On a machine whose measured fact `smt` holds, only the first hardware thread of each core holds reservations, as the threads of a core share what it computes with. The [preview](14-changes.md#preview) of the plan reports the CPU it gets; a plan whose reservation fits on no CPU is refused ([`budget.over-reservation`](18-link.md#codes)). The `latency` work of the account, or of the principal's sessions together, runs only on that CPU (requires [N38](22-nan.md#n38)), and the reservation ends when its instance stops or its grant ends.
 
 ## Deadlines
 
@@ -69,7 +69,7 @@ The kernel policy `sched.place` chooses the CPU of every wake. By default:
 
 - A CPU becoming idle takes half the entities of the busiest run queue sharing its last-level cache, or, when none has any, of its NUMA node, or else of the machine; it never takes a `latency` entity.
 - A wake onto another CPU sends a wake IPI only when that CPU is idle, runs a single entity or has to preempt (requires [N8](22-nan.md#n8)).
-- On a machine whose measured fact `smt` holds ([measured facts](01-machines.md#measured-facts)), sibling hardware threads of one core run at the same time only work of the shared space or work of one principal's isolated space ([costs of isolation](09-authority.md#costs-of-isolation)).
+- On a machine whose measured fact `smt` holds ([measured facts](01-machines.md#measured-facts)), the work of isolated spaces runs only on the first hardware thread of each core, its lowest numbered CPU. Step 2 takes it to the one of these CPUs that runs and has queued the fewest tasks, among equals to the one of the core it last ran on, then to the nearest, and no other CPU takes it from there. The threads of a core therefore never run the code of two principals at the same time ([costs of isolation](09-authority.md#costs-of-isolation)).
 
 A direct switch costs two task switches and no run-queue operation.
 

@@ -127,7 +127,7 @@ A **role** names a device a base instance needs. A [wiring](09-authority.md#env-
 | `entropy`, `nic` | every `Entropy` device, every `Nic` device |
 | `rtc`, `tpm` | the first such device in bus path order |
 
-A device whose driver's bundle has provenance `agent` ([provenance](09-authority.md#provenance)) holds no role, and neither do its units and partitions; each holder the table names is chosen among the other devices, units and partitions. A device holds the role of its class while its driver runs; when the driver stops or fails, the role goes to the next device the table names. `boot-volume` and `store-volume` are resolved once in a boot.
+A device whose driver's bundle has provenance `agent` ([provenance](09-authority.md#provenance)) holds no role, and neither do its units and partitions; each holder the table names is chosen among the other devices, units and partitions. A device holds the role of its class while its driver runs; when the driver stops or fails, the role goes to the next device the table names, and each instance wired to the role has its Env rebuilt ([instance specifications](06-execution.md#instance-specifications)) or, when it has failed, starts. `boot-volume` and `store-volume` are resolved once in a boot.
 
 For `devices.store-img`, once `fat` runs ([start order](20-base.md#start-order)), `devices` has `fat` create the file as [placement](12-store-format.md#placement) sizes it from the free space when it is absent (`free`, then `allocate`), then takes its block range (`extent`); a file whose clusters are not contiguous leaves `store-volume` unresolved (`device.not-contiguous`).
 

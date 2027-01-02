@@ -45,7 +45,7 @@ A plan that writes a `bundle` that is not admitted is refused with `store.not-fo
 | --- | --- |
 | `bundle` | a [live update](10-code.md#live-update) |
 | `principal`, `component`, `placement`, `InstanceSpec.budget.reserved` | a restart |
-| `wiring`, `grants`, or the record at `/sys/config/<moniker>` | an Env rebuild |
+| `wiring`, `grants`, the record at `/sys/config/<moniker>`, or the holder of a [role](15-devices.md#volumes-and-roles) a wire names | an Env rebuild |
 | `InstanceSpec.budget.limit` | applied at the next start, revival or update ([cells and limits](05-memory.md#cells-and-limits)) |
 | `share` | applied at the next quiescence (requires [N42](22-nan.md#n42)) |
 | `durability`, `restart`, `handlers` | applied at the next quiescence |
@@ -179,7 +179,7 @@ An instance is `converged` in `/live` when `running` or `hibernated`, or `stoppe
 ### Starting
 
 1. The runner gives the instance a new incarnation, except for a revival, and draws its domain, in the space of its placement, and its budget ([cells and limits](05-memory.md#cells-and-limits)). A refused draw is handled as a trap.
-2. It builds the Env from `wiring`, `grants` and the configuration record ([Env construction](09-authority.md#env-construction)). An Env field without a source, or with a source of another type, sends the instance to `failed` with `instance.env-incomplete`; a wire whose target has no specification, with `port.no-target`; one failing its check, with `port.incompatible`.
+2. It builds the Env from `wiring`, `grants` and the configuration record ([Env construction](09-authority.md#env-construction)). An Env field without a source, or with a source of another type, sends the instance to `failed` with `instance.env-incomplete`; a wire whose target has no specification, with `port.no-target`; one naming a role no device holds, with `device.role-unresolved`; one failing its check, with `port.incompatible`.
 3. It loads the bundle when no instance uses it ([loading](10-code.md#loading)). A loading failure sends the instance to `failed` with its code.
 4. A revival decodes its hibernation image, or the checkpoint standing as it ([hibernation memory](05-memory.md#hibernation-memory)); any other start of a checkpointed instance with a checkpoint decodes its latest checkpoint; any other start calls `start(mut env)`. An image or a checkpoint that does not decode sends the instance to `failed` with `instance.checkpoint-undecodable`.
 5. It calls `resume`, when the state implements `Resume`.

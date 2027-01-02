@@ -140,7 +140,7 @@ Serves the link protocol on its transports, and `LinkSession` to resident agents
 
 The human's trusted path at the machine. `console` drives the reserved lane of the `console` role ([Console](15-devices.md#console)); it prints the claim ([claim](19-oversight.md#claim)), notices and approvals, takes decisions with presence and PIN, and runs the emergency controls.
 
-- The console is **dedicated** when `ConsoleConfig.dedicated` at `/sys/config/console` is true, by default on a machine with `nic` or a vsock device, and on an unclaimed machine outside `dev` mode; it is **shared** otherwise. A dedicated console reads with `read_reserved`, so every input line reaches `console` and none the link. A shared one leaves the input to `link`, which passes every input line starting `console ` to `console` and treats none as a request ([framing](18-link.md#framing)).
+- The console is **dedicated** when `ConsoleConfig.dedicated` at `/sys/config/console` is true, by default outside `dev` mode on a machine with `nic` or a vsock device and on an unclaimed one; it is **shared** otherwise. A dedicated console reads with `read_reserved`, so every input line reaches `console` and none the link. A shared one leaves the input to `link`, which passes every input line starting `console ` to `console` and treats none as a request ([framing](18-link.md#framing)).
 - Presence ([claim](19-oversight.md#claim)) is an answer typed at the console within its prompt's time. `console` writes through `write_reserved`, each output a block with the id `console`, and never prints a PIN.
 - A freeze typed at the console commits as `system` with intent `console`.
 
@@ -158,13 +158,12 @@ The human's trusted path at the machine. `console` drives the reserved lane of t
 
 | Operation | Arguments | Result | Failures | Reversibility |
 | --- | --- | --- | --- | --- |
-| `show` | a notice: its kind and record | — | — | `irreversible{emit}` |
-| `confirm` | a prompt, `timeout_s: u32` | `confirmed: bool` | — | `irreversible{emit}` |
 | `line` | `text::String` | — | — | `none` |
-| `pin` | `nonce: Array[u8, 16]` | — | `policy.console-shared`, `policy.request-stale` | `restorable` |
+| `pin` | the principal, `nonce: Array[u8, 16]` | — | `policy.console-shared`, `policy.request-stale` | `restorable` |
 | `freeze` | an `Action`, the principal, and for a request outside a session the `OversightRequest` and its signature | the commit | `auth.bad-signature`, `policy.not-human`, `policy.request-stale` | `restorable` |
+| `claim` | the claim code, the owner key, the transport, `encrypt: bool` | — | `policy.already-claimed`, `policy.claim-code`, `policy.claim-declined` | `irreversible{actuate}` |
 
-`link` holds `confirm`, `line`, `pin` and `freeze`; `policy` holds `show`, for each approval it writes, and `journal`, for each `critical` event. Wiring: the `console` role's `read_reserved` and `write_reserved`; ports to `policy`, `keys`, `boot`, `supervisor`, `store` and `journal`. The claim prints as:
+`link` holds `line`, `pin`, `freeze` and `claim`. `console` follows `/sys/approvals` and the `critical` events by [subscription](11-store.md#the-store-protocol): a dedicated console prints each pending approval once and each of these events, a shared one answers its lines alone. Wiring: the `console` role's `read_reserved` and `write_reserved`; ports to `policy`, `keys`, `boot`, `supervisor`, `store` and `journal`. The claim prints as:
 
 ```text
 ok console claim: records 1

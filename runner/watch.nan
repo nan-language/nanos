@@ -3,6 +3,12 @@
 /// The time of a handler call nothing bounds, in nanoseconds.
 const UNBOUNDED_NS: u64 = 0xFFFF_FFFF_FFFF_FFFF
 
+/// The spans in which the handler calls of an instance's last hour are counted.
+const HOUR_SPANS: usize = 6
+
+/// How long one of these spans lasts, in nanoseconds: 10 minutes.
+const SPAN_NS: u64 = 600_000_000_000
+
 /// What the watch of an incarnation takes: that the holder of its domain begins handler calls, and that it waits again; how long a handler call of a message charged to the account `account` took; a reading of its gauge, which begins the next interval of the metrics when `sampling`; the shares it goes on in; how long a handler call may run from then on; and the end of its domain.
 enum Mark {
     Busy
@@ -14,23 +20,27 @@ enum Mark {
     Ended
 } Mark
 
-/// What the holder of a domain shows its watch: the monotonic time the running handler call began, 0 while none runs, and the calls that returned.
+/// What the holder of a domain shows its watch: the monotonic time the running handler call began, 0 while none runs, and the calls that returned, in the domain and in the last hours the instance ran its bundles.
 struct Pulse {
     since: core::atomic::AtomicU64
     calls: hw::SpinLock[Calls]
+    hours: hw::SpinLock[Hours]
 } Pulse
 
 /// The pulse of a domain no handler call ran in.
 fn Pulse.still() -> Pulse {
-    return Pulse(since: core::atomic::AtomicU64.of(0), calls: hw::SpinLock.of(Calls(count: 0, latency: Array[u64, 32].filled(0))))
+    return Pulse(since: core::atomic::AtomicU64.of(0), calls: hw::SpinLock.of(Calls(count: 0, latency: Array[u64, 32].filled(0))), hours: hw::SpinLock.of(Hours(running: Hour.none(None, at: 0), before: Hour.none(None, at: 0))))
 } Pulse.still
 
-/// Forgets the calls of the domain that ended, before the next one starts.
-fn Pulse.renew(self) {
+/// Forgets the calls of the domain that ended, before the next one starts at the monotonic time `at` to run the code `bundle`.
+fn Pulse.renew(self, bundle: ident::HashValue, at: u64) {
     self.rest()
     hw::without_irqs(fn(t: hw::IrqsDisabled) limits notrap {
         self.calls.with(t, body: fn(mut calls: Calls) limits notrap, terminates, noalloc {
             calls = Calls(count: 0, latency: Array[u64, 32].filled(0))
+        })
+        self.hours.with(t, body: fn(mut hours: Hours) limits notrap, terminates, noalloc {
+            mut hours.resume(bundle, at)
         })
     })
 } Pulse.renew
@@ -45,8 +55,8 @@ fn Pulse.rest(self) {
     self.since.store(0)
 } Pulse.rest
 
-/// Counts the running handler call, which returned after `ran_ns`.
-fn Pulse.end(self, ran_ns: u64) {
+/// Counts the running handler call, which returned at the monotonic time `at` after `ran_ns`.
+fn Pulse.end(self, ran_ns: u64, at: u64) {
     self.rest()
     hw::without_irqs(fn(t: hw::IrqsDisabled) limits notrap {
         self.calls.with(t, body: fn(mut calls: Calls) limits notrap, terminates, noalloc {
@@ -54,8 +64,21 @@ fn Pulse.end(self, ran_ns: u64) {
             let bucket = latency_bucket(ran_ns)
             calls.latency[bucket] = calls.latency[bucket].saturating_add(1)
         })
+        self.hours.with(t, body: fn(mut hours: Hours) limits notrap, terminates, noalloc {
+            mut hours.running.count(ran_ns, at)
+        })
     })
 } Pulse.end
+
+/// The handler calls of the last hour the instance ran its bundle, as of the monotonic time `at`, by run time in the buckets of `os::Gauge`.
+fn Pulse.last_hour(self, at: u64) -> Array[u64, 32] {
+    return hw::without_irqs(fn(t: hw::IrqsDisabled) -> Array[u64, 32] limits notrap {
+        return self.hours.with(t, body: fn(mut hours: Hours) -> Array[u64, 32] limits notrap, terminates, noalloc {
+            mut hours.running.reach(at)
+            return hours.running.latency()
+        })
+    })
+} Pulse.last_hour
 
 /// The handler calls that returned.
 fn Pulse.counted(self) -> Calls {
@@ -91,9 +114,9 @@ test pulses_bound_the_running_call_and_count_those_that_returned for Pulse.due {
     let resting = pulse.due(limit_ns: 100, now_ns: 140)
     expect still == 140 and running == 150 and unmoved.count == 0 and resting == 240
     pulse.begin(200)
-    pulse.end(3_000)
+    pulse.end(3_000, at: 3_200)
     pulse.begin(300)
-    pulse.end(500)
+    pulse.end(500, at: 800)
     let calls = pulse.counted()
     expect calls.count == 2 and calls.latency[2] == 1 and calls.latency[0] == 1
 } pulses_bound_the_running_call_and_count_those_that_returned
@@ -106,7 +129,7 @@ fn overrunning(pulse: Pulse, overran: core::atomic::AtomicBool, clock: sys::Cloc
         ran += 1
         pulse.begin(now(clock))
         try await clock.sleep(60)
-        pulse.end(60_000_000)
+        pulse.end(60_000_000, at: now(clock))
     }
     seen[0] = overran.load()
     pulse.begin(now(clock))
@@ -202,6 +225,104 @@ struct Calls derives Copy {
     latency: Array[u64, 32]
 } Calls
 
+/// The last hours an instance ran the code it runs, and the code it ran before.
+struct Hours derives Copy {
+    running: Hour
+    before: Hour
+} Hours
+
+/// Goes on with the hour of the code `bundle`, which the instance runs from `at` on.
+fn Hours.resume(mut self, bundle: ident::HashValue, at: u64) {
+    if self.running.bundle != Some(bundle) {
+        let replaced = self.running
+        self.running = match self.before.bundle == Some(bundle) {
+            true => self.before
+            false => Hour.none(Some(bundle), at)
+        }
+        self.before = replaced
+    }
+    mut self.running.resume(at)
+} Hours.resume
+
+/// The handler calls of the last hour an instance ran the code `bundle`, by run time in the buckets of `os::Gauge`: `spans` counts those of each of the latest spans of 10 minutes, `current` the one that began at `began_ns`, the time the instance did not run, from its last call at `latest_ns` to its next start, left out.
+struct Hour derives Copy {
+    bundle: Option[ident::HashValue]
+    spans: Array[Array[u32, 32], HOUR_SPANS]
+    current: usize
+    began_ns: u64
+    latest_ns: u64
+} Hour
+
+/// No call of the code `bundle`, which runs from `at` on.
+fn Hour.none(bundle: Option[ident::HashValue], at: u64) -> Hour {
+    return Hour(bundle: bundle, spans: Array[Array[u32, 32], HOUR_SPANS].filled(Array[u32, 32].filled(0)), current: 0, began_ns: at, latest_ns: at)
+} Hour.none
+
+/// Leaves out the time up to `at`, at which the instance runs again, since its last call.
+fn Hour.resume(mut self, at: u64) {
+    self.began_ns = self.began_ns.saturating_add(at.saturating_sub(self.latest_ns))
+    self.latest_ns = at
+} Hour.resume
+
+/// Moves on to the span holding `at`, forgetting those an hour old.
+fn Hour.reach(mut self, at: u64) {
+    for _ in 0..<HOUR_SPANS {
+        if at.saturating_sub(self.began_ns) < SPAN_NS {
+            return
+        }
+        let next = (self.current % HOUR_SPANS + 1) % HOUR_SPANS
+        self.spans[next] = Array[u32, 32].filled(0)
+        self.current = next
+        self.began_ns = self.began_ns.saturating_add(SPAN_NS)
+    }
+    if at.saturating_sub(self.began_ns) >= SPAN_NS {
+        self.began_ns = at
+    }
+} Hour.reach
+
+/// Counts a call that returned at `at` after `ran_ns`.
+fn Hour.count(mut self, ran_ns: u64, at: u64) {
+    mut self.reach(at)
+    self.latest_ns = at
+    let span = self.current % HOUR_SPANS
+    let bucket = latency_bucket(ran_ns)
+    self.spans[span][bucket] = self.spans[span][bucket].saturating_add(1)
+} Hour.count
+
+/// The calls of the spans by bucket.
+fn Hour.latency(self) -> Array[u64, 32] {
+    var sums = Array[u64, 32].filled(0)
+    for at in 0..<HOUR_SPANS {
+        for bucket in 0..<32usize {
+            sums[bucket] = sums[bucket].saturating_add(u64.widen(self.spans[at][bucket]))
+        }
+    }
+    return sums
+} Hour.latency
+
+test the_calls_of_the_last_hour_an_instance_ran_its_bundle_are_told for Hours.resume {
+    let minute: u64 = 60_000_000_000
+    let code = ident::HashValue.of_content(b"code")
+    let pulse = Pulse.still()
+    pulse.renew(code, at: 0)
+    pulse.end(3_000, at: 1 * minute)
+    pulse.end(3_000, at: 25 * minute)
+    let both = pulse.last_hour(30 * minute)
+    let later = pulse.last_hour(65 * minute)
+    pulse.end(3_000, at: 70 * minute)
+    pulse.renew(code, at: 500 * minute)
+    pulse.end(500, at: 505 * minute)
+    let started_again = pulse.last_hour(509 * minute)
+    pulse.renew(ident::HashValue.of_content(b"next"), at: 511 * minute)
+    let updated = pulse.last_hour(512 * minute)
+    pulse.renew(code, at: 520 * minute)
+    let reverted = pulse.last_hour(521 * minute)
+    expect both[2] == 2 and later[2] == 1
+    expect started_again[2] == 2 and started_again[0] == 1
+    expect updated[2] == 0 and updated[0] == 0
+    expect reverted[2] == 2 and reverted[0] == 1
+} the_calls_of_the_last_hour_an_instance_ran_its_bundle_are_told
+
 /// The gauge of the incarnation `incarnation` that `held` keeps, its handler calls being `calls` and its account's energy `energy`, beginning the next interval of the metrics when `sampling`.
 fn Held.gauge(
     self,
@@ -214,7 +335,7 @@ fn Held.gauge(
     shares: Shares,
     ) -> os::Gauge {
     let depth = self.intake.contents()
-    return os::Gauge(intake: depth.now(), intake_max: depth.deepest(sampling), intake_bytes: depth.bytes.load(), memory: os::Usage(charged: u64.widen(self.budget.charged()), limit: u64.widen(self.budget.limit()), peak: u64.widen(self.budget.peak())), reserved: self.reserved, executor: self.account.id(), cpu_ns: cpu_ns, traffic: transferred.traffic, energy_mj: energy.used_mj(), throttled: energy.throttled, class: shares.class, bundle: self.bundle, incarnation: incarnation, messages: calls.count, latency: calls.latency, traps: self.traps)
+    return os::Gauge(intake: depth.now(), intake_max: depth.deepest(sampling), intake_bytes: depth.bytes.load(), memory: os::Usage(charged: u64.widen(self.budget.charged()), limit: u64.widen(self.budget.limit()), peak: u64.widen(self.budget.peak())), reserved: self.reserved, executor: executor_number(self.account, serial: self.serial), cpu_ns: cpu_ns, traffic: transferred.traffic, energy_mj: energy.used_mj(), throttled: energy.throttled, class: shares.class, bundle: self.bundle, incarnation: incarnation, messages: calls.count, latency: calls.latency, traps: self.traps)
 } Held.gauge
 
 /// The bucket of a handler call that ran `ns`: 0 below 1 µs, k from 2^(k−1) to 2^k µs, 31 beyond.
@@ -223,6 +344,14 @@ fn latency_bucket(ns: u64) -> usize
 {
     return usize.widen((64 - (ns / 1_000).leading_zeros()).min(31))
 } latency_bucket
+
+/// Settles `resharing` for the incarnation, whose energy is `spent`, on what its tasks run on: its serial executor, which has a share of its own, when it has one.
+fn Held.reshare(self, mut resharing: Resharing, mut spent: Spent) {
+    match self.serial {
+        Some(serial) => mut resharing.settle(serial, mut spent)
+        None => mut resharing.settle(self.account, mut spent)
+    }
+} Held.reshare
 
 /// Watches the handler calls `pulse` shows on a task of `s`, from the component's start, one running for more than `limit_ns` abandoning the domain, `None` for a job's run, and answers the readings of the incarnation's gauge from `held`, until its domain has ended, then closes its account and cell. The instance's account is numbered `number`.
 fn Shared.watch(
@@ -326,7 +455,7 @@ fn watch_marks(
                 bound_at = None
                 let folded = try await charging.gauges.folded(charging.account)
                 mut spent.charge(used_ns: folds.charged(held, folded), busy_mw: busy_mw.contents().load(), now_ns: now(clock))
-                mut resharing.settle(held.account, mut spent)
+                held.reshare(mut resharing, mut spent)
             }
             Some(Mark.Charged(account: account, ns: ns)) => {
                 folds.out_ns = folds.out_ns.saturating_add(ns)
@@ -337,14 +466,14 @@ fn watch_marks(
                 let used = folds.charged(held, folded)
                 mut spent.charge(used_ns: used, busy_mw: busy_mw.contents().load(), now_ns: now(clock))
                 if bound_at.is_none() {
-                    mut resharing.settle(held.account, mut spent)
+                    held.reshare(mut resharing, mut spent)
                 }
                 discard attempt await reply.send(held.gauge(sampling, incarnation, calls: pulse.counted(), energy: spent.energy, cpu_ns: used, transferred: folded.since(folds.in_base), shares: resharing.shares))
             }
             Some(Mark.Reshare(shares: next)) => {
                 resharing.pending = Some(next)
                 if bound_at.is_none() {
-                    mut resharing.settle(held.account, mut spent)
+                    held.reshare(mut resharing, mut spent)
                 }
             }
             else => return

@@ -164,7 +164,7 @@ Jobs are instances and appear under `/live/instances`. An [account](08-schedulin
 | `bundle` | `HashValue` | the code hash of the bundle it runs |
 | `space` | `text::String` | `shared`, `keys`, or its isolated space `<principal>/<class>` ([09-authority.md](09-authority.md#placement)); empty for an instance the runner refused to create |
 | `durability` | `Durability` | `volatile` or `checkpointed` ([06-execution.md](06-execution.md#durability)) |
-| `restarts` | `u32` | restarts in the last 60 s |
+| `restarts` | `u32` | restarts in the last 60 s (`Restart.period_s`) |
 | `fault` | `Option[text::String]` | the code of its last trap or fault |
 | `intake` | `u32` | queued messages |
 | `memory` | `Usage { charged: u64, limit: u64, peak: u64 }` | its cell |

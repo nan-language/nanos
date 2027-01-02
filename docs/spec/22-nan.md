@@ -749,3 +749,21 @@ This chapter defines the features NaN OS requires of NaN beyond language 1 as th
 - **NaN OS requires:** a handler that sends another instance a call having the class of the call's operation, or a lower one its own limits clause states as a premise of the trust ledger.
 - **Chapters:** [14](14-changes.md).
 - **Issue:** [nan-language/nan#379](https://github.com/nan-language/nan/issues/379).
+
+## N79
+
+**Memory of the kernel mapped into a space.**
+
+- **Language 1:** an isolated space maps the frames it owns and 32 pages its kernel shares with it, readable and writable, and what a capability gives a program there is copied (NaN 24 §Isolated spaces, NaN 14 §Crossing kinds).
+- **NaN OS requires:** memory of whole chunks that a capability's state holds mapped read-only and non-executable into the space of a program holding it, once for each space, until the capability is revoked.
+- **Chapters:** [04](04-kernel.md), [05](05-memory.md).
+- **Issue:** [nan-language/nan#382](https://github.com/nan-language/nan/issues/382).
+
+## N80
+
+**Whose work a task does.**
+
+- **Language 1:** a policy sees the executor of a task as a number, with the share given by the program that split it from its own, and not the header the task runs under (NaN 16 §Executors, NaN 24 §Policies, NaN 26 §Headers).
+- **NaN OS requires:** a policy sees the header of each task, so that the work is ranked as, and charged to, the account the header names, whichever executor a program runs it on.
+- **Chapters:** [08](08-scheduling.md).
+- **Issues:** [nan-language/nan#384](https://github.com/nan-language/nan/issues/384), [nan-language/nan#385](https://github.com/nan-language/nan/issues/385).

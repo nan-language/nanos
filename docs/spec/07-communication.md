@@ -69,7 +69,7 @@ An instance also takes the calls of each protocol of the base bundle for which t
 | its server stops, restarts or changes bundle ([runner tables](06-execution.md#runner-tables)) | fails with `port.server-stopped` |
 | its encoding does not decode at the server ([transfer](#transfer)) | fails with `port.malformed` |
 | its calling task is cancelled before the reply | fails with the cancellation |
-| its deadline passes | is cancelled by the caller's `task::within`; its outcome is `port.deadline` |
+| its deadline passes | is cancelled by the caller's `task::within`, which gives nothing |
 
 A request's deadline is the calling task's ([deadlines](08-scheduling.md#deadlines)); at that deadline the runner removes the request from the server's intake or pending replies. A request without a deadline waits until it is answered or ends otherwise.
 
@@ -155,7 +155,6 @@ Messages to and from an instance in an isolated space travel through the channel
 | Code | Meaning | Section |
 | --- | --- | --- |
 | `port.capability-kind` | an operation of a protocol takes or gives a capability of a kind that never travels | [Capability transfer](#capability-transfer) |
-| `port.deadline` | a call's deadline passed before its reply | [Calls](#calls) |
 | `port.full` | the sender's message credit for the port is exhausted, or 64 orders already wait for the instance's next quiescence | [Credits](#credits) |
 | `port.incompatible` | a wire fails the compatibility check, or its mask names an operation the client protocol lacks or keeps internal | [Wiring](#wiring) |
 | `port.malformed` | a request did not decode at its server | [Transfer](#transfer) |

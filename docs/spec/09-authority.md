@@ -90,7 +90,6 @@ NaN OS implements these capability kinds in the kernel, beside NaN's std capabil
 | `Egress` | outbound flows to destinations matching a pattern | a narrower pattern | [egress gate](16-network.md#egress-gate) |
 | `Listen` | inbound flows on one port | none | [ingress](16-network.md#ingress) |
 | `KeyUse` | one purpose of one key | none | [keys on the machine](#keys-on-the-machine) |
-| `CpuBudget` | a CPU share | a split | [accounting](08-scheduling.md#accounting) |
 | `WallClock` | wall time with its uncertainty | a resolution | [clocks](08-scheduling.md#clocks) |
 | device capabilities | one device's windows, vectors and DMA | none | [driver instances](15-devices.md#driver-instances) |
 
@@ -193,7 +192,8 @@ A grant's **writer** is the principal of the plan writing it, or the instance wr
 2. its parent is a live grant (`auth.unknown-parent`) held by the writer or by an instance acting for it (`auth.not-holder`);
 3. its holder is a child of the writer or an instance acting for it, or one that the writer, an instance, [specifies](06-execution.md#supervising-instances), or the writer is `owner`, acts for `system`, or holds a `Principals` grant with `enroll` covering the holder (`auth.wrong-holder`);
 4. each right, and a budget caveat, is one its object takes (`auth.bad-right`);
-5. it lies **within** its parent: its object is covered by the parent's (a prefix under the parent's prefix, a subset of its operations, a destination and port range inside its own, the same device, purpose or port, anything under `Machine`), its rights are a subset of the parent's, the budgets of the parent's children sum to at most the parent's, its expiry is at or before the parent's, and it has `ask` when the parent has. A `Session` object lies within a parent `Session` when its share's class is at most the parent's (`Background` < `Normal` < `Latency`), each other field of its share and of its budget is at most the parent's, `None` counting as unlimited, and the consumable budget fields (`output_units`, `cpu_ms`, `memory_bytes`, `egress_bytes`, `energy_mj`, `infer_tokens`, `infer_micros`) of the parent's children sum to at most the parent's (`auth.not-within`).
+5. it lies **within** its parent: its object is covered by the parent's (a prefix under the parent's prefix, a subset of its operations, a destination and port range inside its own, the same device, purpose or port, anything under `Machine`), its rights are a subset of the parent's, the budgets of the parent's children sum to at most the parent's, its expiry is at or before the parent's, and it has `ask` when the parent has. A `Session` object lies within a parent `Session` when its share's class is at most the parent's (`Background` < `Normal` < `Latency`), each other field of its share and of its budget is at most the parent's, `None` counting as unlimited, and the consumable budget fields (`output_units`, `cpu_ms`, `memory_bytes`, `egress_bytes`, `energy_mj`, `infer_tokens`, `infer_micros`) of the parent's children sum to at most the parent's (`auth.not-within`);
+6. unless it replaces one, the tree holds fewer than 4,096 grants, and fewer than 3,072 when its parent is not a `Machine` grant (`auth.too-many-grants`): the core holds every live grant in its [reserve](05-memory.md#core-reserve).
 
 The holder of the grant or of one of its ancestors, and `owner`, may revoke a grant; any other `revoke` step is refused (`auth.not-revoker`). A `revert` of `owner` restores a grant whoever holds its parent.
 
@@ -300,7 +300,7 @@ The shared space is one confidentiality domain: an instance in it may read anyth
 - No private key but a child's credential on its way to the delegating session ([delegation](#delegation)), no keyring master key and no [node key](11-store.md#secret-records) is ever in the shared space's memory, and no instance in it decrypts a secret record: a `KeyUse(node)` held there only seals, and the plaintext of a secret record reaches only the holders that [secret records](11-store.md#secret-records) names. A plaintext a session writes into a secret record passes through `link` and `store` to `keys`.
 - The transport keys of the link's open sessions, the volume key and a child's credential on its way to the delegating session are the only key material in the shared space.
 - On a machine without `user-mode`, `keys` runs in the shared space ([machine conditions](#machine-conditions)), and the two rules above hold outside its memory.
-- Isolation covers memory, not channels through shared resources: commit latency, memory pressure levels and CPU time leak between spaces at a rate this specification does not bound.
+- Isolation covers memory, not channels through shared resources: commit latency, memory pressure levels, CPU time and what the hardware threads of one core share leak between spaces at a rate this specification does not bound.
 
 ## Costs of isolation
 
@@ -310,7 +310,7 @@ The shared space is one confidentiality domain: an instance in it may read anyth
 | split tables | each crossing between an isolated space and the core | two root loads per crossing ([split tables](04-kernel.md#split-tables)) |
 | TLB flush | each switch between spaces, on a machine without `pcid` | the CPU's non-global translations |
 | IBPB | each switch between isolated spaces of different principals (requires [N11](22-nan.md#n11), [N56](22-nan.md#n56)) | one barrier |
-| core scheduling | on a machine whose measured fact `smt` holds, the core scheduling of [wake placement](08-scheduling.md#wake-placement) | the siblings' idle time |
+| core scheduling | on a machine whose measured fact `smt` holds, the core scheduling of [wake placement](08-scheduling.md#wake-placement) | every hardware thread of a core but the first, which isolated work does not use |
 | memory | each isolated space | its page tables, its user-mode runtime and its copy of each loaded bundle's writable data |
 
 An instance in the shared space pays none of these.
@@ -341,6 +341,7 @@ An instance in the shared space pays none of these.
 | `auth.wrong-holder` | the writer may not grant to that holder | [Validity](#validity) |
 | `auth.bad-right` | a right or a budget its object does not take | [Validity](#validity) |
 | `auth.not-within` | the grant exceeds its parent | [Validity](#validity) |
+| `auth.too-many-grants` | the tree holds as many grants as it may | [Validity](#validity) |
 | `auth.not-revoker` | the plan's principal may not revoke the grant | [Validity](#validity) |
 | `auth.budget-spent` | the operation exceeds its grant's budget | [Caveats](#caveats) |
 | `auth.name-taken` | a principal with the child's name exists | [Delegation](#delegation) |

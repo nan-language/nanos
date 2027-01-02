@@ -220,7 +220,7 @@ Rules 1 and 2 name the principals `owner` and `human.**`, the others `agent.**`;
 
 ## Policy proposals
 
-`call policy propose(candidate)` checks a `Policy` by [validity](#validity), signature excepted, and creates an approval of kind `policy` whose facts are the rules it adds, removes and changes; each ask of the last 30 days it decides otherwise; and its rules matching no recorded subject or overridden by a stronger one. The owner accepts it by signing it, any session may write it, and the approval ends `allowed`. Proposals count toward the [ask limits](#expiry-and-limits).
+`call policy propose(candidate)` checks a `Policy` by [validity](#validity), signature excepted, and creates an approval of kind `policy` whose facts are the rules it adds, removes and changes; each ask of the last 30 days it decides otherwise; and its rules matching no recorded subject or overridden by a stronger one. The owner accepts it by signing it, any session may write it, and the approval ends `allowed`; a [decision](#decisions) can only deny it. Proposals count toward the [ask limits](#expiry-and-limits).
 
 ## Approvals
 
@@ -234,7 +234,7 @@ An approval is an `Approval` record holding its number; its kind, `plan` or `pol
 approval a41, kind: plan, requester: agent.ops, session: s3, plan: afxanabvpwz4sxira4, expires: 2026-10-29T14:32:00.000Z~12ms
     rule no-return, decision: Decision.Ask, approvers: ["owner", "human.**"], quorum: 1, channel: Channel.Independent
     steps none: 1, recorded: 2, restorable: 0, irreversible: 1
-    no-return step: 4, target: mail.send, destination: smtp.example.org:587, size: 3 KiB, blake3: ahvgou4wwjc76e5tto
+    no-return step: 4, target: mail.send, code: amxmr2w6ljdx3xy5km, provenance: Provenance.Reviewed, destination: smtp.example.org:587, size: 3 KiB, blake3: ahvgou4wwjc76e5tto
     taint net.feeds.example.org: 14 min
     budget no-return: 3, limit: 10
     intent: envelope principal.agent.ops,net.feeds.example.org 1
@@ -264,7 +264,7 @@ pub closed struct ApprovalDecision derives Encode {
 } ApprovalDecision
 ```
 
-- `approval`, `plan`, `read_set` and `machine` match the pending approval (`policy.decision-mismatch`, `policy.not-pending`) and the machine.
+- `approval`, `plan`, `read_set` and `machine` match the pending approval (`policy.decision-mismatch`, `policy.not-pending`) and the machine. One allowing a policy proposal fails with `policy.decision-mismatch`.
 - `Once`, the default, covers one apply. `HashFor(seconds)` covers every apply of the same plan hash and read-set hash for at most 86,400 s; on a plan with a point of no return it fails with `policy.constraint-refused`.
 - One deny by an approver denies the approval. It is allowed once, for every asking rule, `quorum` distinct principals among its approvers have allowed it.
 
@@ -454,7 +454,7 @@ Only pending approvals cost while idle, an expiry timer each. A decision costs o
 | `policy.preset-unavailable` | `autonomous` or `agent_shared_space` without `iommu` | [Validity](#validity) |
 | `policy.approval-required` | a `call` needs an approval | [Approvals](#approvals) |
 | `policy.not-approver` | the principal may not decide it | [Decisions](#decisions) |
-| `policy.decision-mismatch` | the decision names another approval, plan or machine | [Decisions](#decisions) |
+| `policy.decision-mismatch` | the decision names another approval, plan or machine, or allows a policy proposal | [Decisions](#decisions) |
 | `policy.not-pending` | the approval is not pending | [Decisions](#decisions) |
 | `policy.constraint-refused` | `HashFor` on a point of no return, or beyond 86,400 s | [Decisions](#decisions) |
 | `policy.channel` | a decision over a refused channel | [Channels](#channels) |

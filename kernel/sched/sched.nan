@@ -15,6 +15,9 @@ const PINNED: u8 = 4
 /// The class of core work whose deadlines never wake an idle machine: each passes with the next firing of another deadline, slice or pacing tick after it.
 const DEFERRABLE: u8 = 5
 
+/// The bit that marks, beside a class, the work that runs the code of isolated spaces, which only the first hardware thread of each core runs.
+const IN_SPACE: u8 = 0x80
+
 /// The slack of a deadline of deferrable work: long enough that its window never ends first.
 const DEFERRED_SLACK_NS: u64 = 0x7FFF_FFFF_FFFF_FFFF
 
@@ -59,6 +62,17 @@ pkg struct Place derives Copy, Eq {
     pkg node: u32
 } Place
 
+/// How far another CPU lies: 0 when it shares the last-level cache, 1 the NUMA node alone, else 2.
+fn Place.tier(self, other: Place) -> u8 limits notrap, terminates, noalloc {
+    if other.cache == self.cache {
+        return 0
+    }
+    return match other.node == self.node {
+        true => 1
+        false => 2
+    }
+} Place.tier
+
 /// What the core tells the policy of an account: its executor's number, 0 for a free slot, the account's own number, its instance's slot or its session's, the reservation its `latency` work draws on, none when 0, with the CPU running it, the group of accounts its entities share their weight with on each CPU, none when 0, the times its work was made ready, the class of its share when its work was last made ready, `UNSEEN` before, and what its work runs as while it dispatches other accounts' messages.
 pkg struct Terms derives Copy, Eq {
     pkg executor: u64
@@ -96,13 +110,16 @@ struct Reserved derives Copy, Eq {
 /// A free slot of a CPU's reservations.
 const FREE_RESERVED: Reserved = Reserved(id: 0, runtime_ns: 0, period_ns: 0, since_ns: 0, used_ns: 0)
 
-/// What the policy and the core's tasks share: each CPU's state behind its lock, the terms of the accounts the core tells of in slots that grow through `alloc`, where each CPU lies, the running CPU's number, the clock, whether the CPUs have MWAIT, the power of a running CPU in mW, which charges the energy of CPU time, and whether a calibration set it, the energy-performance preferences of `latency`, `normal` and `background` work in bits 7:0, 15:8 and 23:16, on a machine with HWP the signal through which each CPU posts the preference it wants, on a machine with RAPL the one through which each running CPU asks for a calibration, the watchdog's I/O base, 0 for none, its ticks and its state, and whether the machine rests with the signal posted as its rest ends.
+/// What the policy and the core's tasks share: each CPU's state behind its lock, the terms of the accounts the core tells of in slots that grow through `alloc`, where each CPU lies, with the first hardware thread of its core and whether a core has several, the running CPU's number, the clock, the number of the executor the core's tasks run on, 0 until the first is placed, whether the CPUs have MWAIT, the power of a running CPU in mW, which charges the energy of CPU time, and whether a calibration set it, the energy-performance preferences of `latency`, `normal` and `background` work in bits 7:0, 15:8 and 23:16, on a machine with HWP the signal through which each CPU posts the preference it wants, on a machine with RAPL the one through which each running CPU asks for a calibration, the watchdog's I/O base, 0 for none, its ticks and its state, and whether the machine rests with the signal posted as its rest ends.
 pkg struct State {
     cpus: mem::List[hw::SpinLock[Cpu]]
     accounts: hw::SpinLock[mem::List[Terms]]
     places: mem::List[Place]
+    firsts: mem::List[u32]
+    threaded: bool
     here: hw::PerCpu[u32]
     clock: sys::Clock
+    core: core::atomic::AtomicU64
     started: core::atomic::AtomicBool
     mwait: bool
     pkg busy_mw: mem::Shared[core::atomic::AtomicU64]
@@ -166,8 +183,9 @@ pkg struct Reading derives Copy {
     pkg wakeups: u64
 } Reading
 
-/// The work a CPU runs: its account, weight and class, the reservation its `latency` work draws on, none when 0, since when, and whether it runs any.
+/// The work a CPU runs: its task, its account, weight and class, the reservation its `latency` work draws on, none when 0, since when, and whether it runs any.
 struct Running derives Copy {
+    task: u64
     executor: u64
     weight: u64
     class: u8
@@ -184,14 +202,23 @@ struct Entity derives Copy {
     group: u64
 } Entity
 
-/// The classes of the executors of `latency`, `normal` and `background` accounts, then of deferrable core work, in that order.
-pkg fn classes() -> Array[u8, 4] {
-    var table = Array[u8, 4].filled(LATENCY)
+/// The classes of the executors of `latency`, `normal` and `background` accounts, then of deferrable core work, then of the accounts of isolated work, in that order.
+pkg fn classes() -> Array[u8, 7] {
+    var table = Array[u8, 7].filled(LATENCY)
     table[1] = NORMAL
     table[2] = BACKGROUND
     table[3] = DEFERRABLE
+    table[4] = LATENCY | IN_SPACE
+    table[5] = NORMAL | IN_SPACE
+    table[6] = BACKGROUND | IN_SPACE
     return table
 } classes
+
+/// The share of the executors whose tasks run isolated spaces for the core.
+pkg fn isolated_share() -> task::Share = task::Share(weight: 1, class: CORE | IN_SPACE, reserve_ppm: 0)
+
+/// Whether `task` runs the code of isolated spaces.
+fn is_isolated(task: hw::TaskView) -> bool = (task.share.class & IN_SPACE) != 0
 
 /// The share of the executors whose tasks run on CPU `cpu` alone.
 pkg fn pinned_share(cpu: u32) -> task::Share
@@ -242,6 +269,17 @@ fn reserved_cpu(terms: Option[Terms]) -> Option[u32] {
 
 /// Whether work of `class` stays on the CPU it is placed on, where no steal takes it: `latency` work and core work for one CPU.
 fn binds(class: u8) -> bool = class == LATENCY or class == PINNED
+
+/// The first hardware thread of the core of each CPU of `places`: the lowest numbered CPU of that core.
+fn first_threads(places: mem::List[Place], alloc: mem::Alloc) -> mem::List[u32] {
+    var firsts = mem::List[u32].empty(alloc)
+    for index in 0..<places.len() {
+        let place = places[index]
+        let first_of_core = places.position(fn(other: Place) => other.package_id == place.package_id and other.core == place.core).value_or(index)
+        mut firsts.push(u32.truncate(first_of_core))
+    }
+    return firsts
+} first_threads
 
 /// This reservation as of `now_ns`: in the period holding `now_ns`, its runtime used afresh when that period is a later one.
 fn Reserved.rolled(self, now_ns: u64) -> Reserved {
@@ -306,7 +344,12 @@ pkg fn State.of(
     chosen[1] = defaults.preference_normal
     chosen[2] = defaults.preference_background
     let preferences = core::atomic::AtomicU32.of(pack(chosen))
-    return State(cpus: take cpus, accounts: hw::SpinLock.of(mem::List[Terms].empty(alloc)), places: take places, here: hw::PerCpu.of(init: fn(cpu: u32) => cpu, alloc), clock: clock, started: core::atomic::AtomicBool.of(false), mwait: mwait, busy_mw: take busy_mw, calibrated: core::atomic::AtomicBool.of(false), preferences: take preferences, wanting: take wanting, calibrating: take calibrating, watchdog_base: core::atomic::AtomicU32.of(0), watchdog_ticks: core::atomic::AtomicU32.of(0), watchdog: core::atomic::AtomicU32.of(OFF), resting: core::atomic::AtomicBool.of(false), stirred: mem::Shared.of(hw::Signal[Unit].empty(), alloc), alloc: alloc)
+    let firsts = first_threads(places, alloc)
+    var threaded = false
+    for index in 0..<firsts.len() {
+        threaded = threaded or firsts[index] != u32.truncate(index)
+    }
+    return State(cpus: take cpus, accounts: hw::SpinLock.of(mem::List[Terms].empty(alloc)), places: take places, firsts: take firsts, threaded: threaded, here: hw::PerCpu.of(init: fn(cpu: u32) => cpu, alloc), clock: clock, core: core::atomic::AtomicU64.of(0), started: core::atomic::AtomicBool.of(false), mwait: mwait, busy_mw: take busy_mw, calibrated: core::atomic::AtomicBool.of(false), preferences: take preferences, wanting: take wanting, calibrating: take calibrating, watchdog_base: core::atomic::AtomicU32.of(0), watchdog_ticks: core::atomic::AtomicU32.of(0), watchdog: core::atomic::AtomicU32.of(OFF), resting: core::atomic::AtomicBool.of(false), stirred: mem::Shared.of(hw::Signal[Unit].empty(), alloc), alloc: alloc)
 } State.of
 
 /// Applies the power settings: a running CPU's power `busy_mw`, unless a calibration set it, `preferences`, those of `latency`, `normal` and `background` work, and on a machine with MWAIT the idle states `idle_states`.
@@ -360,7 +403,7 @@ fn pack(preferences: Array[u8, 3]) -> u32 = u32.widen(preferences[0]) | (u32.wid
 
 /// A CPU not started, running nothing, whose reservations grow through `alloc`.
 fn Cpu.fresh(alloc: mem::Alloc) -> Cpu {
-    let nothing = Running(executor: 0, weight: 1, class: CORE, reservation: 0, since_ns: 0, active: false)
+    let nothing = Running(task: 0, executor: 0, weight: 1, class: CORE, reservation: 0, since_ns: 0, active: false)
     return Cpu(started: false, idle: false, queued: 0, bound: 0, virtual_ns: 0, running: nothing, entities: mem::Bounded.empty(), reserved: mem::List.empty(alloc), times: Times.none(), resting: false, rested_ns: 0, resting_in: None, wakeups: 0, periods: Array[u64, PERIODS].filled(0), next_period: 0, period_ns: 0, idle_states: Array[Option[IdleState], power::MOST_IDLE_STATES].filled(None), classes: Array[u32, 3].filled(0), preference: None, calibrated_ns: 0)
 } Cpu.fresh
 
@@ -696,6 +739,22 @@ fn State.is_idle(self, t: hw::IrqsDisabled, cpu: u32) -> bool limits notrap, ter
     })
 } State.is_idle
 
+/// The tasks CPU `cpu` runs and has queued besides the task `besides`, more than any CPU has before it has started.
+fn State.load(self, t: hw::IrqsDisabled, cpu: u32, besides: u64) -> u32 limits notrap, terminates, noalloc {
+    let Some(lock) = self.cpus.get(usize.widen(cpu)) else {
+        return ~0u32
+    }
+    return lock.with(t, body: fn(mut state: Cpu) -> u32 limits notrap, terminates, noalloc {
+        if not state.started {
+            return ~0u32
+        }
+        return match state.running.active and state.running.task != besides {
+            true => state.queued.saturating_add(1)
+            false => state.queued
+        }
+    })
+} State.load
+
 /// Whether CPU `cpu` has started.
 fn State.is_started(self, t: hw::IrqsDisabled, cpu: u32) -> bool limits notrap, terminates, noalloc {
     let Some(lock) = self.cpus.get(usize.widen(cpu)) else {
@@ -705,6 +764,33 @@ fn State.is_started(self, t: hw::IrqsDisabled, cpu: u32) -> bool limits notrap, 
         return state.started
     })
 } State.is_started
+
+/// The CPU that work placed on CPU `cpu` runs on: the first hardware thread of its core for `isolated` work, else `cpu` itself.
+fn State.runs_on(self, cpu: u32, isolated: bool) -> u32 limits notrap, terminates, noalloc {
+    if not isolated {
+        return cpu
+    }
+    return self.firsts.get(usize.widen(cpu)).value_or(cpu)
+} State.runs_on
+
+/// `task` with its class alone, unmarked, `normal` when its executor is one a program split from its own without naming a class, which gives it that of the core's.
+fn State.classed(self, task: hw::TaskView) -> hw::TaskView limits notrap, terminates, noalloc {
+    var class = task.share.class & ~IN_SPACE
+    if task.share.class == CORE and task.executor != self.core.load() {
+        class = NORMAL
+    }
+    var shown = task
+    shown.share = task::Share(weight: task.share.weight, class: class, reserve_ppm: task.share.reserve_ppm)
+    return shown
+} State.classed
+
+/// Whether CPU `cpu` is the first hardware thread of its core.
+pkg fn State.is_first(self, cpu: u32) -> bool = self.runs_on(cpu, isolated: true) == cpu
+
+/// Whether `task`, work of `class`, stays on the CPU it is placed on, where no steal takes it: isolated work does on a machine whose cores run several hardware threads.
+fn State.keeps(self, task: hw::TaskView, class: u8) -> bool limits notrap, terminates, noalloc {
+    return binds(class) or (self.threaded and is_isolated(task))
+} State.keeps
 
 /// The CPU a woken task goes to: the CPU it last ran on when that CPU idles, else an idle CPU sharing that CPU's last-level cache, else the waker's CPU, which also stands as the last CPU of a task that never ran.
 fn State.wake_cpu(self, t: hw::IrqsDisabled, previous: Option[u32], waker: u32) -> u32 limits notrap, terminates, noalloc {
@@ -720,12 +806,40 @@ fn State.wake_cpu(self, t: hw::IrqsDisabled, previous: Option[u32], waker: u32) 
             continue
         }
         let cpu = u32.truncate(index)
-        if other.cache == place.cache and self.is_idle(t, cpu) {
+        if place.tier(other) == 0 and self.is_idle(t, cpu) {
             return cpu
         }
     }
     return waker
 } State.wake_cpu
+
+/// The CPU that `task`, isolated work made ready on CPU `waker`, goes to, as no steal moves it from there: the first hardware thread of the core it last ran on, or of the waker's core when it never ran, unless another core's has less work besides it, then the nearest of those with the least.
+fn State.lightest(self, t: hw::IrqsDisabled, task: hw::TaskView, waker: u32) -> u32 limits notrap, terminates, noalloc {
+    let last = self.runs_on(task.last_cpu.value_or(waker), isolated: true)
+    let Some(place) = self.places.get(usize.widen(last)) else {
+        return last
+    }
+    var chosen = last
+    var fewest = self.load(t, cpu: last, besides: task.task)
+    var nearest: u8 = 0
+    for index in 0..<self.places.len() {
+        let Some(other) = self.places.get(index) else {
+            continue
+        }
+        let cpu = u32.truncate(index)
+        if cpu == last or not self.is_first(cpu) {
+            continue
+        }
+        let load = self.load(t, cpu, besides: task.task)
+        let tier = place.tier(other)
+        if load < fewest or (load == fewest and tier < nearest) {
+            chosen = cpu
+            fewest = load
+            nearest = tier
+        }
+    }
+    return chosen
+} State.lightest
 
 /// Charges the running work of the running CPU when it is of `task`'s account, as when `task` is preempted.
 fn State.charge_running(self, t: hw::IrqsDisabled, task: hw::TaskView) limits notrap, terminates, noalloc {
@@ -740,19 +854,23 @@ fn State.charge_running(self, t: hw::IrqsDisabled, task: hw::TaskView) limits no
     })
 } State.charge_running
 
-/// Adds `task`, of an account under `terms`, to CPU `cpu`'s queue and gives its key.
+/// Adds `task`, of an account under `terms`, to CPU `cpu`'s queue, `bound` to it when no steal takes it, and gives its key.
 fn State.enqueue(
     self,
     t: hw::IrqsDisabled,
     cpu: u32,
     task: hw::TaskView,
     terms: Option[Terms],
+    bound: bool,
     ) -> u64 limits notrap, terminates, noalloc {
     let Some(lock) = self.cpus.get(usize.widen(cpu)) else {
         return key(task.share.class, value: 0)
     }
     let now = self.now()
     return lock.with(t, body: fn(mut state: Cpu) -> u64 limits notrap, terminates, noalloc {
+        if bound {
+            state.bound = state.bound.saturating_add(1)
+        }
         return mut state.enqueue(task, terms, now_ns: now)
     })
 } State.enqueue
@@ -764,9 +882,14 @@ pkg fn Scheduler.of(take state: mem::Shared[State]) -> Scheduler = Scheduler(sta
 
 pkg fn Scheduler.place(self, t: hw::IrqsDisabled, task: hw::TaskView) -> hw::Placement limits notrap, terminates, noalloc, stack 4_096 {
     let state = self.state.contents()
-    state.charge_running(t, task)
-    let terms = state.woken(t, task)
-    let class = class_of(task, terms)
+    if state.core.load() == 0 {
+        state.core.store(task.executor)
+    }
+    let shown = state.classed(task)
+    let isolated = is_isolated(task)
+    state.charge_running(t, task: shown)
+    let terms = state.woken(t, task: shown)
+    let class = class_of(shown, terms)
     var here = state.running_cpu(t)
     if not state.is_started(t, cpu: here) {
         here = 0
@@ -775,11 +898,14 @@ pkg fn Scheduler.place(self, t: hw::IrqsDisabled, task: hw::TaskView) -> hw::Pla
     if class == PINNED {
         target = task.share.reserve_ppm
     } else if class == LATENCY {
-        target = reserved_cpu(terms).value_or(here)
+        target = state.runs_on(reserved_cpu(terms).value_or(here), isolated)
+    } else if isolated and state.threaded {
+        target = state.lightest(t, task, waker: here)
     } else {
         target = state.wake_cpu(t, previous: task.last_cpu, waker: here)
     }
-    return hw::Placement(cpu: target, key: state.enqueue(t, cpu: target, task, terms), bound: binds(class))
+    let bound = state.keeps(task, class)
+    return hw::Placement(cpu: target, key: state.enqueue(t, cpu: target, task: shown, terms, bound), bound: bound)
 } Scheduler.place
 
 pkg fn Scheduler.steal(self, t: hw::IrqsDisabled, cpu: u32, round: u32) -> Option[hw::Steal] limits notrap, terminates, noalloc, stack 4_096 {
@@ -806,12 +932,7 @@ pkg fn Scheduler.steal(self, t: hw::IrqsDisabled, cpu: u32, round: u32) -> Optio
             }
             return victim.queued.saturating_sub(victim.bound)
         })
-        var tier: u8 = 2
-        if spot.cache == place.cache {
-            tier = 0
-        } else if spot.node == place.node {
-            tier = 1
-        }
+        let tier = place.tier(spot)
         let busier = match best {
             Some(steal) => tier < best_tier or (tier == best_tier and unbound > steal.tasks)
             None => true
@@ -834,8 +955,13 @@ pkg fn Scheduler.slice(self, t: hw::IrqsDisabled, cpu: u32, task: hw::TaskView) 
     }
     let calibrating = state.calibrating.get(usize.widen(cpu))
     let terms = state.terms(t, executor: task.executor)
+    let shown = state.classed(task)
+    let bound = state.keeps(task, class: class_of(shown, terms))
     let switched = lock.with(t, body: fn(mut current: Cpu) -> Switched limits notrap, terminates, noalloc {
-        let slice = mut current.switch_to(task, terms, now_ns: now)
+        if bound {
+            current.bound = current.bound.saturating_sub(1)
+        }
+        let slice = mut current.switch_to(shown, terms, now_ns: now)
         return Switched(slice: slice, wanted: mut current.prefer(preferences), calibrating: calibrating.is_some() and mut current.calibration_due(now_ns: now))
     })
     match switched.wanted {
@@ -900,7 +1026,7 @@ fn Cpu.prefer(mut self, preferences: u32) -> Option[u8] limits notrap, terminate
 
 /// The slack of a deadline `delay_ns` ahead by the class of the work arming it: 1% of the delay, from 50 µs to 100 ms, for `normal` work, 10% up to 1 s for `background` work, a window that never ends first for deferrable work, and none for the rest.
 pkg fn Scheduler.slack(self, t: hw::IrqsDisabled, task: hw::TaskView, delay_ns: u64) -> u64 limits notrap, terminates, noalloc, stack 4_096 {
-    return match task.share.class {
+    return match self.state.contents().classed(task).share.class {
         NORMAL => bounded(delay_ns / 100, low: NORMAL_SLACK_MIN_NS, high: NORMAL_SLACK_MAX_NS)
         BACKGROUND => bounded(delay_ns / 10, low: 0, high: BACKGROUND_SLACK_MAX_NS)
         DEFERRABLE => DEFERRED_SLACK_NS
@@ -1053,9 +1179,6 @@ fn Cpu.enqueue(mut self, task: hw::TaskView, terms: Option[Terms], now_ns: u64) 
         None => {
         }
     }
-    if binds(class) {
-        self.bound = self.bound.saturating_add(1)
-    }
     let group = match terms {
         Some(held) => held.group
         None => 0
@@ -1163,9 +1286,6 @@ fn Cpu.switch_to(mut self, task: hw::TaskView, terms: Option[Terms], now_ns: u64
     }
     self.queued = self.queued.saturating_sub(1)
     let class = class_of(task, terms)
-    if binds(class) {
-        self.bound = self.bound.saturating_sub(1)
-    }
     match class_index(class) {
         Some(index) => {
             self.classes[index % 3] = self.classes[index % 3].saturating_sub(1)
@@ -1190,7 +1310,7 @@ fn Cpu.switch_to(mut self, task: hw::TaskView, terms: Option[Terms], now_ns: u64
         Some(held) => held.group
         None => 0
     }
-    self.running = Running(executor: task.executor, weight: self.weight_of(task, group), class: running, reservation: reservation, since_ns: now_ns, active: true)
+    self.running = Running(task: task.task, executor: task.executor, weight: self.weight_of(task, group), class: running, reservation: reservation, since_ns: now_ns, active: true)
     var floor = self.virtual_ns
     for entity in mut self.entities {
         if entity.executor == task.executor {
@@ -1394,6 +1514,61 @@ fn last_on(cpu: u32, executor: u64) -> hw::TaskView {
     return task
 } last_on
 
+/// A policy over the four started CPUs of two cores, each with a cache of its own: CPUs 0 and 2 are the hardware threads of the first, CPUs 1 and 3 those of the second.
+fn two_cores(clock: sys::Clock, alloc: mem::Alloc) -> Scheduler {
+    var places = mem::List[Place].empty(alloc)
+    for cpu in 0u32..<4 {
+        mut places.push(Place(package_id: 0, core: cpu % 2, cache: u64.widen(cpu % 2), node: 0))
+    }
+    let state = mem::Shared.of(State.of(take places, clock, mwait: false, hwp: false, rapl: false, alloc), alloc)
+    for cpu in 1u32..<4 {
+        state.contents().start(cpu)
+    }
+    state.contents().all_started()
+    return Scheduler.of(take state)
+} two_cores
+
+/// Where the policy places work made ready on CPU 0 while CPU 0 runs a task and the others idle: the core's work running an isolated space, an isolated instance's that last ran on CPU 2, a shared one's that did, then the isolated instance's again.
+fn isolated_placements(policy: Scheduler) -> Array[hw::Placement, 4] {
+    return hw::without_irqs(fn(t: hw::IrqsDisabled) -> Array[hw::Placement, 4] limits notrap, terminates {
+        discard policy.slice(t, cpu: 0, task: view(executor: 0, class: CORE, weight: 1))
+        for cpu in 1u32..<4 {
+            discard policy.idle(t, cpu, until_ns: None)
+        }
+        let ours = hw::TaskView(task: 5, executor: 5, share: isolated_share(), last_cpu: None, ran_ns: 0, deadline_ns: None)
+        var theirs = last_on(cpu: 2, executor: 6)
+        theirs.share = task::Share(weight: 100, class: NORMAL | IN_SPACE, reserve_ppm: 0)
+        var placed = Array[hw::Placement, 4].filled(policy.place(t, task: ours))
+        placed[1] = policy.place(t, task: theirs)
+        placed[2] = policy.place(t, task: last_on(cpu: 2, executor: 7))
+        placed[3] = policy.place(t, task: theirs)
+        return placed
+    })
+} isolated_placements
+
+test isolated_work_runs_on_the_first_thread_of_each_core for Scheduler.place {
+    let world = testing::world()
+    let policy = two_cores(clock: world.clock, alloc: world.alloc)
+    let placed = isolated_placements(policy)
+    let stolen = hw::without_irqs(fn(t: hw::IrqsDisabled) => policy.steal(t, cpu: 3, round: 0))
+    expect placed[0].cpu == 1 and placed[0].bound
+    expect placed[1].cpu == 0 and placed[1].bound
+    expect placed[2].cpu == 2 and not placed[2].bound
+    expect placed[3].cpu == 1 and placed[3].bound
+    expect stolen == Some(hw::Steal(cpu: 2, tasks: 1))
+} isolated_work_runs_on_the_first_thread_of_each_core
+
+test work_split_without_a_class_runs_after_the_cores for State.classed {
+    let world = testing::world()
+    let policy = four_cpus(clock: world.clock, alloc: world.alloc)
+    let keys = hw::without_irqs(fn(t: hw::IrqsDisabled) -> Array[u64, 2] limits notrap, terminates {
+        var placed = Array[u64, 2].filled(policy.place(t, task: view(executor: 9, class: CORE, weight: 1)).key)
+        placed[1] = policy.place(t, task: view(executor: 4, class: CORE, weight: 1)).key
+        return placed
+    })
+    expect keys[0] == key(CORE, value: 0) and keys[1] > keys[0]
+} work_split_without_a_class_runs_after_the_cores
+
 /// The CPUs the policy gives four wakes while CPU 0 runs a task and the others idle: back to idle CPU 2, then from busy CPU 0 to its idle cache sibling 1, then, with no idle CPU left in that cache, to the waker's CPU 0, and a pinned task to its CPU.
 fn placements(policy: Scheduler) -> Array[u32, 4] {
     return hw::without_irqs(fn(t: hw::IrqsDisabled) -> Array[u32, 4] limits notrap, terminates {
@@ -1427,10 +1602,10 @@ fn steals(policy: Scheduler) -> Array[Option[hw::Steal], 3] {
             discard policy.idle(t, cpu, until_ns: None)
         }
         let state = policy.state.contents()
-        discard state.enqueue(t, cpu: 0, task: view(executor: 5, class: NORMAL, weight: 100), terms: None)
-        discard state.enqueue(t, cpu: 0, task: view(executor: 6, class: NORMAL, weight: 100), terms: None)
-        discard state.enqueue(t, cpu: 2, task: view(executor: 7, class: NORMAL, weight: 100), terms: None)
-        discard state.enqueue(t, cpu: 2, task: hw::TaskView(task: 8, executor: 8, share: pinned_share(2), last_cpu: None, ran_ns: 0, deadline_ns: None), terms: None)
+        discard state.enqueue(t, cpu: 0, task: view(executor: 5, class: NORMAL, weight: 100), terms: None, bound: false)
+        discard state.enqueue(t, cpu: 0, task: view(executor: 6, class: NORMAL, weight: 100), terms: None, bound: false)
+        discard state.enqueue(t, cpu: 2, task: view(executor: 7, class: NORMAL, weight: 100), terms: None, bound: false)
+        discard state.enqueue(t, cpu: 2, task: hw::TaskView(task: 8, executor: 8, share: pinned_share(2), last_cpu: None, ran_ns: 0, deadline_ns: None), terms: None, bound: true)
         var victims = Array[Option[hw::Steal], 3].filled(None)
         victims[0] = policy.steal(t, cpu: 3, round: 0)
         victims[1] = policy.steal(t, cpu: 1, round: 0)
